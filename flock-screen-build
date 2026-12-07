@@ -1,0 +1,52 @@
+#!/bin/sh
+# flock-screen-build: builds pelican's `desktop` image, once, the first time
+# somebody asks for a screen. Setup does not build it: the screen packages are
+# the big download, the image build on top of them is a few seconds, and most
+# hosts never ask for a screen.
+#
+# Runs as root. The menu cannot build an image itself (images live in the
+# daemon's own data directory), so it drops a request file and systemd's
+# flock-screen.path starts this script through flock-screen.service.
+#
+# It reports in a state file the menu reads: building, ready, or failed: <why>.
+#
+# PELICAN, PELICAN_DATA_DIR and friends are honoured, so it can be tried against
+# a throwaway data directory. FLOCK_SCREEN_STATE / FLOCK_SCREEN_REQUEST move
+# the two files.
+set -u
+
+PELICAN=${PELICAN:-/usr/local/bin/pelican}
+IMAGE=${PELICAN_DESKTOP_IMAGE:-desktop}
+STATE=${FLOCK_SCREEN_STATE:-/run/flock/screen.state}
+REQUEST=${FLOCK_SCREEN_REQUEST:-/run/flock/screen.request}
+
+state() { printf '%s\n' "$*" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE"; chmod 0644 "$STATE" 2>/dev/null || true; }
+
+# One build at a time: a second request while one runs just waits for it.
+LOCK=$STATE.lock
+if command -v flock >/dev/null 2>&1; then
+	exec 9>"$LOCK"
+	flock 9
+fi
+rm -f "$REQUEST"
+
+if "$PELICAN" image inspect "$IMAGE" >/dev/null 2>&1; then
+	state ready
+	exit 0
+fi
+state building
+
+log=$(mktemp "${TMPDIR:-/tmp}/flock-screen-build.XXXXXX") || { state "failed: no temporary file"; exit 1; }
+trap 'rm -f "$log"' EXIT
+fail() { state "failed: $(tail -n 3 "$log" | tr '\n' ' ')"; exit 1; }
+
+# The desktop image sits on top of the agent image, which setup builds.
+if ! "$PELICAN" image inspect agent >/dev/null 2>&1; then
+	"$PELICAN" image create agent >"$log" 2>&1 || fail
+fi
+"$PELICAN" image extend agent --name "$IMAGE" \
+	--with host:sway --with host:grim --with host:wtype --with host:wayvnc \
+	--with host:foot --with host:swaymsg \
+	--with dir:/usr/share/X11/xkb --with dir:/usr/share/fonts --with dir:/etc/fonts \
+	>"$log" 2>&1 || fail
+state ready

@@ -12,12 +12,22 @@ SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 # ---- output -----------------------------------------------------------------
 say()  { printf '%s\n' "$*"; }
-step() { STEP_T0=$(date +%s); printf '\n==> %s\n' "$*"; }
+# now: seconds with a fraction when date can say so (GNU), whole seconds if not.
+now() { date +%s.%N 2>/dev/null | grep -E '^[0-9]+\.[0-9]+$' || date +%s; }
+elapsed() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }'; }
+step() { STEP_NAME=$*; STEP_T0=$(now); printf '\n==> %s\n' "$*"; }
 ok()   { printf '    ok: %s\n' "$*"; }
 note() { printf '    %s\n' "$*"; }
 warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
 die()  { printf '\n%s: %s\n' "$PROG" "$*" >&2; exit 1; }
-took() { printf '    took %ss\n' "$(( $(date +%s) - STEP_T0 ))"; }
+took() {
+	t=$(elapsed "$STEP_T0")
+	printf '    took %ss\n' "${t%.*}"
+	record_time "$STEP_NAME" "$t"
+}
+# record_time <name> <seconds>: one line per step in $TIMES_FILE (set up below
+# once there is a work directory). Safe from background jobs: one short append.
+record_time() { [ -n "${TIMES_FILE:-}" ] && printf '%s\t%s\n' "$2" "$1" >>"$TIMES_FILE"; return 0; }
 
 usage() {
 	cat <<'EOF'
@@ -39,15 +49,20 @@ Options:
                       asking one anything has to wait for a key
   --provider NAME     claude (default), openai or deepseek
   --host-ip IP        print this address in the final hint
+  --timings           print how long each step took, and which ones overlapped
+  --sequential        run the steps one after another (no overlap; for comparing)
+  --from-source       build pelican from source even if a release could be
+                      downloaded
   -h, --help          show this help
 
 Environment: FLOCK_KEY (the AI key), PELICAN_SRC (a pelican source tree),
-FLOCK_HOST_IP, PELICAN (a pelican binary to use).
+FLOCK_HOST_IP, PELICAN (a pelican binary to use), PELICAN_VERSION (the release
+to download; default: the version in PELICAN_SRC/build.zig.zon, else 0.1.1).
 EOF
 }
 
 # ---- arguments --------------------------------------------------------------
-DRY=0 DESKTOP=0 SSH=0 SKIP_KEY=0
+DRY=0 DESKTOP=0 SSH=0 SKIP_KEY=0 TIMINGS=0 SEQ=0 FROM_SOURCE=0
 HELPER_USER=helper
 SSH_KEY= KEY_FILE= PROVIDER=claude HOST_IP=
 PELICAN_SRC=${PELICAN_SRC:-}
@@ -59,6 +74,9 @@ while [ $# -gt 0 ]; do
 	--dry-run) DRY=1 ;;
 	--desktop) DESKTOP=1 ;;
 	--ssh) SSH=1 ;;
+	--timings) TIMINGS=1 ;;
+	--sequential) SEQ=1 ;;
+	--from-source) FROM_SOURCE=1 ;;
 	--user) need_val "$@"; HELPER_USER=$2; shift ;;
 	--user=*) HELPER_USER=${1#--user=} ;;
 	--ssh-key) need_val "$@"; SSH_KEY=$2; shift ;;
@@ -81,7 +99,67 @@ case $HELPER_USER in
 *[!a-z0-9_-]*) die "--user must be a plain lowercase name, got '$HELPER_USER'" ;;
 esac
 
-T_START=$(date +%s)
+T_START=$(now)
+# Where background jobs leave their logs, results and timings. Always removed.
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/flock-setup.XXXXXX") || die "cannot make a work directory"
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 130' INT TERM
+TIMES_FILE=$WORK/times
+JOBS=
+# Overlap needs real work to run; a dry run only talks, so it stays in order.
+if [ "$DRY" = 1 ]; then SEQ=1; fi
+
+# ---- jobs: steps that run side by side ---------------------------------------
+# bg_start <name> <function>: run the function in the background, its words
+# going to a log. bg_join <name>: wait for it, show its words, stop if it failed.
+# With --sequential (or a dry run) bg_start just runs the function in place and
+# bg_join does nothing, so there is one code path and one order to reason about.
+bg_start() {
+	job=$1
+	JOBS="$JOBS $job"
+	if [ "$SEQ" = 1 ]; then
+		"$2"
+		return 0
+	fi
+	(
+		trap - EXIT INT TERM # a subshell must not run the parent's cleanup on its way out
+		t0=$(now)
+		set +e
+		( trap - EXIT INT TERM; set -e; "$2" ) >"$WORK/$job.log" 2>&1
+		rc=$?
+		record_time "(in parallel) $job" "$(elapsed "$t0")"
+		printf '%s\n' "$rc" >"$WORK/$job.rc"
+	) &
+	printf '%s\n' "$!" >"$WORK/$job.pid"
+}
+bg_join() {
+	job=$1
+	[ "$SEQ" = 1 ] && return 0
+	[ -f "$WORK/$job.pid" ] || return 0
+	wait "$(cat "$WORK/$job.pid")" 2>/dev/null || true
+	rm -f "$WORK/$job.pid"
+	[ -f "$WORK/$job.log" ] && cat "$WORK/$job.log"
+	rc=$(cat "$WORK/$job.rc" 2>/dev/null || echo 1)
+	[ "$rc" = 0 ] || die "$job did not finish (see the messages above)"
+	return 0
+}
+# Wait for everything still running; used when a step fails and on the way out.
+bg_join_all() { for j in $JOBS; do bg_join "$j"; done; JOBS=; }
+
+# print_timings: the table --timings asks for.
+print_timings() {
+	[ "$TIMINGS" = 1 ] || return 0
+	say ""
+	say "Timings (seconds):"
+	if [ -s "$TIMES_FILE" ]; then
+		awk -F'\t' '{ printf "  %7.1f  %s\n", $1, $2 }' "$TIMES_FILE"
+	fi
+	say "  -------"
+	say "  $(elapsed "$T_START")  wall clock for the whole run"
+	say "  Lines marked (in parallel) ran at the same time as other steps, so they are"
+	say "  not added up: the wall clock is what you waited."
+}
+
 if [ "$DRY" = 1 ]; then
 	say "flock setup, dry run: I will describe every step and change nothing."
 else
@@ -131,6 +209,16 @@ if [ "$DESKTOP" = 1 ]; then
 	PKGS="$PKGS sway grim wtype wayvnc foot xkb-data fonts-dejavu-core"
 fi
 
+# apt_lists_fresh: some package list under /var/lib/apt/lists is under six hours old.
+apt_lists_fresh() {
+	[ -n "$(find /var/lib/apt/lists -maxdepth 1 -type f -name '*Packages*' -mmin -360 2>/dev/null | sed -n '1p')" ]
+}
+apt_update_and_install() {
+	apt-get update -q || die "apt-get update failed (no network, or apt is busy)"
+	# shellcheck disable=SC2086 # a plain word list is the point here
+	apt-get install -y -q --no-install-recommends $1 || die "could not install:$1"
+}
+
 pkg_present() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
 
 install_packages() {
@@ -152,9 +240,17 @@ install_packages() {
 	fi
 	DEBIAN_FRONTEND=noninteractive
 	export DEBIAN_FRONTEND
-	apt-get update -q || die "apt-get update failed (no network, or apt is busy)"
-	# shellcheck disable=SC2086 # a plain word list is the point here
-	apt-get install -y -q --no-install-recommends $missing || die "could not install:$missing"
+	# The package lists are skipped when they are under six hours old: on a host
+	# that was just installed they are, and the update is most of a quarter minute.
+	# If the install then cannot find a package, it updates once and tries again.
+	if apt_lists_fresh; then
+		note "package lists are fresh; not refreshing them"
+		# shellcheck disable=SC2086
+		apt-get install -y -q --no-install-recommends $missing >/dev/null 2>&1 ||
+			{ note "that did not work with the old lists; refreshing them"; apt_update_and_install "$missing"; }
+	else
+		apt_update_and_install "$missing"
+	fi
 	for p in $missing; do
 		pkg_present "$p" || die "the package manager said yes, but $p is still missing"
 	done
@@ -163,16 +259,64 @@ install_packages() {
 }
 
 # ---- 3. the pelican program -------------------------------------------------
+# This step may run in the background, so what it finds goes to a file the
+# caller reads afterwards (see read_binary).
+save_binary() { printf "BIN='%s'\nREL_DIR='%s'\nPELICAN_SRC='%s'\n" "$BIN" "${REL_DIR:-}" "$PELICAN_SRC" >"$WORK/binary.env"; }
+read_binary() { [ -f "$WORK/binary.env" ] && . "$WORK/binary.env"; return 0; }
+
+# fetch_release: the release tarball, checked against sha256sums before anything
+# in it is unpacked (the recipe in pelican's docs/INSTALL.md, "Quick install").
+# Returns 1 for any reason it cannot, and the caller falls back to a source build.
+PELICAN_REPO=${PELICAN_REPO:-dev-dami/pelican}
+fetch_release() {
+	command -v gh >/dev/null 2>&1 || { note "no gh here, so no release download"; return 1; }
+	gh auth status >/dev/null 2>&1 || { note "gh is not signed in, so no release download (the repository is private)"; return 1; }
+	ver=${PELICAN_VERSION:-}
+	if [ -z "$ver" ]; then
+		ver=$(gh release list --repo "$PELICAN_REPO" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null | sed 's/^v//')
+	fi
+	case $ver in '' | *[!A-Za-z0-9._-]*) note "could not tell which release to download"; return 1 ;; esac
+	name=pelican-$ver-$(uname -m)-linux
+	if [ "$DRY" = 1 ]; then
+		note "would download release v$ver ($name.tar.gz, about 1.5 MiB) and check it against sha256sums"
+		return 0
+	fi
+	note "downloading release v$ver (about 1.5 MiB)"
+	rd=$WORK/release
+	mkdir -p "$rd"
+	gh release download "v$ver" --repo "$PELICAN_REPO" --dir "$rd" \
+		--pattern "$name.tar.gz" --pattern sha256sums >/dev/null 2>&1 ||
+		{ note "the download did not work"; return 1; }
+	# Exactly one line may mention our tarball, and it must be well formed.
+	awk -v f="$name.tar.gz" '
+		index($0, f) { n++; line = $0 }
+		END {
+			if (n != 1 || length(line) != 66 + length(f) || substr(line, 1, 64) !~ /^[0-9a-f]+$/ ||
+			    substr(line, 65, 2) != "  " || substr(line, 67) != f) exit 1
+			print line
+		}' "$rd/sha256sums" >"$rd/$name.sha256" ||
+		{ note "sha256sums has no single well-formed line for $name.tar.gz"; return 1; }
+	( cd "$rd" && sha256sum -c --strict "$name.sha256" >/dev/null 2>&1 ) ||
+		{ note "the download does not match its checksum; not using it"; return 1; }
+	tar -xzf "$rd/$name.tar.gz" -C "$rd" || return 1
+	[ -f "$rd/$name/install.sh" ] && [ -x "$rd/$name/bin/pelican" ] || { note "the tarball is not shaped as expected"; return 1; }
+	REL_DIR=$rd/$name
+	BIN=$REL_DIR/bin/pelican
+	ok "release v$ver downloaded and checked"
+}
+
 find_binary() {
 	step "Looking for the pelican program"
 	if [ -n "$BIN" ] && [ -x "$BIN" ]; then
 		ok "using $BIN (from PELICAN)"
+		save_binary
 		took
 		return 0
 	fi
 	if command -v pelican >/dev/null 2>&1 && pelican --version >/dev/null 2>&1; then
 		BIN=$(command -v pelican)
 		ok "already installed: $BIN ($(pelican --version 2>/dev/null))"
+		save_binary
 		took
 		return 0
 	fi
@@ -183,6 +327,8 @@ find_binary() {
 	if [ -n "$PELICAN_SRC" ] && [ -x "$PELICAN_SRC/zig-out/bin/pelican" ]; then
 		BIN=$PELICAN_SRC/zig-out/bin/pelican
 		ok "using the copy already built in $PELICAN_SRC"
+	elif [ "$FROM_SOURCE" != 1 ] && fetch_release; then
+		:
 	elif [ -n "$PELICAN_SRC" ] && [ -f "$PELICAN_SRC/build.zig" ] && command -v zig >/dev/null 2>&1; then
 		if [ "$DRY" = 1 ]; then
 			note "would build it: (cd $PELICAN_SRC && zig build -Doptimize=ReleaseSafe)"
@@ -195,7 +341,8 @@ find_binary() {
 		fi
 	else
 		say ""
-		say "  I cannot find the pelican program here and there is no source tree to build it from."
+		say "  I cannot find the pelican program here, could not download a release, and there"
+		say "  is no source tree (with zig) to build it from."
 		say "  A release tarball ships it (private repository, so the download needs gh signed in):"
 		say ""
 		say "    gh release download v<VER> --repo dev-dami/pelican --dir DIR \\"
@@ -207,6 +354,7 @@ find_binary() {
 		say "  Or point me at a source tree:  PELICAN_SRC=/path/to/pelican sudo -E sh setup.sh"
 		exit 1
 	fi
+	save_binary
 	took
 }
 
@@ -227,7 +375,9 @@ install_daemon() {
 		return 0
 	fi
 	installer=
-	if [ -n "$PELICAN_SRC" ] && [ -f "$PELICAN_SRC/packaging/install.sh" ]; then
+	if [ -n "${REL_DIR:-}" ] && [ -f "$REL_DIR/install.sh" ]; then
+		installer=$REL_DIR/install.sh
+	elif [ -n "$PELICAN_SRC" ] && [ -f "$PELICAN_SRC/packaging/install.sh" ]; then
 		installer=$PELICAN_SRC/packaging/install.sh
 	else
 		for c in "$SELF_DIR/install.sh" "$SELF_DIR/pelican-install.sh"; do
@@ -503,7 +653,91 @@ install_menu() {
 		ok "installed /usr/local/bin/flock-menu"
 	fi
 	desktop_wrapper
+	if [ "$DESKTOP" = 1 ]; then lazy_screen; fi
 	took
+}
+
+# The screen image is built the first time somebody asks for a screen, not
+# here: see flock-screen-build. This puts in place what that needs: the build
+# script, the network and profile settings, and a systemd path unit that starts
+# the build when the menu drops a request file.
+SCREEN_DIR=/run/flock
+PELICAN_TOML=${PELICAN_TOML:-/etc/pelican/pelican.toml}
+screen_units() {
+	cat >"$1/flock-screen.service" <<'UNIT'
+[Unit]
+Description=flock: build the screen image on first use
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/share/flock/flock-screen-build
+TimeoutStartSec=900
+UNIT
+	cat >"$1/flock-screen.path" <<'UNIT'
+[Unit]
+Description=flock: a helper asked for a screen
+
+[Path]
+PathExists=/run/flock/screen.request
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+	printf 'd %s 0775 root pelican -\n' "$SCREEN_DIR" >"$1/flock-screen.tmpfiles"
+}
+lazy_screen() {
+	src=$SELF_DIR/flock-screen-build
+	[ -f "$src" ] || die "flock-screen-build is missing next to setup.sh (expected $src)"
+	if [ "$DRY" = 1 ]; then
+		note "would install flock-screen-build in $DESKTOP_SHARE; the screen image is built the first time a screen is asked for (about 6 s), not now"
+		note "would add [networks.desktop] and [profiles.desktop] to $PELICAN_TOML if they are missing"
+		note "would install flock-screen.path and flock-screen.service in /etc/systemd/system"
+		return 0
+	fi
+	install -d -m 0755 -o root -g root "$DESKTOP_SHARE" || die "could not create $DESKTOP_SHARE"
+	if ! { [ -f "$DESKTOP_SHARE/flock-screen-build" ] && cmp -s "$src" "$DESKTOP_SHARE/flock-screen-build"; }; then
+		install -m 0755 -o root -g root "$src" "$DESKTOP_SHARE/flock-screen-build" ||
+			die "could not install $DESKTOP_SHARE/flock-screen-build"
+	fi
+	ok "the screen image will be built on first use (about 6 seconds, once)"
+	if [ -f "$PELICAN_TOML" ] && ! grep -q '^\[networks\.desktop\]' "$PELICAN_TOML"; then
+		cat >>"$PELICAN_TOML" <<'TOML'
+
+# flock: a screen needs a network that lets the compositor make AF_UNIX sockets,
+# and a profile that keeps the helper from being parked in the middle of a click.
+[networks.desktop]
+mode = "isolated"
+outbound = "none"
+ports = []
+unix_sockets = true
+
+[profiles.desktop]
+memory_min = "256MiB"
+memory_max = "2GiB"
+hibernate = false
+TOML
+		pelican config reload >/dev/null 2>&1 || warn "could not reload pelican's settings: systemctl restart pelican"
+		ok "added the screen network and profile to $PELICAN_TOML"
+	fi
+	if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+		ud=$WORK/units
+		mkdir -p "$ud"
+		screen_units "$ud"
+		install -d -m 0775 -o root -g pelican "$SCREEN_DIR" 2>/dev/null || install -d -m 0775 "$SCREEN_DIR"
+		install -m 0644 "$ud/flock-screen.tmpfiles" /etc/tmpfiles.d/flock-screen.conf
+		changed=0
+		for u in flock-screen.service flock-screen.path; do
+			if ! { [ -f "/etc/systemd/system/$u" ] && cmp -s "$ud/$u" "/etc/systemd/system/$u"; }; then
+				install -m 0644 "$ud/$u" "/etc/systemd/system/$u" || die "could not install /etc/systemd/system/$u"
+				changed=1
+			fi
+		done
+		if [ "$changed" = 1 ]; then systemctl daemon-reload; fi
+		systemctl enable --now flock-screen.path >/dev/null 2>&1 ||
+			warn "could not start flock-screen.path; the first screen request will ask to run flock-screen-build by hand"
+	else
+		note "no systemd here: run $DESKTOP_SHARE/flock-screen-build as root once to prepare the screen"
+	fi
 }
 
 # The screen tools are pelican's contrib/desktop: flock-desktop plus the
@@ -760,13 +994,13 @@ finish() {
 	ip=$(host_ip)
 	say ""
 	if [ "$DRY" = 1 ]; then
-		say "Dry run finished in $(( $(date +%s) - T_START ))s. Nothing was changed."
+		say "Dry run finished in $(elapsed "$T_START" | sed 's/\..*//')s. Nothing was changed."
 		say ""
 		say "Then it would end with:"
 		say "  ssh $HELPER_USER@$ip"
 		return 0
 	fi
-	say "Done in $(( $(date +%s) - T_START ))s."
+	say "Done in $(elapsed "$T_START" | sed 's/\..*//')s."
 	say ""
 	say "  ssh $HELPER_USER@$ip"
 	say ""
@@ -789,14 +1023,25 @@ finish() {
 	say "Run me again any time; every step checks before it changes anything."
 }
 
+# The order, and what overlaps. Packages and the pelican program do not need each
+# other, so they go at the same time; the daemon waits for the program, the agent
+# image waits for the packages (it copies busybox, git and the certificates) and
+# builds while the AI key is asked for, since a person typing takes longer than
+# the build. Nothing that is already in place is redone: every step checks.
+[ -n "${FLOCK_SOURCE_ONLY:-}" ] && return 0
 check_platform
-install_packages
-find_binary
+bg_start packages install_packages
+bg_start binary find_binary
+bg_join binary
+read_binary
 install_daemon
 socket_group
-agent_image
+bg_join packages
+bg_start agent agent_image
 store_key
 install_menu
 create_user
 ssh_front_door
+bg_join agent
 finish
+print_timings

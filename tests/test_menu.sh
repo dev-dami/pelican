@@ -48,6 +48,23 @@ turn)
 	printf 'Here is the answer you asked for.\n'
 	;;
 hibernate | resume | destroy) : ;;
+image)
+	# STUB_DESKTOP_FILE set: the desktop image exists only once that file does. The
+	# stub doubles as the builder systemd would start: when it finds the request
+	# file it builds (creates the file) or, with STUB_BUILD_FAIL, reports failure.
+	if [ "$2" = inspect ] && [ "$3" = desktop ] && [ -n "${STUB_DESKTOP_FILE:-}" ] && [ ! -f "$STUB_DESKTOP_FILE" ]; then
+		if [ -f "${FLOCK_SCREEN_REQUEST:-/nonexistent}" ]; then
+			rm -f "$FLOCK_SCREEN_REQUEST"
+			if [ -n "${STUB_BUILD_FAIL:-}" ]; then
+				printf 'failed: %s\n' "$STUB_BUILD_FAIL" >"$FLOCK_SCREEN_STATE"
+			else
+				: >"$STUB_DESKTOP_FILE"
+			fi
+		fi
+		[ -f "$STUB_DESKTOP_FILE" ] && exit 0
+		exit 1
+	fi
+	;;
 *) : ;;
 esac
 exit 0
@@ -251,6 +268,185 @@ if [ "$(id -u)" = 0 ]; then
 else
 	printf 'ok   not root: setup.sh --dry-run checks skipped\n'
 fi
+
+# ---- 17b. the screen image is built the first time a screen is asked for -----
+# A fake builder stands in for systemd + flock-screen-build: it waits for the
+# request file, then reports ready (or failed) the way the real one does.
+DESK_FILE=$WORK/desktop.built
+REQ=$WORK/screen.request
+STATE=$WORK/screen.state
+SCREEN_ENV="STUB_DESKTOP_FILE=$DESK_FILE FLOCK_SCREEN_REQUEST=$REQ FLOCK_SCREEN_STATE=$STATE FLOCK_SCREEN_POLL=0.2 FLOCK_SCREEN_WAIT=20"
+cat >"$BIN/pelican-lazy" <<'STUB'
+#!/bin/sh
+# A stub: records the argv it was given, answers the two calls the menu makes.
+printf '%s\n' "$*" >>"$STUB_LOG"
+case $1 in
+list) [ -f "$STUB_LIST" ] && cat "$STUB_LIST" ;;
+spawn)
+	printf 'spawned\n'
+	;;
+turn)
+	printf 'Here is the answer you asked for.\n'
+	;;
+hibernate | resume | destroy) : ;;
+image)
+	# STUB_DESKTOP_FILE set: the desktop image exists only once that file does. The
+	# stub doubles as the builder systemd would start: when it finds the request
+	# file it builds (creates the file) or, with STUB_BUILD_FAIL, reports failure.
+	if [ "$2" = inspect ] && [ "$3" = desktop ] && [ -n "${STUB_DESKTOP_FILE:-}" ] && [ ! -f "$STUB_DESKTOP_FILE" ]; then
+		if [ -f "${FLOCK_SCREEN_REQUEST:-/nonexistent}" ]; then
+			rm -f "$FLOCK_SCREEN_REQUEST"
+			if [ -n "${STUB_BUILD_FAIL:-}" ]; then
+				printf 'failed: %s\n' "$STUB_BUILD_FAIL" >"$FLOCK_SCREEN_STATE"
+			else
+				: >"$STUB_DESKTOP_FILE"
+			fi
+		fi
+		[ -f "$STUB_DESKTOP_FILE" ] && exit 0
+		exit 1
+	fi
+	;;
+*) : ;;
+esac
+exit 0
+STUB
+chmod +x "$BIN/pelican-lazy"
+list_with
+run_screen() { # run_screen <input>
+	: >"$LOG"
+	: >"$OUT"
+	printf '%b' "$1" |
+		env PELICAN="$BIN/pelican-lazy" STUB_LOG="$LOG" STUB_LIST="$LIST" FLOCK_DESKTOP="$BIN/desktop" \
+			$SCREEN_ENV sh "$MENU" >"$OUT" 2>"$ERR"
+}
+rm -f "$DESK_FILE" "$REQ" "$STATE"
+run_screen '2\n\n9\n'
+check "lazy screen: first request says it is getting the screen ready" contains "$OUT" "Getting the screen ready, about"
+check "lazy screen: it says this only happens once" contains "$OUT" "only happens the first time"
+check "lazy screen: the helper is started once the image exists" contains "$LOG" "desktop up helper-1"
+check "lazy screen: the request file was consumed by the builder" [ ! -f "$REQ" ]
+
+run_screen '2\n\n9\n'
+check "lazy screen: second request does not wait again" missing "$OUT" "Getting the screen ready"
+check "lazy screen: second request leaves no request file" [ ! -f "$REQ" ]
+check "lazy screen: second request starts the helper" contains "$LOG" "desktop up helper-1"
+
+rm -f "$DESK_FILE" "$REQ" "$STATE"
+STUB_BUILD_FAIL="no space left on device" run_screen '2\n\n9\n'
+check "lazy screen: a failed build is explained in plain words" contains "$OUT" "could not be made ready"
+check "lazy screen: the reason is shown" contains "$OUT" "no space left on device"
+check "lazy screen: nothing is started after a failed build" missing "$LOG" "desktop up"
+
+rm -f "$DESK_FILE" "$STATE"
+: >"$LOG"
+: >"$OUT"
+printf '2\n\n9\n' |
+	env PELICAN="$BIN/pelican-lazy" STUB_LOG="$LOG" STUB_LIST="$LIST" FLOCK_DESKTOP="$BIN/desktop" \
+		STUB_DESKTOP_FILE="$DESK_FILE" FLOCK_SCREEN_REQUEST="$WORK/no-such-dir/screen.request" \
+		FLOCK_SCREEN_STATE="$STATE" sh "$MENU" >"$OUT" 2>"$ERR"
+check "lazy screen: no way to ask says who to ask" contains "$OUT" "flock-screen-build"
+check "lazy screen: and starts nothing" missing "$LOG" "desktop up"
+
+# flock-screen-build against a stub pelican: builds once, then says ready.
+cat >"$BIN/pelican-builder" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$STUB_LOG"
+case "$1 $2 $3" in
+"image inspect desktop") [ -f "$STUB_DESKTOP_FILE" ] ;;
+"image inspect agent") exit 0 ;;
+"image extend agent") : >"$STUB_DESKTOP_FILE" ;;
+esac
+STUB
+chmod +x "$BIN/pelican-builder"
+rm -f "$DESK_FILE" "$STATE" "$REQ"
+: >"$LOG"
+: >"$REQ"
+env PELICAN="$BIN/pelican-builder" STUB_LOG="$LOG" STUB_DESKTOP_FILE="$DESK_FILE" \
+	FLOCK_SCREEN_STATE="$STATE" FLOCK_SCREEN_REQUEST="$REQ" sh "$ROOT/flock-screen-build"
+check "screen build: ends ready" contains "$STATE" "ready"
+check "screen build: extends the agent image into desktop" contains "$LOG" "image extend agent --name desktop"
+check "screen build: removes the request" [ ! -f "$REQ" ]
+: >"$LOG"
+env PELICAN="$BIN/pelican-builder" STUB_LOG="$LOG" STUB_DESKTOP_FILE="$DESK_FILE" \
+	FLOCK_SCREEN_STATE="$STATE" FLOCK_SCREEN_REQUEST="$REQ" sh "$ROOT/flock-screen-build"
+check "screen build: a second run builds nothing" missing "$LOG" "image extend"
+
+# ---- 17c. setup.sh: steps that overlap, timings, release download ------------
+# setup.sh sourced with FLOCK_SOURCE_ONLY=1 defines its functions and stops.
+src_setup() { FLOCK_SOURCE_ONLY=1 sh -c 'f=$1; shift; cmd=$*; set --; . "$f"; eval "$cmd"' _ "$SETUP" "$@"; }
+
+now_s=$(date +%s.%N)
+src_setup 'SEQ=0
+fa() { sleep 0.6; echo A-done; }
+fb() { sleep 0.6; echo B-done; }
+bg_start a fa; bg_start b fb; bg_join a; bg_join b' >"$OUT" 2>"$ERR"
+took_s=$(awk -v a="$now_s" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }')
+check "parallel: both jobs ran and their words are shown in order" sh -c "grep -n done '$OUT' | tr '\n' ' ' | grep -q 'A-done.*B-done'"
+check "parallel: two 0.6 s jobs overlap (took ${took_s}s, under 1.1)" awk -v t="$took_s" 'BEGIN { exit !(t < 1.1) }'
+
+now_s=$(date +%s.%N)
+src_setup 'SEQ=1
+fa() { sleep 0.4; echo A-done; }
+fb() { sleep 0.4; echo B-done; }
+bg_start a fa; bg_start b fb; bg_join a; bg_join b' >"$OUT" 2>"$ERR"
+took_s=$(awk -v a="$now_s" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }')
+check "sequential: --sequential runs them one after the other (took ${took_s}s, over 0.75)" awk -v t="$took_s" 'BEGIN { exit !(t > 0.75) }'
+
+src_setup 'SEQ=0
+fc() { echo about-to-fail; exit 3; }
+bg_start c fc; bg_join c; echo SHOULD-NOT-REACH' >"$OUT" 2>"$ERR"
+rc=$?
+check "parallel: a failed job stops setup" [ "$rc" != 0 ]
+check "parallel: the failed job's words are shown" contains "$OUT" "about-to-fail"
+check "parallel: and setup says which job failed" contains "$ERR" "c did not finish"
+check "parallel: nothing runs after the failure" missing "$OUT" "SHOULD-NOT-REACH"
+
+src_setup 'SEQ=0
+fd() { false; echo AFTER-FALSE; }
+bg_start d fd; bg_join d' >"$OUT" 2>"$ERR"
+check "parallel: a job keeps stopping at its first failing command" missing "$OUT" "AFTER-FALSE"
+
+src_setup 'SEQ=0 TIMINGS=1
+fe() { step "slow thing"; sleep 0.2; took; }
+bg_start e fe; bg_join e; print_timings' >"$OUT" 2>"$ERR"
+check "timings: --timings lists the step" contains "$OUT" "slow thing"
+check "timings: parallel jobs are marked" contains "$OUT" "(in parallel) e"
+check "timings: it prints the wall clock" contains "$OUT" "wall clock"
+src_setup 'SEQ=0 TIMINGS=0; fe() { step "slow thing"; took; }; fe; print_timings' >"$OUT" 2>"$ERR"
+check "timings: nothing extra without --timings" missing "$OUT" "wall clock"
+
+# a release download against a stub gh: checked before anything is unpacked
+GH=$WORK/ghbin
+mkdir -p "$GH"
+REL=$WORK/relsrc
+NAME=pelican-9.9.9-$(uname -m)-linux
+mkdir -p "$REL/$NAME/bin"
+printf '#!/bin/sh\necho pelican 9.9.9\n' >"$REL/$NAME/bin/pelican"
+chmod +x "$REL/$NAME/bin/pelican"
+printf '#!/bin/sh\n' >"$REL/$NAME/install.sh"
+tar -C "$REL" -czf "$REL/$NAME.tar.gz" "$NAME"
+( cd "$REL" && sha256sum "$NAME.tar.gz" >sha256sums )
+cat >"$GH/gh" <<'STUB'
+#!/bin/sh
+case "$1 $2" in
+"auth status") exit 0 ;;
+"release list") echo v9.9.9 ;;
+"release download")
+	while [ $# -gt 0 ]; do [ "$1" = --dir ] && d=$2; shift; done
+	cp "$GH_REL/$GH_NAME.tar.gz" "$GH_REL/sha256sums" "$d/"
+	[ -z "${GH_TAMPER:-}" ] || printf 'x' >>"$d/$GH_NAME.tar.gz"
+	;;
+esac
+STUB
+chmod +x "$GH/gh"
+rel_env="PATH=$GH:$PATH GH_REL=$REL GH_NAME=$NAME"
+env $rel_env sh -c 'FLOCK_SOURCE_ONLY=1; export FLOCK_SOURCE_ONLY; f=$1; set --; . "$f"; DRY=0; fetch_release && echo "BIN=$BIN" && echo "REL_DIR=$REL_DIR"' _ "$SETUP" >"$OUT" 2>"$ERR"
+check "release: a good tarball is downloaded and checked" contains "$OUT" "downloaded and checked"
+check "release: the binary comes from the tarball" sh -c "grep -q '^BIN=.*/$NAME/bin/pelican\$' '$OUT'"
+env $rel_env GH_TAMPER=1 sh -c 'FLOCK_SOURCE_ONLY=1; export FLOCK_SOURCE_ONLY; f=$1; set --; . "$f"; DRY=0; fetch_release || echo "rc=$?"' _ "$SETUP" >"$OUT" 2>"$ERR"
+check "release: a tampered tarball is refused" contains "$OUT" "does not match its checksum"
+check "release: and the caller is told no" contains "$OUT" "rc=1"
+check "release: --from-source is a known option" sh -c "sh '$SETUP' --help | grep -q -- --from-source"
 
 # ---- 18. Ctrl-C and Ctrl-Z leave the menu standing -------------------------
 # The menu has to run as a foreground child here: a non-interactive shell gives

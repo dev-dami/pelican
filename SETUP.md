@@ -4,7 +4,7 @@ flock is the friendly layer on top of [pelican](../pelican): pelican gives every
 AI helper its own sandbox, flock gives you one command to install it and one
 plain-language menu to use it. Nobody who logs in ever types a pelican command.
 
-## 30-second setup
+## Setup
 
 On a host where pelican is already installed, as root:
 
@@ -21,13 +21,58 @@ No AI key at hand? Add `--skip-key`: helpers start and screens work, and asking
 one anything waits until a key is stored (`sh setup.sh --key-file FILE`).
 Nervous? `sudo sh setup.sh --dry-run` prints every step and changes nothing.
 
-## Measured on a real host
+## How long it takes, honestly
 
-Times below are `time sh setup.sh --desktop --ssh --ssh-key <key> --skip-key` on
-Ubuntu 24.04 (kernel 6.8, 4 vCPU), with pelican 0.1.1 already installed, its
-images (`minimal`, `agent`, `desktop`) built, and the `--desktop` packages
-present. A first-ever run on a bare host adds `apt-get` and the image builds,
-which is minutes, not seconds.
+`sh setup.sh --timings` prints how long each step took and which ones overlapped.
+Setup is fast when its prerequisites are there and slow when it has to fetch or
+build them. It is about 30 seconds only in the first of the two fresh cases below,
+and only without `--desktop`. Read the table before believing a number.
+
+Measured on Ubuntu 24.04 (kernel 6.8, 4 vCPU, load average about 6 from other
+work, so these are pessimistic), pelican source 0.1.1, release v0.6.0-alpha.1:
+
+| Step (observed unless marked) | Time | Notes |
+| --- | --- | --- |
+| `apt-get update` | 11 s | 43 MB of indexes at about 5 MB/s |
+| apt download, core packages (busybox-static, git, ca-certificates) | about 14 MiB, 10 to 15 s | simulated size; `apt-get download` ran at about 1 MiB/s here |
+| apt download, `--desktop` packages (sway, wayvnc, foot, ...) | about 109 MiB extra, 25 to 110 s | simulated size (174 packages beyond a minimal image); wayvnc drags in ffmpeg libraries |
+| apt unpack and configure | not measured | the cache here already holds the packages |
+| release tarball: download + checksum + unpack | 1.6 s + 0.2 s | 1.5 MiB |
+| cold `zig build -Doptimize=ReleaseSmall` (fresh cache dirs) | **205 s** | 170 s of CPU; needs zig 0.16, which apt does not have |
+| `install.sh` (staged, `--no-systemd`) | 3.8 to 4.3 s | |
+| `pelican image create minimal` / `agent` | 0.2 s / 0.3 s | copies busybox and git from the host |
+| `pelican image extend agent --name desktop` | 5.2 s cold, 1.2 s warm | now built on first use, not at setup |
+| the rest of setup (group, restart, menu, login, sshd) | about 1 s | measured earlier: 0.95 s first run, 0.67 s second |
+
+What a whole run adds up to (the first row is measured end to end; the other two
+are the measured steps put together, not a stopwatch run on a bare machine):
+
+| Case | Wall time | What dominates |
+| --- | --- | --- |
+| Prerequisites present (pelican installed, packages there) | **about 1 s** [measured] | nothing |
+| Fresh Ubuntu 24.04, release download, no `--desktop` | **about 30 to 40 s** [estimated] | apt: 11 s index + 10 to 15 s download + unpack. The 1.8 s release fetch and the agent image hide behind it |
+| Same, with `--desktop` | about 1 to 2 minutes [estimated] | the 109 MiB of screen packages |
+| Fresh, building pelican from source (`--from-source`, or no gh sign-in) | about 3.5 minutes [estimated] | the 205 s cold zig build; apt (30 s) hides behind it |
+
+What the order does: packages and the pelican program are fetched at the same
+time; the agent image builds while the AI key is asked for; the screen image is
+not built until somebody asks for a screen. `--sequential` turns the overlap off
+for comparison. The overlap is covered by stub tests (two 0.6 s jobs take under
+1.1 s together) but has not been timed on a bare machine.
+
+The first screen asked for takes about 5 seconds, once. The menu says "Getting
+the screen ready, about 10 seconds". A helper cannot build images (they live in
+the daemon's own data directory), so the menu drops a request file and systemd's
+`flock-screen.path` starts `flock-screen-build` as root. Those two units are
+written by `setup.sh --desktop` but have not been exercised on a live host;
+without systemd, run `/usr/local/share/flock/flock-screen-build` as root once.
+
+The release is downloaded with `gh` (the repository is private) and checked
+against `sha256sums` before anything is unpacked; without a signed-in `gh`, setup
+falls back to a source build. `PELICAN_VERSION=x.y.z` picks a release; the default
+is the newest one listed, which can be newer than a source tree next to this repo.
+
+The earlier end-to-end runs, with everything in place:
 
 | Run | Wall time | What it did |
 | --- | --- | --- |

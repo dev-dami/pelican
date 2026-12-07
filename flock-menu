@@ -212,6 +212,46 @@ act_see() {
 # ---- screens ---------------------------------------------------------------
 have_screen_tools() { [ -x "$FLOCK_DESKTOP" ]; }
 
+# The screen image is built the first time somebody asks for a screen (setup does
+# not build it). The menu cannot build images itself, so it drops a request file;
+# systemd starts flock-screen-build for it, which reports in the state file.
+SCREEN_IMAGE=${PELICAN_DESKTOP_IMAGE:-desktop}
+FLOCK_SCREEN_REQUEST=${FLOCK_SCREEN_REQUEST:-/run/flock/screen.request}
+FLOCK_SCREEN_STATE=${FLOCK_SCREEN_STATE:-/run/flock/screen.state}
+FLOCK_SCREEN_SECONDS=${FLOCK_SCREEN_SECONDS:-10}  # the "about N seconds" (measured: 5 s cold, 1 s warm)
+FLOCK_SCREEN_WAIT=${FLOCK_SCREEN_WAIT:-300}       # give up after this many seconds
+FLOCK_SCREEN_POLL=${FLOCK_SCREEN_POLL:-1}
+
+screen_image_ready() { "$PELICAN" image inspect "$SCREEN_IMAGE" >/dev/null 2>&1; }
+
+# ensure_screen_image: 0 when the screen image exists, after building it if need be.
+ensure_screen_image() {
+	screen_image_ready && return 0
+	printf '  Getting the screen ready, about %s seconds. This only happens the first time.\n' "$FLOCK_SCREEN_SECONDS"
+	rm -f "$FLOCK_SCREEN_STATE" 2>/dev/null
+	if ! ( : >"$FLOCK_SCREEN_REQUEST" ) 2>/dev/null; then
+		printf '  I could not ask for it. Ask whoever set this up to run:\n'
+		printf '    sudo /usr/local/share/flock/flock-screen-build\n'
+		return 1
+	fi
+	waited=0
+	while [ "$waited" -lt "$FLOCK_SCREEN_WAIT" ]; do
+		if screen_image_ready; then return 0; fi
+		case $(cat "$FLOCK_SCREEN_STATE" 2>/dev/null) in
+		failed*)
+			printf '  The screen could not be made ready. This is what it said:\n\n'
+			sed 's/^failed: *//; s/^/    /' "$FLOCK_SCREEN_STATE"
+			return 1
+			;;
+		esac
+		sleep "$FLOCK_SCREEN_POLL"
+		waited=$((waited + 1))
+	done
+	printf '  The screen is taking much longer than it should. Try again in a minute,\n'
+	printf '  or ask whoever set this up to run: sudo /usr/local/share/flock/flock-screen-build\n'
+	return 1
+}
+
 no_screen_tools() {
 	printf '  The screen tools are not installed on this computer.\n'
 	printf '  Ask whoever set this up to run the setup again with --desktop.\n'
@@ -225,6 +265,7 @@ act_start_screen() {
 		no_screen_tools
 		return 0
 	fi
+	ensure_screen_image || return 0
 	name=$(next_name)
 	printf '  Getting %s ready with a screen of its own...\n' "$name"
 	err=$TMP/flock-menu-$$.err
