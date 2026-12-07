@@ -28,12 +28,21 @@ pub fn Station(comptime In: type, comptime Out: type, comptime Ctx: type, compti
         pub fn start(self: *Self) !void {
             self.group = rtp.Group.init(self.rt);
             self.alive = self.lanes;
+            if (self.lanes == 0) return error.NoLanes;
             var started: u32 = 0;
             errdefer {
-                self.alive -= self.lanes - started;
-                self.group.cancelAll();
+                // Lanes already running must be over before the caller frees
+                // the channels and context they use.
+                self.group.cancelAndJoin();
+                self.group.deinit();
             }
             while (started < self.lanes) : (started += 1) try self.group.spawn(lane, .{self});
+        }
+
+        /// Cancel and join every lane (rollback of a started station).
+        pub fn stop(self: *Self) void {
+            self.group.cancelAndJoin();
+            self.group.deinit();
         }
 
         /// Wait for all lanes. Returns the first lane error (not handler errors).
@@ -96,12 +105,28 @@ pub const Line = struct {
     }
 
     /// `stations` is a tuple of *Station values.
+    /// Start every station; if one fails, the ones already started are
+    /// cancelled and joined before the error is returned.
     pub fn startAll(stations: anytype) !void {
-        inline for (stations) |s| try s.start();
+        inline for (stations, 0..) |s, i| {
+            s.start() catch |e| {
+                inline for (stations, 0..) |p, j| {
+                    if (j < i) p.stop();
+                }
+                return e;
+            };
+        }
     }
 
+    /// Wait for every station, then return the first lane error (or wait
+    /// failure) seen; handler errors are counted per station, not here.
     pub fn waitAll(stations: anytype) !void {
-        inline for (stations) |s| _ = try s.wait();
+        var first: ?anyerror = null;
+        inline for (stations) |s| {
+            const e: ?anyerror = s.wait() catch |err| err;
+            if (first == null) first = e;
+        }
+        if (first) |e| return e;
     }
 };
 

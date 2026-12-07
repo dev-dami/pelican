@@ -157,7 +157,8 @@ pub fn parseResponse(arena: Allocator, body: []const u8) m.Error!m.Response {
         } });
     };
     const fr = m.getStr(c0, "finish_reason") orelse "stop";
-    var stop: m.StopReason = if (std.mem.eql(u8, fr, "tool_calls")) .tool_use else if (std.mem.eql(u8, fr, "length")) .max_tokens else if (std.mem.eql(u8, fr, "content_filter")) .refusal else .end_turn;
+    const refused = if (m.getStr(msg, "refusal")) |rf| rf.len > 0 else false;
+    var stop: m.StopReason = if (refused) .refusal else if (std.mem.eql(u8, fr, "tool_calls")) .tool_use else if (std.mem.eql(u8, fr, "length")) .max_tokens else if (std.mem.eql(u8, fr, "content_filter")) .refusal else .end_turn;
     for (blocks.items) |b| if (b == .tool_use and stop == .end_turn) {
         stop = .tool_use; // some servers say "stop" with tool calls
     };
