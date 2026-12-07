@@ -1,0 +1,539 @@
+#!/bin/sh
+# flock-menu: the whole of what a helper sees when it logs in.
+#
+# Plain words only: no "instance", no "spawn", no "container", no "daemon".
+# It never starts a shell, so logging in cannot get anyone a prompt.
+# Ctrl-C and Ctrl-Z are trapped: they print a line and leave you where you were.
+#
+# Talk to a different pelican: PELICAN=/path/to/pelican
+# A screen viewer to open helpers with: FLOCK_DESKTOP=/path/to/flock-desktop
+set -u
+
+PELICAN=${PELICAN:-pelican}
+FLOCK_DESKTOP=${FLOCK_DESKTOP:-/usr/local/bin/flock-desktop}
+TMP=${TMPDIR:-/tmp}
+
+# A helper with a screen must not be sent to sleep in the middle of a click, so
+# it starts with the profile setup.sh's config sets up (see SETUP.md). The
+# screen settings themselves sit next to the screen tools and need no variable.
+PELICAN_DESKTOP_PROFILE=${PELICAN_DESKTOP_PROFILE:-desktop}
+export PELICAN_DESKTOP_PROFILE
+
+# ---- picking apart what the service tells us --------------------------------
+# It answers with one long line: {"helpers":[{"name":"helper-1","state":"..."}]}
+# Older releases call the rows "instances"; both are read here, because a menu
+# that goes blank after an upgrade is worse than one that guesses.
+rows_of() {
+	tr -d '\n' |
+		sed 's/^[^{]*{"instances":\[//; s/^[^{]*{"helpers":\[//; s/\]}.*$//; s/},{"name":"/}\
+{"name":"/g'
+}
+
+names_of() { sed -n 's/^{"name":"\([^"]*\)".*/\1/p'; }
+
+# field <key>: the leftmost "<key>":"<value>" of one row on stdin.
+field() {
+	awk -v key="$1" '{
+		pat = "\"" key "\":\""
+		i = index($0, pat)
+		if (i == 0) next
+		s = substr($0, i + length(pat))
+		j = index(s, "\"")
+		if (j == 0) next
+		print substr(s, 1, j - 1)
+	}'
+}
+
+load() {
+	ROWS=$("$PELICAN" list --json 2>/dev/null) || {
+		ROWS=
+		return 1
+	}
+	return 0
+}
+
+names_now() { printf '%s' "${ROWS:-}" | rows_of | names_of; }
+
+state_of() {
+	printf '%s' "${ROWS:-}" | rows_of |
+		sed -n 's/^{"name":"'"$1"'".*/&/p' | sed -n '1p' | field state
+}
+
+# What the state means, in words a person would use.
+say_state() {
+	case $1 in
+	running | turn) printf 'working on something' ;;
+	queued) printf 'waiting to start work' ;;
+	parked | reclaimed) printf 'dozing' ;;
+	hibernated | evicted) printf 'resting' ;;
+	created | active | idle) printf 'ready' ;;
+	failed) printf 'stuck and needs a look' ;;
+	*) printf 'not telling me much right now' ;;
+	esac
+}
+
+# ---- talking to the person --------------------------------------------------
+blank() { printf '\n'; }
+
+unreachable() {
+	blank
+	printf '  I cannot reach the helper service on this computer.\n'
+	printf '  Ask whoever set this up to run the setup again.\n'
+}
+
+pause_back() {
+	printf '\n  Press Enter to go back to the menu. '
+	IFS= read -r _ || blank
+	SIGNALED=0
+}
+
+# next_name: helper-1, helper-2, ... whichever number is free.
+next_name() {
+	n=1
+	while :; do
+		taken=0
+		for h in $(names_now); do
+			if [ "$h" = "helper-$n" ]; then
+				taken=1
+				break
+			fi
+		done
+		if [ "$taken" = 0 ]; then
+			printf 'helper-%s' "$n"
+			return 0
+		fi
+		n=$((n + 1))
+	done
+}
+
+# pick_helper: sets PICKED to a helper's name. 1 = nothing picked.
+pick_helper() {
+	names=$(names_now)
+	if [ -z "$names" ]; then
+		blank
+		printf '  You do not have a helper yet. Pick 1 to start one.\n'
+		return 1
+	fi
+	count=0
+	for h in $names; do count=$((count + 1)); done
+	if [ "$count" = 1 ]; then
+		for h in $names; do PICKED=$h; done
+		return 0
+	fi
+	blank
+	printf '  Which one?\n\n'
+	i=0
+	for h in $names; do
+		i=$((i + 1))
+		printf '    %s) %s - %s\n' "$i" "$h" "$(say_state "$(state_of "$h")")"
+	done
+	printf '\n  Number: '
+	if ! IFS= read -r choice; then
+		SIGNALED=0
+		blank
+		return 1
+	fi
+	case $choice in
+	'' | *[!0-9]*)
+		printf '  That was not a number, so I did nothing.\n'
+		return 1
+		;;
+	esac
+	i=0
+	for h in $names; do
+		i=$((i + 1))
+		if [ "$i" = "$choice" ]; then
+			PICKED=$h
+			return 0
+		fi
+	done
+	printf '  No helper has that number, so I did nothing.\n'
+	return 1
+}
+
+# ---- what each entry does ------------------------------------------------------
+act_start() {
+	name=$(next_name)
+	printf '\n  Getting %s ready...\n' "$name"
+	if out=$("$PELICAN" spawn "$name" --agent claude 2>&1 >/dev/null); then
+		printf '  %s is ready. Pick 2 to ask it something.\n' "$name"
+	else
+		printf '  That did not work. This is what it said:\n\n'
+		printf '%s\n' "$out" | sed 's/^/    /'
+	fi
+}
+
+act_ask() {
+	pick_helper || return 0
+	name=$PICKED
+	blank
+	printf '  What do you want to ask %s?\n  ' "$name"
+	if ! IFS= read -r question; then
+		SIGNALED=0
+		blank
+		return 0
+	fi
+	SIGNALED=0
+	if [ -z "$question" ]; then
+		printf '  (nothing asked, nothing done)\n'
+		return 0
+	fi
+	err=$TMP/flock-menu-$$.err
+	blank
+	printf '  Asking %s...\n\n' "$name"
+	if "$PELICAN" turn "$name" "$question" --wake 2>"$err"; then
+		blank
+	else
+		code=$?
+		blank
+		printf '  That did not work (code %s). This is what it said:\n\n' "$code"
+		tail -n 20 "$err" 2>/dev/null | sed 's/^/    /'
+	fi
+	rm -f "$err"
+}
+
+act_see() {
+	if ! load; then
+		unreachable
+		return 0
+	fi
+	names=$(names_now)
+	blank
+	if [ -z "$names" ]; then
+		printf '  You do not have any helpers yet. Pick 1 to start one.\n'
+		return 0
+	fi
+	printf '  Your helpers:\n\n'
+	for h in $names; do
+		printf '    %-20s %s\n' "$h" "$(say_state "$(state_of "$h")")"
+	done
+}
+
+# ---- screens ---------------------------------------------------------------
+have_screen_tools() { [ -x "$FLOCK_DESKTOP" ]; }
+
+# The screen image is built the first time somebody asks for a screen (setup does
+# not build it). The menu cannot build images itself, so it drops a request file;
+# systemd starts flock-screen-build for it, which reports in the state file.
+SCREEN_IMAGE=${PELICAN_DESKTOP_IMAGE:-desktop}
+FLOCK_SCREEN_REQUEST=${FLOCK_SCREEN_REQUEST:-/run/flock/screen.request}
+FLOCK_SCREEN_STATE=${FLOCK_SCREEN_STATE:-/run/flock/screen.state}
+FLOCK_SCREEN_SECONDS=${FLOCK_SCREEN_SECONDS:-10}  # the "about N seconds" (measured: 5 s cold, 1 s warm)
+FLOCK_SCREEN_WAIT=${FLOCK_SCREEN_WAIT:-300}       # give up after this many seconds
+FLOCK_SCREEN_POLL=${FLOCK_SCREEN_POLL:-1}
+
+screen_image_ready() { "$PELICAN" image inspect "$SCREEN_IMAGE" >/dev/null 2>&1; }
+
+# ensure_screen_image: 0 when the screen image exists, after building it if need be.
+ensure_screen_image() {
+	screen_image_ready && return 0
+	printf '  Getting the screen ready, about %s seconds. This only happens the first time.\n' "$FLOCK_SCREEN_SECONDS"
+	rm -f "$FLOCK_SCREEN_STATE" 2>/dev/null
+	if ! ( : >"$FLOCK_SCREEN_REQUEST" ) 2>/dev/null; then
+		printf '  I could not ask for it. Ask whoever set this up to run:\n'
+		printf '    sudo /usr/local/share/flock/flock-screen-build\n'
+		return 1
+	fi
+	waited=0
+	while [ "$waited" -lt "$FLOCK_SCREEN_WAIT" ]; do
+		if screen_image_ready; then return 0; fi
+		case $(cat "$FLOCK_SCREEN_STATE" 2>/dev/null) in
+		failed*)
+			printf '  The screen could not be made ready. This is what it said:\n\n'
+			sed 's/^failed: *//; s/^/    /' "$FLOCK_SCREEN_STATE"
+			return 1
+			;;
+		esac
+		sleep "$FLOCK_SCREEN_POLL"
+		waited=$((waited + 1))
+	done
+	printf '  The screen is taking much longer than it should. Try again in a minute,\n'
+	printf '  or ask whoever set this up to run: sudo /usr/local/share/flock/flock-screen-build\n'
+	return 1
+}
+
+no_screen_tools() {
+	printf '  The screen tools are not installed on this computer.\n'
+	printf '  Ask whoever set this up to run the setup again with --desktop.\n'
+	printf '  Nothing is broken; you can still start and ask helpers.\n'
+}
+
+# act_start_screen: a helper that has a screen of its own from the start.
+act_start_screen() {
+	blank
+	if ! have_screen_tools; then
+		no_screen_tools
+		return 0
+	fi
+	ensure_screen_image || return 0
+	name=$(next_name)
+	printf '  Getting %s ready with a screen of its own...\n' "$name"
+	err=$TMP/flock-menu-$$.err
+	if "$FLOCK_DESKTOP" up "$name" >/dev/null 2>"$err"; then
+		printf '  %s is ready and has its own screen.\n' "$name"
+		printf '  Pick 3 to ask it something, or 5 to look at its screen.\n'
+	else
+		printf '  That did not work. This is what it said:\n\n'
+		tail -n 20 "$err" 2>/dev/null | sed 's/^/    /'
+	fi
+	rm -f "$err"
+}
+
+# Where a picture goes: the helper's own home, so it is easy to find again.
+picture_dir() {
+	if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ]; then
+		printf '%s' "$HOME"
+	else
+		printf '%s' "$TMP"
+	fi
+}
+
+# The first picture viewer this machine has that works in a text window.
+picture_viewer() {
+	for v in chafa viu timg img2txt catimg; do
+		if command -v "$v" >/dev/null 2>&1; then
+			printf '%s' "$v"
+			return 0
+		fi
+	done
+	return 1
+}
+
+show_picture() {
+	viewer=$(picture_viewer) || return 1
+	"$viewer" "$1"
+}
+
+picture_of() {
+	name=$1
+	out=$(picture_dir)/screen-$name-$(date +%Y%m%d-%H%M%S).png
+	blank
+	printf '  Taking a picture of %s'"'"'s screen...\n\n' "$name"
+	err=$TMP/flock-menu-$$.err
+	if "$FLOCK_DESKTOP" shot "$name" "$out" >/dev/null 2>"$err"; then
+		if show_picture "$out"; then
+			blank
+			printf '  That was %s'"'"'s screen just now. The picture is saved in\n  %s\n' "$name" "$out"
+		else
+			printf '  The picture is saved in\n\n    %s\n\n' "$out"
+			printf '  Open that file to see it (I cannot draw pictures in this window).\n'
+		fi
+	else
+		printf '  That did not work. This is what it said:\n\n'
+		tail -n 20 "$err" 2>/dev/null | sed 's/^/    /'
+	fi
+	rm -f "$err"
+}
+
+# This computer's own address, for the one-line tip a laptop needs.
+host_addr() {
+	addr=$(ip route get 1.1.1.1 2>/dev/null |
+		awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }')
+	if [ -z "$addr" ]; then
+		addr=$(hostname -I 2>/dev/null | awk '{ print $1 }')
+	fi
+	printf '%s' "${addr:-this-computer}"
+}
+
+live_view_of() {
+	name=$1
+	blank
+	printf '  Opening a live view of %s...\n\n' "$name"
+	err=$TMP/flock-menu-$$.err
+	if out=$("$FLOCK_DESKTOP" watch "$name" 2>"$err"); then
+		addr=$(printf '%s\n' "$out" | sed -n 's/^VNC: connect a client to \(.*\) port \([0-9][0-9]*\).*/\1:\2/p' | sed -n '1p')
+		if [ -z "$addr" ]; then
+			addr=$(printf '%s\n' "$out" | sed -n 's/.* -> \([^ ]*\) (private).*/\1/p' | sed -n '1p')
+		fi
+		if [ -z "$addr" ]; then
+			printf '  The view is running, but I could not read its address. It said:\n\n'
+			printf '%s\n' "$out" | sed 's/^/    /'
+		else
+			host=${addr%:*}
+			port=${addr##*:}
+			printf '  Open a viewer at %s\n\n' "$addr"
+			printf '  Any viewer that speaks VNC will do. The view belongs to this\n'
+			printf '  login, so the viewer has to run as the same person: on this\n'
+			printf '  computer itself, that works as it is. From a laptop, one line\n'
+			printf '  would carry it over:\n\n'
+			printf '    ssh -L %s:%s:%s %s@%s\n\n' \
+				"$port" "$host" "$port" "$(id -un 2>/dev/null || printf helper)" "$(host_addr)"
+			printf '  That line is refused today: this login may not forward ports,\n'
+			printf '  on purpose. From a laptop, "a picture of the screen now" is the\n'
+			printf '  way to look instead.\n'
+		fi
+	else
+		printf '  That did not work. This is what it said:\n\n'
+		tail -n 20 "$err" 2>/dev/null | sed 's/^/    /'
+	fi
+	rm -f "$err"
+}
+
+act_watch() {
+	pick_helper || return 0
+	name=$PICKED
+	blank
+	if ! have_screen_tools; then
+		printf '  %s has no screen to watch here.\n' "$name"
+		no_screen_tools
+		return 0
+	fi
+	printf '  %s'"'"'s screen:\n\n' "$name"
+	printf '    1) See a picture of the screen now\n'
+	printf '    2) Open a live view\n'
+	printf '    3) Go back\n'
+	blank
+	printf '  Which one? (1-3) '
+	if ! IFS= read -r choice; then
+		SIGNALED=0
+		blank
+		return 0
+	fi
+	SIGNALED=0
+	case $choice in
+	1) picture_of "$name" ;;
+	2) live_view_of "$name" ;;
+	3 | '') ;; # back: nothing to do
+	*) printf '  Pick 1, 2 or 3. Nothing else does anything here.\n' ;;
+	esac
+}
+
+act_rest() {
+	pick_helper || return 0
+	name=$PICKED
+	state=$(state_of "$name")
+	case $state in
+	hibernated | evicted)
+		printf '\n  %s is already resting.\n' "$name"
+		return 0
+		;;
+	esac
+	printf '\n  Letting %s rest...\n' "$name"
+	if out=$("$PELICAN" hibernate "$name" 2>&1 >/dev/null); then
+		printf '  It is resting now. It keeps everything it was working on.\n'
+	else
+		printf '  That did not work. This is what it said:\n\n'
+		printf '%s\n' "$out" | sed 's/^/    /'
+	fi
+}
+
+act_wake() {
+	pick_helper || return 0
+	name=$PICKED
+	state=$(state_of "$name")
+	case $state in
+	created | active | idle | running | turn)
+		printf '\n  %s is already awake.\n' "$name"
+		return 0
+		;;
+	esac
+	printf '\n  Waking %s...\n' "$name"
+	if out=$("$PELICAN" resume "$name" 2>&1 >/dev/null); then
+		printf '  It is awake and has everything it had before.\n'
+	else
+		printf '  That did not work. This is what it said:\n\n'
+		printf '%s\n' "$out" | sed 's/^/    /'
+	fi
+}
+
+act_goodbye() {
+	pick_helper || return 0
+	name=$PICKED
+	blank
+	printf '  Saying goodbye to %s throws away everything it was working on.\n' "$name"
+	printf '  It cannot be undone.  Say goodbye to %s? (y/N) ' "$name"
+	if ! IFS= read -r answer; then
+		SIGNALED=0
+		blank
+		printf '  (kept it)\n'
+		return 0
+	fi
+	SIGNALED=0
+	case $answer in
+	y | Y | yes | YES | Yes) ;;
+	*)
+		printf '  (kept it)\n'
+		return 0
+		;;
+	esac
+	if out=$("$PELICAN" destroy "$name" 2>&1 >/dev/null); then
+		printf '  %s is gone.\n' "$name"
+	else
+		printf '  That did not work. This is what it said:\n\n'
+		printf '%s\n' "$out" | sed 's/^/    /'
+	fi
+}
+
+# ---- the menu --------------------------------------------------------------
+# A trapped signal interrupts read(), which then reports failure just as a
+# closed input does. SIGNALED tells the two apart: a signal redraws the menu,
+# end of input leaves.
+SIGNALED=0
+on_int() {
+	SIGNALED=1
+	printf '\n  (Ctrl-C: nothing is lost. Pick a number, or 9 to leave.)\n'
+}
+on_stop() {
+	SIGNALED=1
+	printf '\n  (Ctrl-Z does nothing here. Pick a number, or 9 to leave.)\n'
+}
+trap on_int INT
+trap on_stop TSTP
+
+count_helpers() {
+	names=$(names_now)
+	n=0
+	for h in $names; do n=$((n + 1)); done
+	printf '%s' "$n"
+}
+
+while :; do
+	load || ROWS=
+	blank
+	printf '  ==============================================\n'
+	printf '    Your helpers'
+	if [ -n "${ROWS:-}" ]; then
+		printf ' (%s)' "$(count_helpers)"
+	fi
+	blank
+	printf '  ==============================================\n'
+	blank
+	printf '    1) Start a new helper\n'
+	printf '    2) Start a helper with its own screen\n'
+	printf '    3) Ask a helper something\n'
+	printf '    4) See what my helpers are doing\n'
+	printf '    5) Watch a helper'"'"'s screen\n'
+	printf '    6) Let a helper rest\n'
+	printf '    7) Wake a helper\n'
+	printf '    8) Say goodbye to a helper\n'
+	printf '    9) Leave\n'
+	blank
+	printf '  What would you like? (1-9) '
+	if ! IFS= read -r choice; then
+		if [ "$SIGNALED" = 1 ]; then
+			SIGNALED=0
+			continue
+		fi
+		blank
+		printf '  Bye. Your helpers keep going; log back in any time.\n'
+		exit 0
+	fi
+	SIGNALED=0
+	case $choice in
+	1) act_start; pause_back ;;
+	2) act_start_screen; pause_back ;;
+	3) act_ask; pause_back ;;
+	4) act_see; pause_back ;;
+	5) act_watch; pause_back ;;
+	6) act_rest; pause_back ;;
+	7) act_wake; pause_back ;;
+	8) act_goodbye; pause_back ;;
+	9 | q | Q)
+		blank
+		printf '  Bye. Your helpers keep going; log back in any time.\n'
+		exit 0
+		;;
+	'') ;; # just Enter: show the menu again
+	*) printf '\n  Pick a number from 1 to 9. Nothing else does anything here.\n' ;;
+	esac
+done
