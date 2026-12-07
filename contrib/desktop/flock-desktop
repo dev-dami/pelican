@@ -1,0 +1,257 @@
+#!/bin/sh
+# flock-desktop: drive a headless X11-free desktop in a Pelican sandbox.
+#
+# Runs on the HOST, next to a running `pelican` daemon. It keeps one instance
+# ("NAME") holding a headless sway compositor (WLR_BACKENDS=headless, pixman),
+# and every subcommand is a thin wrapper over `pelican exec` and `pelican proc`:
+#
+#   flock-desktop up NAME           spawn NAME if needed, write sway.conf, start sway
+#   flock-desktop shot NAME OUT.png grim the screen and copy the PNG to the host
+#   flock-desktop move NAME X Y     put the cursor at X,Y
+#   flock-desktop click NAME X Y [left|right]
+#   flock-desktop type NAME TEXT    type TEXT into the focused window
+#   flock-desktop key NAME KEY      press one wtype key name (e.g. Return, Tab)
+#   flock-desktop run NAME CMD...   launch an app on the desktop (detached)
+#   flock-desktop watch NAME        start wayvnc + a private port forward
+#   flock-desktop down NAME         destroy the instance and its workspace
+#
+# The image and the network policy come from PELICAN_DESKTOP_IMAGE (default
+# desktop) and PELICAN_DESKTOP_NETWORK (default desktop, which must have
+# unix_sockets = true: a Wayland compositor needs AF_UNIX). See README.md here
+# for building the image and the policy.
+set -eu
+
+PROG=flock-desktop
+say() { printf '%s: %s\n' "$PROG" "$*"; }
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+PELICAN=${PELICAN:-pelican}
+IMAGE=${PELICAN_DESKTOP_IMAGE:-desktop}
+NETWORK=${PELICAN_DESKTOP_NETWORK:-desktop}
+RUNTIME=${PELICAN_DESKTOP_RUNTIME:-/tmp/xdg}
+VNC_PORT=${PELICAN_DESKTOP_VNC_PORT:-5900}
+DISPLAY_NAME=${PELICAN_DESKTOP_DISPLAY:-wayland-1}
+CONF=${PELICAN_DESKTOP_CONF:-$(dirname "$0")/sway.conf}
+# Optional [profiles.<name>]: set hibernate = false there, or the governor can
+# evict the desktop in the middle of a session whenever host memory pressure
+# passes instance.memory_pressure_max.
+PROFILE=${PELICAN_DESKTOP_PROFILE:-}
+
+usage() {
+	cat <<'EOF'
+Usage: flock-desktop <command> [args]
+
+  up NAME                 spawn NAME if missing, write sway.conf, start sway
+  shot NAME OUT.png       screenshot the desktop into OUT.png on this host
+  move NAME X Y           move the cursor to X,Y
+  click NAME X Y [btn]    click at X,Y (btn: left or right, default left)
+  type NAME TEXT          type TEXT into the focused window
+  key NAME KEY            press one key by name (wtype -k, e.g. Return, Tab)
+  run NAME CMD...         launch CMD on the desktop (detached process)
+  watch NAME              start wayvnc and a private forward; print the address
+  down NAME               destroy the instance and its workspace
+
+Environment: PELICAN (binary, default pelican), PELICAN_DESKTOP_IMAGE
+(desktop), PELICAN_DESKTOP_NETWORK (desktop), PELICAN_DESKTOP_PROFILE (none),
+PELICAN_DESKTOP_RUNTIME (/tmp/xdg), PELICAN_DESKTOP_VNC_PORT (5900),
+PELICAN_DESKTOP_CONF (sway.conf next to this script).
+EOF
+}
+
+# quote one argument for the instance's /bin/sh
+sq() {
+	printf "'"
+	printf '%s' "$1" | sed "s/'/'\\\\''/g"
+	printf "'"
+}
+
+# The environment every in-instance command needs. SWAYSOCK is discovered
+# rather than assumed: sway names its IPC socket after its own pid.
+in_env() {
+	printf 'export XDG_RUNTIME_DIR=%s WAYLAND_DISPLAY=%s LC_ALL=C.UTF-8 LANG=C.UTF-8\n' \
+		"$RUNTIME" "$DISPLAY_NAME"
+	printf 'SWAYSOCK=$(ls %s/sway-ipc.*.sock 2>/dev/null | head -n 1); export SWAYSOCK\n' "$RUNTIME"
+}
+
+# in_inst NAME 'script': run a shell script inside the instance
+in_inst() {
+	_inst=$1
+	_script=$2
+	$PELICAN exec "$_inst" -- /bin/sh -c "$(in_env)
+$_script"
+}
+
+has_inst() {
+	$PELICAN list | awk 'NR > 1 { print $1 }' | grep -qx "$1"
+}
+
+has_proc() {
+	$PELICAN proc ls "$1" | awk 'NR > 1 { print $1 }' | grep -qx "$2"
+}
+
+# has_comm NAME COMM: is a process called COMM running inside NAME? Apps
+# started with `pelican exec --detach` are not in `proc ls`, so this asks the
+# instance's own /proc.
+has_comm() {
+	case $2 in
+	'' | *[!A-Za-z0-9._+-]*) die "has_comm: '$2' is not a process name" ;;
+	esac
+	in_inst "$1" "for d in /proc/[0-9]*; do read c < \$d/comm 2>/dev/null && [ \"\$c\" = '$2' ] && exit 0; done; exit 1" >/dev/null 2>&1
+}
+
+need_inst() {
+	has_inst "$1" || die "no instance '$1' (run: flock-desktop up $1)"
+}
+
+# --- subcommands ----------------------------------------------------------
+
+cmd_up() {
+	name=$1
+	[ -f "$CONF" ] || die "no sway config at $CONF (set PELICAN_DESKTOP_CONF)"
+	if has_inst "$name"; then
+		say "instance $name exists; reusing it"
+	else
+		say "spawning $name (image $IMAGE, network $NETWORK${PROFILE:+, profile $PROFILE})"
+		$PELICAN spawn "$name" --image "$IMAGE" --network "$NETWORK" \
+			${PROFILE:+--profile "$PROFILE"} -- sleep infinity >/dev/null ||
+			die "spawn failed; is image '$IMAGE' built and network '$NETWORK' in pelican.toml?"
+	fi
+	$PELICAN write "$name" sway.conf <"$CONF" >/dev/null
+	in_inst "$name" "mkdir -p $RUNTIME && chmod 700 $RUNTIME" >/dev/null
+	if has_proc "$name" sway; then
+		say "sway already running"
+	else
+		$PELICAN proc start "$name" sway --restart never \
+			--env "XDG_RUNTIME_DIR=$RUNTIME,WLR_BACKENDS=headless,WLR_RENDERER=pixman,WLR_LIBINPUT_NO_DEVICES=1,XDG_SESSION_TYPE=wayland" \
+			-- /usr/bin/sway -c /workspace/sway.conf >/dev/null
+	fi
+	i=0
+	while [ "$i" -lt 100 ]; do
+		if in_inst "$name" "test -S $RUNTIME/$DISPLAY_NAME && /usr/bin/swaymsg -t get_version >/dev/null 2>&1" >/dev/null 2>&1; then
+			say "desktop up on $name (${DISPLAY_NAME}, HEADLESS-1)"
+			return 0
+		fi
+		i=$((i + 1))
+		sleep 0.2
+	done
+	$PELICAN proc attach "$name" sway 2>/dev/null | tail -n 20 || true
+	die "sway did not come up on $name (see pelican proc attach $name sway)"
+}
+
+cmd_shot() {
+	name=$1
+	out=$2
+	need_inst "$name"
+	in_inst "$name" "/usr/bin/grim /tmp/flock-shot.png" >/dev/null
+	in_inst "$name" "cp /tmp/flock-shot.png /workspace/.flock-shot.png" >/dev/null
+	$PELICAN read "$name" .flock-shot.png >"$out"
+	say "wrote $out"
+}
+
+cmd_move() {
+	name=$1
+	x=$2
+	y=$3
+	need_inst "$name"
+	in_inst "$name" "/usr/bin/swaymsg 'seat seat0 cursor set $x $y'" >/dev/null
+}
+
+cmd_click() {
+	name=$1
+	x=$2
+	y=$3
+	btn=${4:-left}
+	case $btn in
+	left) code=button1 ;;
+	right) code=button3 ;;
+	*) die "click: button must be left or right, not '$btn'" ;;
+	esac
+	need_inst "$name"
+	in_inst "$name" "/usr/bin/swaymsg 'seat seat0 cursor set $x $y'
+/usr/bin/swaymsg 'seat seat0 cursor press $code'
+/usr/bin/swaymsg 'seat seat0 cursor release $code'" >/dev/null
+}
+
+cmd_type() {
+	name=$1
+	text=$2
+	need_inst "$name"
+	# The text travels as a file, so no quoting reaches the instance's shell.
+	printf '%s' "$text" | $PELICAN write "$name" .flock-text >/dev/null
+	# wtype -s: the virtual keyboard's keymap needs a moment after the seat is
+	# created, else the first keystroke is dropped, and a bare Shift press and
+	# release warms it up in the same connection. -d keeps typing readable by a
+	# client that is still drawing.
+	in_inst "$name" "/usr/bin/wtype -M shift -m shift -s 150 -d 40 -- \"\$(cat /workspace/.flock-text)\"" >/dev/null
+}
+
+cmd_key() {
+	name=$1
+	key=$2
+	need_inst "$name"
+	case $key in
+	'' | *[!A-Za-z0-9_+-]*) die "key: '$key' is not a wtype key name" ;;
+	esac
+	in_inst "$name" "/usr/bin/wtype -s 150 -k $key" >/dev/null
+}
+
+cmd_run() {
+	name=$1
+	shift
+	[ $# -gt 0 ] || die "run needs a command"
+	need_inst "$name"
+	line=
+	for arg in "$@"; do
+		line="$line $(sq "$arg")"
+	done
+	proc="app-$(basename "$1" | sed 's/[^A-Za-z0-9]/_/g')-$(date +%s)"
+	$PELICAN exec "$name" --detach --name "$proc" -- /bin/sh -c \
+		"export XDG_RUNTIME_DIR=$RUNTIME WAYLAND_DISPLAY=$DISPLAY_NAME LC_ALL=C.UTF-8 LANG=C.UTF-8; exec$line" >/dev/null
+	say "started $proc on $name"
+}
+
+cmd_watch() {
+	name=$1
+	need_inst "$name"
+	if has_comm "$name" wayvnc; then
+		say "wayvnc already running"
+	else
+		$PELICAN exec "$name" --detach --name wayvnc -- /bin/sh -c \
+			"export XDG_RUNTIME_DIR=$RUNTIME WAYLAND_DISPLAY=$DISPLAY_NAME; exec /usr/bin/wayvnc 127.0.0.1 $VNC_PORT" >/dev/null
+		sleep 1
+	fi
+	out=$($PELICAN port "$name" "$VNC_PORT" --private)
+	say "$out"
+	addr=$(printf '%s\n' "$out" | sed -n 's/.* -> \([^ ]*\) (private).*/\1/p')
+	[ -n "$addr" ] || die "cannot read the forwarded address from: $out"
+	host=${addr%:*}
+	port=${addr##*:}
+	printf 'VNC: connect a client to %s port %s (loopback, owner uid only)\n' "$host" "$port"
+}
+
+cmd_down() {
+	name=$1
+	need_inst "$name"
+	$PELICAN destroy "$name" >/dev/null
+	say "destroyed $name"
+}
+
+[ $# -ge 1 ] || {
+	usage
+	exit 2
+}
+cmd=$1
+shift
+case $cmd in
+up) [ $# -eq 1 ] || die "up takes one name"; cmd_up "$1" ;;
+shot) [ $# -eq 2 ] || die "shot takes a name and an output path"; cmd_shot "$1" "$2" ;;
+move) [ $# -eq 3 ] || die "move takes a name, X and Y"; cmd_move "$1" "$2" "$3" ;;
+click) [ $# -ge 3 ] && [ $# -le 4 ] || die "click takes a name, X, Y and an optional button"; cmd_click "$@" ;;
+type) [ $# -eq 2 ] || die "type takes a name and one text argument"; cmd_type "$1" "$2" ;;
+key) [ $# -eq 2 ] || die "key takes a name and one key name"; cmd_key "$1" "$2" ;;
+run) [ $# -ge 2 ] || die "run takes a name and a command"; cmd_run "$@" ;;
+watch) [ $# -eq 1 ] || die "watch takes one name"; cmd_watch "$1" ;;
+down) [ $# -eq 1 ] || die "down takes one name"; cmd_down "$1" ;;
+-h | --help | help) usage ;;
+*) die "unknown command '$cmd'" ;;
+esac
