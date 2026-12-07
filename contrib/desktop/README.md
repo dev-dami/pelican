@@ -70,7 +70,7 @@ Then `pelican config reload`.
 export PELICAN_DESKTOP_PROFILE=desktop     # the profile above
 contrib/desktop/flock-desktop up desk1     # spawn if needed, start sway
 contrib/desktop/flock-desktop run desk1 foot
-contrib/desktop/flock-desktop click desk1 400 300 [left|right]
+contrib/desktop/flock-desktop click desk1 400 300          # 4th arg: right, else left
 contrib/desktop/flock-desktop move desk1 400 300
 contrib/desktop/flock-desktop type desk1 'echo hello'
 contrib/desktop/flock-desktop key desk1 Return
@@ -128,8 +128,10 @@ Regenerate the gif with `contrib/desktop/demo.sh [NAME]` (ffmpeg or ImageMagick)
 
 ## Agent loop end to end
 
-`flock run` can drive this desktop with a scripted mock model (no API key):
+`flock run` can drive this desktop with a scripted mock model (no API key). The
+computer tools call bare `flock-desktop`, so the script has to be on `PATH`:
 
+    export PATH="$PWD/contrib/desktop:$PATH"
     flock run --model mock --sandbox desk1 --desktop desk1 \
         --script contrib/desktop/e2e-script.json "demo"
 

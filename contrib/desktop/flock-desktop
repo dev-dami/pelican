@@ -103,8 +103,9 @@ in_inst() {
 $_script"
 }
 
+# has_inst NAME: literal match: as a regex, "desk.1" would also match "desk-1".
 has_inst() {
-	$PELICAN list | awk 'NR > 1 { print $1 }' | grep -qx "$1"
+	$PELICAN list | awk 'NR > 1 { print $1 }' | grep -Fqx -- "$1"
 }
 
 # state_of NAME: the state column from `pelican list` (active, evicted,
@@ -123,8 +124,12 @@ ensure_active() {
 	$PELICAN resume "$1" >/dev/null
 }
 
+# has_proc NAME PROC: is PROC running inside NAME? An exited process keeps its
+# record in `proc ls`, with a state other than "running", so compare the
+# literal name and the state: a sway that exited must not count as up.
 has_proc() {
-	$PELICAN proc ls "$1" | awk 'NR > 1 { print $1 }' | grep -qx "$2"
+	$PELICAN proc ls "$1" |
+		awk -v p="$2" 'NR > 1 && $1 == p && $3 == "running" { found = 1 } END { exit !found }'
 }
 
 # has_comm NAME COMM: is a process called COMM running inside NAME? Apps
@@ -137,6 +142,24 @@ has_comm() {
 	in_inst "$1" "for d in /proc/[0-9]*; do read c < \$d/comm 2>/dev/null && [ \"\$c\" = '$2' ] && exit 0; done; exit 1" >/dev/null 2>&1
 }
 
+# check_name CMD NAME: NAME reaches the relay socket and pid file paths, so it
+# has to be a plain instance name and never a path.
+check_name() {
+	case $2 in
+	'' | *[!A-Za-z0-9._-]*) die "$1: '$2' is not an instance name" ;;
+	esac
+}
+
+# bounded CMD...: run CMD with a time limit when `timeout` is on PATH, so a
+# diagnostic can never outlive the command that failed.
+bounded() {
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "${PELICAN_DESKTOP_TIMEOUT:-10}" "$@"
+	else
+		"$@"
+	fi
+}
+
 need_inst() {
 	has_inst "$1" || die "no instance '$1' (run: flock-desktop up $1)"
 }
@@ -147,9 +170,7 @@ cmd_up() {
 	name=$1
 	# The name is substituted into the bar's status line, so keep it to shell-
 	# and sed-safe characters.
-	case $name in
-	'' | *[!A-Za-z0-9._-]*) die "up: '$name' is not an instance name" ;;
-	esac
+	check_name up "$name"
 	[ -f "$CONF" ] || die "no sway config at $CONF (set PELICAN_DESKTOP_CONF)"
 	[ -f "$FOOT_INI" ] || die "no foot config at $FOOT_INI (set PELICAN_DESKTOP_FOOT_INI)"
 	[ -f "$STATUS_SH" ] || die "no bar status script at $STATUS_SH (set PELICAN_DESKTOP_STATUS_SH)"
@@ -218,7 +239,9 @@ cmd_up() {
 		i=$((i + 1))
 		sleep 0.2
 	done
-	$PELICAN proc attach "$name" sway 2>/dev/null | tail -n 20 || true
+	# `proc attach` follows sway until it exits, and sway can be alive with no
+	# display socket: without a limit this line would hang instead of failing.
+	bounded $PELICAN proc attach "$name" sway 2>/dev/null | tail -n 20 || true
 	die "sway did not come up on $name (see pelican proc attach $name sway)"
 }
 
@@ -227,10 +250,12 @@ cmd_up() {
 # it, so do not run this while you care about either.
 cmd_reset() {
 	name=$1
+	check_name reset "$name"
 	if has_inst "$name"; then
 		$PELICAN destroy "$name" >/dev/null
 		say "destroyed $name"
 	fi
+	relay_stop "$name"
 	cmd_up "$name"
 }
 
@@ -274,13 +299,15 @@ cmd_type() {
 	name=$1
 	text=$2
 	need_inst "$name"
-	# The text travels as a file, so no quoting reaches the instance's shell.
-	printf '%s' "$text" | $PELICAN write "$name" .flock-text >/dev/null
+	# The text travels as a file, so no quoting reaches the instance's shell. The
+	# X sentinel comes back off in there: $(cat) would strip a trailing newline
+	# from the text, and a newline-only argument would arrive empty.
+	printf '%sX' "$text" | $PELICAN write "$name" .flock-text >/dev/null
 	# wtype -s: the virtual keyboard's keymap needs a moment after the seat is
 	# created, else the first keystroke is dropped, and a bare Shift press and
 	# release warms it up in the same connection. -d keeps typing readable by a
 	# client that is still drawing.
-	in_inst "$name" "/usr/bin/wtype -M shift -m shift -s 150 -d 40 -- \"\$(cat /workspace/.flock-text)\"" >/dev/null
+	in_inst "$name" "t=\$(cat /workspace/.flock-text); t=\${t%X}; /usr/bin/wtype -M shift -m shift -s 150 -d 40 -- \"\$t\"" >/dev/null
 }
 
 cmd_key() {
@@ -340,6 +367,7 @@ def pump(a, b):
 def serve(c):
     try:
         u = socket.create_connection((th, int(tp)), 5)
+        u.settimeout(None)  # the 5s connect limit must not idle out a live view
         u.sendall(tok)
     except OSError:
         c.close(); return
@@ -351,18 +379,46 @@ while True:
     threading.Thread(target=serve, args=(c,), daemon=True).start()
 '
 
-# sock_dir: set $dir to our private runtime dir (0700, ours), creating it.
-sock_dir() {
+# sock_dir_path: set $dir to our private runtime dir, without creating it.
+sock_dir_path() {
 	uid=$(id -u)
 	dir=${PELICAN_DESKTOP_SOCK_DIR:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/flock}}
 	dir=${dir:-/tmp/flock-$uid}
+}
+
+# sock_dir: set $dir to our private runtime dir (0700, ours), creating it.
+sock_dir() {
+	sock_dir_path
 	(umask 077; mkdir -p "$dir") || die "cannot create $dir"
 	[ -O "$dir" ] && [ ! -L "$dir" ] || die "$dir is not ours"
 	chmod 700 "$dir"
 }
 
+# relay_stop NAME: stop the host relay of NAME and remove its socket and pid
+# file. Every path that removes a desktop calls this, or the relay (and its
+# forward's token) outlives the instance it was made for.
+relay_stop() {
+	sock_dir_path
+	_pidf=$dir/$1.relay.pid
+	[ -f "$_pidf" ] || return 0
+	_old=$(cat "$_pidf" 2>/dev/null || true)
+	case $_old in
+	'' | *[!0-9]*) ;;
+	*)
+		if tr '\0' ' ' <"/proc/$_old/cmdline" 2>/dev/null | grep -q 'flock-desktop-relay'; then
+			kill "$_old" 2>/dev/null || true
+			sleep 0.3
+			rm -f "$dir/$1.vnc.sock"
+			say "stopped the relay of $1"
+		fi
+		;;
+	esac
+	rm -f "$_pidf"
+}
+
 cmd_watch() {
 	name=$1
+	check_name watch "$name"
 	need_inst "$name"
 	if has_comm "$name" wayvnc; then
 		say "wayvnc already running"
@@ -380,14 +436,7 @@ cmd_watch() {
 	sock_dir
 	sock=$dir/$name.vnc.sock
 	pidf=$dir/$name.relay.pid
-	if [ -f "$pidf" ]; then
-		old=$(cat "$pidf" 2>/dev/null || true)
-		if [ -n "$old" ] && tr '\0' ' ' <"/proc/$old/cmdline" 2>/dev/null | grep -q 'flock-desktop-relay'; then
-			kill "$old" 2>/dev/null || true
-			sleep 0.3
-		fi
-		rm -f "$pidf"
-	fi
+	relay_stop "$name"
 	FD_RELAY_TOKEN=$token setsid python3 -I -c "$RELAY_PY" "$sock" "$addr" flock-desktop-relay \
 		</dev/null >/dev/null 2>&1 &
 	echo $! >"$pidf"
@@ -407,6 +456,7 @@ cmd_watch() {
 # (no port forwarding needed in sshd). Starts the relay only if it is down.
 cmd_bridge() {
 	name=$1
+	check_name bridge "$name"
 	sock_dir
 	sock=$dir/$name.vnc.sock
 	python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' "$sock" 2>/dev/null || cmd_watch "$name" >&2
@@ -429,6 +479,9 @@ while True:
 
 cmd_down() {
 	name=$1
+	check_name down "$name"
+	# The relay is a host process: it goes even if the instance is already gone.
+	relay_stop "$name"
 	need_inst "$name"
 	$PELICAN destroy "$name" >/dev/null
 	say "destroyed $name"
