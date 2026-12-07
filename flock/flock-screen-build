@@ -8,18 +8,21 @@
 # daemon's own data directory), so it drops a request file and systemd's
 # flock-screen.path starts this script through flock-screen.service.
 #
-# It reports in a state file the menu reads: building, ready, or failed: <why>.
+# It reports in a state file the menu reads (and never deletes): building, ready, or failed: <why>.
 #
 # PELICAN, PELICAN_DATA_DIR and friends are honoured, so it can be tried against
 # a throwaway data directory. FLOCK_SCREEN_STATE / FLOCK_SCREEN_REQUEST move
-# the two files.
+# the two files. The request lives in /run/flock, which the pelican group can
+# write; the state file, its temp file and the lock live in /run/flock-build,
+# root-owned, so a group member cannot redirect this script's privileged writes.
 set -u
 
 PELICAN=${PELICAN:-/usr/local/bin/pelican}
 IMAGE=${PELICAN_DESKTOP_IMAGE:-desktop}
-STATE=${FLOCK_SCREEN_STATE:-/run/flock/screen.state}
+STATE=${FLOCK_SCREEN_STATE:-/run/flock-build/screen.state}
 REQUEST=${FLOCK_SCREEN_REQUEST:-/run/flock/screen.request}
 
+mkdir -p "$(dirname "$STATE")" 2>/dev/null || true
 state() { printf '%s\n' "$*" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE"; chmod 0644 "$STATE" 2>/dev/null || true; }
 
 # One build at a time: a second request while one runs just waits for it.

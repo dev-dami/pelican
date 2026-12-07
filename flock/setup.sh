@@ -702,6 +702,7 @@ install_menu() {
 # script, the network and profile settings, and a systemd path unit that starts
 # the build when the menu drops a request file.
 SCREEN_DIR=/run/flock
+SCREEN_BUILD_DIR=/run/flock-build  # root-owned: build state and lock, out of the helpers' reach
 PELICAN_TOML=${PELICAN_TOML:-/etc/pelican/pelican.toml}
 screen_units() {
 	cat >"$1/flock-screen.service" <<'UNIT'
@@ -723,7 +724,10 @@ PathExists=/run/flock/screen.request
 [Install]
 WantedBy=multi-user.target
 UNIT
-	printf 'd %s 0775 root pelican -\n' "$SCREEN_DIR" >"$1/flock-screen.tmpfiles"
+	{
+		printf 'd %s 0775 root pelican -\n' "$SCREEN_DIR"
+		printf 'd %s 0755 root root -\n' "$SCREEN_BUILD_DIR"
+	} >"$1/flock-screen.tmpfiles"
 }
 lazy_screen() {
 	src=$SELF_DIR/flock-screen-build
@@ -764,6 +768,7 @@ TOML
 		mkdir -p "$ud"
 		screen_units "$ud"
 		install -d -m 0775 -o root -g pelican "$SCREEN_DIR" 2>/dev/null || install -d -m 0775 "$SCREEN_DIR"
+		install -d -m 0755 -o root -g root "$SCREEN_BUILD_DIR" 2>/dev/null || install -d -m 0755 "$SCREEN_BUILD_DIR"
 		install -m 0644 "$ud/flock-screen.tmpfiles" /etc/tmpfiles.d/flock-screen.conf
 		changed=0
 		for u in flock-screen.service flock-screen.path; do
@@ -917,11 +922,17 @@ authorize_key() {
 		ok "your key is already authorised for $HELPER_USER"
 		return 0
 	fi
-	install -d -m 0700 -o "$HELPER_USER" -g "$HELPER_USER" "$home/.ssh" ||
-		die "could not create $home/.ssh"
-	{ [ -f "$ak" ] || :; printf '%s\n' "$keyline"; } >>"$ak" || die "could not write $ak"
-	chmod 0600 "$ak"
-	chown "$HELPER_USER:$HELPER_USER" "$ak"
+	# Write as the helper itself, never as root: $home belongs to an account the
+	# helper controls, so root writing there can be redirected by a symlink. As the
+	# helper, the worst it can do is touch its own files. runuser does not use the
+	# account's login shell (the menu), and the files get its real primary group.
+	command -v runuser >/dev/null 2>&1 || die "runuser is missing; cannot write $ak as $HELPER_USER"
+	runuser -u "$HELPER_USER" -- sh -c '
+		umask 077
+		d=$1
+		[ ! -L "$d" ] && [ ! -L "$d/authorized_keys" ] || exit 3
+		mkdir -p "$d" && chmod 0700 "$d" && printf "%s\n" "$2" >>"$d/authorized_keys" && chmod 0600 "$d/authorized_keys"
+	' _ "$home/.ssh" "$keyline" || die "could not write $ak as $HELPER_USER (is $home/.ssh a symlink?)"
 	ok "your key is authorised for $HELPER_USER ($ak)"
 }
 
@@ -938,7 +949,7 @@ ssh_front_door() {
 		warn "/etc/ssh/sshd_config.d does not exist; skipping the drop-in (add the Match block to /etc/ssh/sshd_config by hand)"
 		return 0
 	fi
-	want=/tmp/flock-sshd-want.$$
+	want=$WORK/flock-sshd-want
 	sshd_conf_text >"$want"
 	if [ -f "$SSHD_CONF" ] && cmp -s "$want" "$SSHD_CONF"; then
 		ok "already in place ($SSHD_CONF)"

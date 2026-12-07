@@ -217,7 +217,7 @@ have_screen_tools() { [ -x "$FLOCK_DESKTOP" ]; }
 # systemd starts flock-screen-build for it, which reports in the state file.
 SCREEN_IMAGE=${PELICAN_DESKTOP_IMAGE:-desktop}
 FLOCK_SCREEN_REQUEST=${FLOCK_SCREEN_REQUEST:-/run/flock/screen.request}
-FLOCK_SCREEN_STATE=${FLOCK_SCREEN_STATE:-/run/flock/screen.state}
+FLOCK_SCREEN_STATE=${FLOCK_SCREEN_STATE:-/run/flock-build/screen.state}
 FLOCK_SCREEN_SECONDS=${FLOCK_SCREEN_SECONDS:-10}  # the "about N seconds" (measured: 5 s cold, 1 s warm)
 FLOCK_SCREEN_WAIT=${FLOCK_SCREEN_WAIT:-300}       # give up after this many seconds
 FLOCK_SCREEN_POLL=${FLOCK_SCREEN_POLL:-1}
@@ -228,7 +228,6 @@ screen_image_ready() { "$PELICAN" image inspect "$SCREEN_IMAGE" >/dev/null 2>&1;
 ensure_screen_image() {
 	screen_image_ready && return 0
 	printf '  Getting the screen ready, about %s seconds. This only happens the first time.\n' "$FLOCK_SCREEN_SECONDS"
-	rm -f "$FLOCK_SCREEN_STATE" 2>/dev/null
 	if ! ( : >"$FLOCK_SCREEN_REQUEST" ) 2>/dev/null; then
 		printf '  I could not ask for it. Ask whoever set this up to run:\n'
 		printf '    sudo /usr/local/share/flock/flock-screen-build\n'
@@ -237,7 +236,11 @@ ensure_screen_image() {
 	waited=0
 	while [ "$waited" -lt "$FLOCK_SCREEN_WAIT" ]; do
 		if screen_image_ready; then return 0; fi
-		case $(cat "$FLOCK_SCREEN_STATE" 2>/dev/null) in
+		# The state file is root's and is never deleted, so an old "failed" stays
+		# until the builder starts. It starts by taking the request: only trust
+		# the state once the request is gone.
+		[ -e "$FLOCK_SCREEN_REQUEST" ] && state= || state=$(cat "$FLOCK_SCREEN_STATE" 2>/dev/null)
+		case $state in
 		failed*)
 			printf '  The screen could not be made ready. This is what it said:\n\n'
 			sed 's/^failed: *//; s/^/    /' "$FLOCK_SCREEN_STATE"
