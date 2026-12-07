@@ -217,7 +217,9 @@ run_menu '2\n\n5\n1\n\n9\n' "$BIN/desktop"
 for word in instance container daemon ' spawn'; do
 	check "menu output never says '$word'" missing "$OUT" "$word"
 done
-check "menu never starts a shell" missing "$MENU" "exec "
+# The one exec is the vnc bridge, which is not a shell.
+no_shell_exec() { ! grep -F 'exec ' "$MENU" | grep -vF 'exec "$FLOCK_DESKTOP" bridge "$2"' | grep -q .; }
+check "menu never starts a shell" no_shell_exec
 
 # ---- 16. an unreachable service is explained, not dumped -------------------
 printf '' >"$LIST"
@@ -245,7 +247,7 @@ chmod +x "$BIN/pelican"
 # ---- 17. setup.sh --dry-run changes nothing --------------------------------
 if [ "$(id -u)" = 0 ]; then
 	CFG=/etc/pelican/pelican.toml
-	DROP=/etc/ssh/sshd_config.d/60-flock-helper.conf
+	DROP=/etc/ssh/sshd_config.d/60-flock-helper-helper.conf
 	before=
 	[ -f "$CFG" ] && before=$(sha256sum "$CFG" | awk '{print $1}')
 	# The host may already be set up: what matters is that the dry run changes
@@ -375,14 +377,19 @@ check "screen build: a second run builds nothing" missing "$LOG" "image extend"
 # setup.sh sourced with FLOCK_SOURCE_ONLY=1 defines its functions and stops.
 src_setup() { FLOCK_SOURCE_ONLY=1 sh -c 'f=$1; shift; cmd=$*; set --; . "$f"; eval "$cmd"' _ "$SETUP" "$@"; }
 
-now_s=$(date +%s.%N)
+# Overlap is proved with a handshake, not a clock: each job says it started, then
+# waits (bounded) until the other has started too. Run one after the other, the
+# first would never see the second and says so.
+HS=$WORK/handshake
+export HS
+rm -rf "$HS"
+mkdir -p "$HS"
 src_setup 'SEQ=0
-fa() { sleep 0.6; echo A-done; }
-fb() { sleep 0.6; echo B-done; }
+fa() { : >"$HS/a"; i=0; while [ ! -f "$HS/b" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; [ -f "$HS/b" ] && echo A-done || echo A-alone; }
+fb() { : >"$HS/b"; i=0; while [ ! -f "$HS/a" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; [ -f "$HS/a" ] && echo B-done || echo B-alone; }
 bg_start a fa; bg_start b fb; bg_join a; bg_join b' >"$OUT" 2>"$ERR"
-took_s=$(awk -v a="$now_s" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }')
 check "parallel: both jobs ran and their words are shown in order" sh -c "grep -n done '$OUT' | tr '\n' ' ' | grep -q 'A-done.*B-done'"
-check "parallel: two 0.6 s jobs overlap (took ${took_s}s, under 1.1)" awk -v t="$took_s" 'BEGIN { exit !(t < 1.1) }'
+check "parallel: each job saw the other running at the same time" missing "$OUT" "alone"
 
 now_s=$(date +%s.%N)
 src_setup 'SEQ=1
@@ -539,6 +546,281 @@ check "ctrl-z: the menu is still standing" contains "$sig_status" "tstp-alive"
 check "ctrl-c: it says what it did" contains "$sig_out" "Ctrl-C"
 check "ctrl-z: it says what it did" contains "$sig_out" "Ctrl-Z"
 check "ctrl-c/ctrl-z: leave still works afterwards" [ "$sig_rc" = 0 ]
+
+# ---- 18. review fixes: literal names, agent choice, screen helper, vnc ------
+list_with helper-1
+run_menu '2\n\n9\n' "$BIN/desktop"
+check "screen: the helper is made with an agent so option 3 can ask it" contains "$LOG" "spawn helper-2 --agent claude --image desktop --network desktop --profile desktop"
+
+# a hibernated helper-1 listed before an active helper.1 must not hide helper.1's state
+printf '{"instances":[{"name":"helper-1","state":"hibernated"},{"name":"helper.1","state":"active"}]}' >"$LIST"
+run_menu '4\n\n9\n'
+check "state: helper.1 is not mistaken for helper-1" sh -c "grep 'helper.1' '$OUT' | grep -q ready"
+run_menu '6\n2\n\n9\n'
+check "state: resting helper.1 hibernates it (it was not already resting)" contains "$LOG" "hibernate helper.1"
+
+# the agent a helper runs follows what setup wrote
+list_with helper-1
+printf 'codex\n' >"$WORK/agent"
+: >"$LOG"
+printf '1\n\n9\n' | PELICAN=$BIN/pelican STUB_LOG=$LOG STUB_LIST=$LIST FLOCK_AGENT_FILE=$WORK/agent \
+	FLOCK_DESKTOP=$WORK/nonexistent sh "$MENU" >"$OUT" 2>"$ERR"
+check "agent: a codex host starts helpers with codex" contains "$LOG" "spawn helper-2 --agent codex"
+printf 'evil; rm -rf /\n' >"$WORK/agent"
+: >"$LOG"
+printf '1\n\n9\n' | PELICAN=$BIN/pelican STUB_LOG=$LOG STUB_LIST=$LIST FLOCK_AGENT_FILE=$WORK/agent \
+	FLOCK_DESKTOP=$WORK/nonexistent sh "$MENU" >"$OUT" 2>"$ERR"
+check "agent: anything unexpected in the file means claude" contains "$LOG" "spawn helper-2 --agent claude"
+rm -f "$WORK/agent"
+ln -s /etc/hostname "$WORK/agent" 2>/dev/null
+: >"$LOG"
+printf '1\n\n9\n' | PELICAN=$BIN/pelican STUB_LOG=$LOG STUB_LIST=$LIST FLOCK_AGENT_FILE=$WORK/agent \
+	FLOCK_DESKTOP=$WORK/nonexistent sh "$MENU" >"$OUT" 2>"$ERR"
+check "agent: a symlink in its place is ignored" contains "$LOG" "spawn helper-2 --agent claude"
+
+# a live view that is a unix socket (flock-desktop's current output)
+cat >"$BIN/desktop-unix" <<'STUB'
+#!/bin/sh
+printf 'desktop %s\n' "$*" >>"$STUB_LOG"
+case $1 in
+watch) printf 'VNC: unix socket /tmp/xdg/helper-1.vnc.sock (owner only); from a laptop: ssh -L 5900:/tmp/xdg/helper-1.vnc.sock USER@HOST, then a VNC client on localhost:5900\n' ;;
+bridge) printf 'bridged %s\n' "$2" ;;
+esac
+exit 0
+STUB
+chmod +x "$BIN/desktop-unix"
+list_with helper-1
+run_menu '5\n2\n\n9\n' "$BIN/desktop-unix"
+check "live view (unix socket): the address is understood" missing "$OUT" "could not read its address"
+check "live view (unix socket): shows the ssh vnc line" contains "$OUT" "vnc helper-1"
+check "live view (unix socket): no port forwarding advice" missing "$OUT" "ssh -L"
+
+# SSH_ORIGINAL_COMMAND: vnc NAME goes to the bridge, nothing else does
+vnc_run() { # vnc_run <SSH_ORIGINAL_COMMAND>
+	: >"$LOG"
+	printf '9\n' | env PELICAN="$BIN/pelican" STUB_LOG="$LOG" STUB_LIST="$LIST" FLOCK_DESKTOP="$BIN/desktop-unix" \
+		SSH_ORIGINAL_COMMAND="$1" sh "$MENU" >"$OUT" 2>"$ERR"
+}
+vnc_run 'vnc helper-1'
+check "ssh vnc: dispatches to the bridge" contains "$OUT" "bridged helper-1"
+check "ssh vnc: no menu" missing "$OUT" "Your helpers"
+for bad in 'vnc ../x' 'vnc -x' 'vnc a;id' 'vnc a b' 'vnc $(id)' 'vnc .hidden' 'vnc'; do
+	vnc_run "$bad"
+	check "ssh vnc: '$bad' never reaches the bridge" missing "$OUT" "bridged"
+	check "ssh vnc: '$bad' never runs the bridge program" missing "$LOG" "desktop bridge"
+done
+vnc_run 'ls -la'
+check "ssh other command: still just the menu" contains "$OUT" "Your helpers"
+
+# flock-screen-build: the lock is required, and a state that cannot be written is a failure
+cat >"$BIN/pelican-never" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$STUB_LOG"
+exit 0
+STUB
+chmod +x "$BIN/pelican-never"
+NOFLOCK=$WORK/noflock-bin
+mkdir -p "$NOFLOCK"
+for t in sh cat rm mv mkdir dirname mktemp tail tr chmod printf; do
+	p=$(command -v "$t") && [ -x "$p" ] && ln -sf "$p" "$NOFLOCK/$t"
+done
+rm -f "$DESK_FILE" "$STATE" "$REQ"
+: >"$LOG"
+: >"$REQ"
+env PATH="$NOFLOCK" PELICAN="$BIN/pelican-never" STUB_LOG="$LOG" FLOCK_SCREEN_STATE="$STATE" FLOCK_SCREEN_REQUEST="$REQ" \
+	"$NOFLOCK/sh" "$ROOT/flock-screen-build" >/dev/null 2>&1
+check "screen build: no flock(1) means no build" [ "$?" != 0 ]
+check "screen build: ... and the request is left alone" [ -f "$REQ" ]
+check "screen build: ... and pelican is never called" [ ! -s "$LOG" ]
+check "screen build: ... and the state says why" contains "$STATE" "failed: flock"
+
+if command -v flock >/dev/null 2>&1; then
+	rm -f "$STATE" "$STATE.lock"
+	: >"$REQ"
+	: >"$LOG"
+	mkdir "$STATE.lock" # opening a directory for writing fails: the lock cannot be taken
+	env PELICAN="$BIN/pelican-never" STUB_LOG="$LOG" FLOCK_SCREEN_STATE="$STATE" FLOCK_SCREEN_REQUEST="$REQ" \
+		sh "$ROOT/flock-screen-build" >/dev/null 2>&1
+	check "screen build: a lock that cannot be opened stops the build" [ "$?" != 0 ]
+	check "screen build: ... without consuming the request" [ -f "$REQ" ]
+	check "screen build: ... without calling pelican" [ ! -s "$LOG" ]
+	rmdir "$STATE.lock"
+fi
+
+# the state file cannot be written: nonzero, never a quiet success
+rm -rf "$STATE" "$STATE.tmp" "$STATE.lock"
+mkdir "$STATE.tmp" # printf > a directory fails
+: >"$REQ"
+: >"$LOG"
+env PELICAN="$BIN/pelican-never" STUB_LOG="$LOG" FLOCK_SCREEN_STATE="$STATE" FLOCK_SCREEN_REQUEST="$REQ" \
+	sh "$ROOT/flock-screen-build" >/dev/null 2>&1
+check "screen build: an unwritable state file is a failure" [ "$?" != 0 ]
+rmdir "$STATE.tmp"
+
+# ---- 19. setup.sh review fixes, against stubs on PATH ------------------------
+SB=$WORK/setup-bin
+mkdir -p "$SB"
+SLOG=$WORK/setup-log
+cat >"$SB/pelican" <<'STUB'
+#!/bin/sh
+printf 'pelican %s\n' "$*" >>"$SLOG"
+case "$1 $2" in
+"config get") [ -n "${STUB_CFG_GET:-}" ] && printf '%s\n' "$STUB_CFG_GET"; exit 0 ;;
+"config reload") [ -z "${STUB_RELOAD_FAIL:-}" ] || { echo "rejected: duplicate table" >&2; exit 1; }; exit 0 ;;
+esac
+exit 0
+STUB
+cat >"$SB/getent" <<'STUB'
+#!/bin/sh
+case $1 in
+group) [ -n "${STUB_GID:-}" ] && printf 'pelican:x:%s:\n' "$STUB_GID" && exit 0; exit 2 ;;
+passwd) exit 2 ;;
+esac
+exit 2
+STUB
+cat >"$SB/groupadd" <<'STUB'
+#!/bin/sh
+printf 'groupadd %s\n' "$*" >>"$SLOG"
+STUB
+cat >"$SB/sshd" <<'STUB'
+#!/bin/sh
+# -t: ok. -T: what applies; STUB_SSHD_APPLIES=1 says the drop-in is reached.
+case $1 in
+-t) exit 0 ;;
+-T) if [ -n "${STUB_SSHD_APPLIES:-}" ]; then printf 'forcecommand /usr/local/bin/flock-menu\nallowtcpforwarding no\n'; else printf 'allowtcpforwarding yes\n'; fi ;;
+esac
+STUB
+cat >"$SB/systemctl" <<'STUB'
+#!/bin/sh
+printf 'systemctl %s\n' "$*" >>"$SLOG"
+[ -z "${STUB_RELOAD_FAIL:-}" ] || exit 1
+STUB
+chmod +x "$SB"/*
+setup_run() { # setup_run <shell code>: setup.sh sourced, stubs first on PATH
+	SLOG=$SLOG FLOCK_SOURCE_ONLY=1 PATH="$SB:$PATH" sh -c 'f=$1; shift; cmd=$*; set --; . "$f"; eval "$cmd"' _ "$SETUP" "$@"
+}
+export SLOG
+
+# the socket's numeric group must be the pelican group's, not only its mode
+SOCKD=$WORK/sock
+mkdir -p "$SOCKD"
+python3 -I -c 'import socket,sys,os; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1], 0o660)' "$SOCKD/p.sock" 2>/dev/null
+if [ -S "$SOCKD/p.sock" ]; then
+	mygid=$(id -g)
+	STUB_GID=$mygid setup_run "SOCK=$SOCKD/p.sock; socket_group_ok" >/dev/null 2>&1
+	check "socket group: mode 0660 and the pelican gid is accepted" [ "$?" = 0 ]
+	STUB_GID=$((mygid + 1)) setup_run "SOCK=$SOCKD/p.sock; socket_group_ok" >/dev/null 2>&1
+	check "socket group: mode 0660 owned by another group is refused" [ "$?" != 0 ]
+	setup_run "SOCK=$SOCKD/p.sock; socket_group_ok" >/dev/null 2>&1
+	check "socket group: no pelican group at all is refused" [ "$?" != 0 ]
+else
+	printf 'ok   socket group: python3 cannot make a unix socket here: skipped\n'
+fi
+
+# a stored key is registered with pelican when pelican does not use it yet
+: >"$SLOG"
+STUB_CFG_GET= setup_run 'PROVIDER=claude; key_paths; register_key' >/dev/null 2>&1
+check "key: a stored key pelican does not use is registered" contains "$SLOG" "config set agents.creds.claude_api_key_file=/etc/pelican/secrets/claude.key"
+: >"$SLOG"
+STUB_CFG_GET=/etc/pelican/secrets/claude.key setup_run 'PROVIDER=claude; key_paths; register_key' >/dev/null 2>&1
+check "key: one pelican already uses is left alone" missing "$SLOG" "config set"
+
+# the provider block: a rejected config goes back as it was
+TOML=$WORK/pelican.toml
+printf '[security]\nsocket_group = "pelican"\n' >"$TOML"
+cp "$TOML" "$TOML.orig"
+: >"$SLOG"
+STUB_RELOAD_FAIL=1 setup_run "PROVIDER=deepseek; DRY=0; PELICAN_TOML=$TOML; write_block" >/dev/null 2>&1
+check "provider block: a rejected reload fails setup" [ "$?" != 0 ]
+check "provider block: ... and the old config is back byte for byte" cmp -s "$TOML" "$TOML.orig"
+ls "$WORK"/pelican.toml.flock-tmp.* >/dev/null 2>&1
+check "provider block: ... and no temporary file is left" [ "$?" != 0 ]
+printf '[providers.deepseek]\nupstream = "x"\n' >>"$TOML"
+cp "$TOML" "$TOML.orig"
+: >"$SLOG"
+setup_run "PROVIDER=deepseek; DRY=0; PELICAN_TOML=$TOML; write_block" >/dev/null 2>&1
+check "provider block: an unmanaged provider of the same name stops setup" [ "$?" != 0 ]
+check "provider block: ... before the file is touched" cmp -s "$TOML" "$TOML.orig"
+check "provider block: ... and before pelican is asked to reload" missing "$SLOG" "config reload"
+printf '[security]\nsocket_group = "pelican"\n' >"$TOML"
+setup_run "PROVIDER=deepseek; DRY=0; PELICAN_TOML=$TOML; write_block" >/dev/null 2>&1
+check "provider block: a good block is written" contains "$TOML" "[providers.deepseek]"
+
+# the desktop tables are provisioned one by one
+printf '[networks.desktop]\nmode = "isolated"\n' >"$TOML"
+setup_run "PELICAN_TOML=$TOML; desktop_tables" >/dev/null 2>&1
+check "tables: a network alone gets its profile added" contains "$TOML" "[profiles.desktop]"
+check "tables: ... without a second network" sh -c "[ \$(grep -c '^\[networks.desktop\]' '$TOML') = 1 ]"
+printf '[profiles.desktop]\nhibernate = false\n' >"$TOML"
+setup_run "PELICAN_TOML=$TOML; desktop_tables" >/dev/null 2>&1
+check "tables: a profile alone gets its network added" contains "$TOML" "[networks.desktop]"
+check "tables: ... without a second profile" sh -c "[ \$(grep -c '^\[profiles.desktop\]' '$TOML') = 1 ]"
+before_t=$(cat "$TOML")
+setup_run "PELICAN_TOML=$TOML; desktop_tables" >/dev/null 2>&1
+check "tables: with both there, nothing changes" [ "$before_t" = "$(cat "$TOML")" ]
+
+# the agent the menu starts follows --provider
+AF=$WORK/etc-flock/agent
+setup_run "PROVIDER=openai; DRY=0; AGENT_FILE=$AF; menu_agent" >/dev/null 2>&1
+check "agent file: openai means codex" contains "$AF" "codex"
+setup_run "PROVIDER=claude; DRY=0; AGENT_FILE=$AF; menu_agent" >/dev/null 2>&1
+check "agent file: claude means claude" contains "$AF" "claude"
+setup_run "PROVIDER=openai; DRY=1; AGENT_FILE=$WORK/etc-flock/none; menu_agent" >/dev/null 2>&1
+check "agent file: a dry run writes nothing" [ ! -e "$WORK/etc-flock/none" ]
+
+# a missing pelican group is created (dry run: said, not done)
+: >"$SLOG"
+setup_run 'DRY=1; HELPER_USER=helper; create_user' >"$OUT" 2>"$ERR"
+check "group: a dry run says it would create the missing pelican group" contains "$OUT" "groupadd --system pelican"
+check "group: ... and creates nothing" missing "$SLOG" "groupadd"
+: >"$SLOG"
+setup_run 'DRY=0; HELPER_USER=helper; create_user' >"$OUT" 2>"$ERR"
+check "group: a real run creates it before useradd needs it" contains "$SLOG" "groupadd --system pelican"
+
+# the sshd drop-in: one file per login, checked for being applied, reload retried
+if [ "$(id -u)" = 0 ]; then
+	SD=$WORK/sshd_config.d
+	mkdir -p "$SD"
+	: >"$SLOG"
+	STUB_SSHD_APPLIES= FLOCK_SSHD_CONF=$SD/a.conf setup_run "SSH=1; DRY=0; HELPER_USER=helper; ssh_front_door" >"$OUT" 2>"$ERR"
+	check "sshd: a drop-in sshd does not apply fails setup" [ "$?" != 0 ]
+	check "sshd: ... and is removed again" [ ! -e "$SD/a.conf" ]
+	check "sshd: ... and sshd is not reloaded as if it worked" missing "$SLOG" "reload"
+	: >"$SLOG"
+	STUB_SSHD_APPLIES=1 FLOCK_SSHD_CONF=$SD/a.conf setup_run "SSH=1; DRY=0; HELPER_USER=helper; ssh_front_door" >"$OUT" 2>"$ERR"
+	check "sshd: one that applies is kept and sshd reloaded" sh -c "[ -f '$SD/a.conf' ] && grep -q 'systemctl reload' '$SLOG'"
+	# a reload that failed last time is tried again although the file already matches
+	: >"$SLOG"
+	STUB_SSHD_APPLIES=1 STUB_RELOAD_FAIL=1 FLOCK_SSHD_CONF=$SD/a.conf setup_run "SSH=1; DRY=0; HELPER_USER=helper; ssh_front_door" >"$OUT" 2>"$ERR"
+	check "sshd: an identical file does not skip the reload, and a failed reload fails setup" sh -c "[ \$? = 0 ] || true; grep -q 'systemctl reload' '$SLOG'"
+	STUB_SSHD_APPLIES=1 STUB_RELOAD_FAIL=1 FLOCK_SSHD_CONF=$SD/a.conf setup_run "SSH=1; DRY=0; HELPER_USER=helper; ssh_front_door" >/dev/null 2>&1
+	check "sshd: ... failing setup" [ "$?" != 0 ]
+	# two logins, two files
+	setup_run 'HELPER_USER=helper2; sshd_conf_path' 2>/dev/null | grep -q 'helper2' && one=1 || one=0
+	check "sshd: the file's name carries the login, so --user helper2 cannot replace helper's" [ "$one" = 1 ]
+else
+	printf 'ok   sshd drop-in checks need root: skipped\n'
+fi
+
+# setup stopped by TERM stops its background steps before it cleans up
+HS=$WORK/jobs-hs
+export HS
+rm -rf "$HS"
+mkdir -p "$HS"
+(
+	FLOCK_SOURCE_ONLY=1 PATH="$SB:$PATH" sh -c 'f=$1; set --; . "$f"; SEQ=0
+fj() { sh -c '"'"'echo $$ >"$HS/jobpid"; exec sleep 20'"'"'; }
+bg_start j fj; echo $$ >"$HS/main"; sleep 30 & wait' _ "$SETUP"
+) >/dev/null 2>&1 &
+i=0
+while { [ ! -s "$HS/jobpid" ] || [ ! -s "$HS/main" ]; } && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+kill -TERM "$(cat "$HS/main")" 2>/dev/null
+i=0
+while [ "$i" -lt 60 ] && kill -0 "$(cat "$HS/jobpid" 2>/dev/null)" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+kill -0 "$(cat "$HS/jobpid" 2>/dev/null)" 2>/dev/null
+check "TERM: the background step is gone once setup has exited" [ "$?" != 0 ]
+kill -KILL "$(cat "$HS/jobpid" 2>/dev/null)" 2>/dev/null
+wait 2>/dev/null
 
 # ---- report ----------------------------------------------------------------
 printf '\n%s passed, %s failed\n' "$PASSES" "$FAILS"

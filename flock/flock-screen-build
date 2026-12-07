@@ -23,21 +23,24 @@ STATE=${FLOCK_SCREEN_STATE:-/run/flock-build/screen.state}
 REQUEST=${FLOCK_SCREEN_REQUEST:-/run/flock/screen.request}
 
 mkdir -p "$(dirname "$STATE")" 2>/dev/null || true
-state() { printf '%s\n' "$*" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE"; chmod 0644 "$STATE" 2>/dev/null || true; }
+state() {
+	printf '%s\n' "$*" >"$STATE.tmp" && mv -f "$STATE.tmp" "$STATE" || return 1
+	chmod 0644 "$STATE" 2>/dev/null || true
+}
 
 # One build at a time: a second request while one runs just waits for it.
 LOCK=$STATE.lock
-if command -v flock >/dev/null 2>&1; then
-	exec 9>"$LOCK"
-	flock 9
-fi
+# Without a working lock two builds could race, so refuse to go on.
+command -v flock >/dev/null 2>&1 || { state "failed: flock(1) is missing"; exit 1; }
+exec 9>"$LOCK" || { state "failed: cannot open the build lock"; exit 1; }
+flock 9 || { state "failed: cannot take the build lock"; exit 1; }
 rm -f "$REQUEST"
 
 if "$PELICAN" image inspect "$IMAGE" >/dev/null 2>&1; then
-	state ready
+	state ready || exit 1
 	exit 0
 fi
-state building
+state building || exit 1
 
 log=$(mktemp "${TMPDIR:-/tmp}/flock-screen-build.XXXXXX") || { state "failed: no temporary file"; exit 1; }
 trap 'rm -f "$log"' EXIT
@@ -52,4 +55,4 @@ fi
 	--with host:foot --with host:swaymsg \
 	--with dir:/usr/share/X11/xkb --with dir:/usr/share/fonts --with dir:/etc/fonts \
 	>"$log" 2>&1 || fail
-state ready
+state ready || exit 1

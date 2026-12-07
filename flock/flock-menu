@@ -13,6 +13,15 @@ PELICAN=${PELICAN:-pelican}
 FLOCK_DESKTOP=${FLOCK_DESKTOP:-/usr/local/bin/flock-desktop}
 TMP=${TMPDIR:-/tmp}
 
+# Which agent an ordinary helper runs. setup.sh writes the choice it made for
+# --provider here; no file, or anything unexpected in it, means claude.
+FLOCK_AGENT_FILE=${FLOCK_AGENT_FILE:-/etc/flock/agent}
+AGENT=claude
+if [ -r "$FLOCK_AGENT_FILE" ] && [ ! -L "$FLOCK_AGENT_FILE" ]; then
+	read -r AGENT <"$FLOCK_AGENT_FILE" 2>/dev/null || AGENT=claude
+fi
+case $AGENT in claude | codex) ;; *) AGENT=claude ;; esac
+
 # A helper with a screen must not be sent to sleep in the middle of a click, so
 # it starts with the profile setup.sh's config sets up (see SETUP.md). The
 # screen settings themselves sit next to the screen tools and need no variable.
@@ -54,9 +63,11 @@ load() {
 
 names_now() { printf '%s' "${ROWS:-}" | rows_of | names_of; }
 
+# The name is compared as plain text (helper.1 must not match helper-1).
 state_of() {
 	printf '%s' "${ROWS:-}" | rows_of |
-		sed -n 's/^{"name":"'"$1"'".*/&/p' | sed -n '1p' | field state
+		NAME=$1 awk 'BEGIN { pat = "{\"name\":\"" ENVIRON["NAME"] "\"" }
+			index($0, pat) == 1 { print; exit }' | field state
 }
 
 # What the state means, in words a person would use.
@@ -155,8 +166,8 @@ pick_helper() {
 act_start() {
 	name=$(next_name)
 	printf '\n  Getting %s ready...\n' "$name"
-	if out=$("$PELICAN" spawn "$name" --agent claude 2>&1 >/dev/null); then
-		printf '  %s is ready. Pick 2 to ask it something.\n' "$name"
+	if out=$("$PELICAN" spawn "$name" --agent "$AGENT" 2>&1 >/dev/null); then
+		printf '  %s is ready. Pick 3 to ask it something.\n' "$name"
 	else
 		printf '  That did not work. This is what it said:\n\n'
 		printf '%s\n' "$out" | sed 's/^/    /'
@@ -272,7 +283,14 @@ act_start_screen() {
 	name=$(next_name)
 	printf '  Getting %s ready with a screen of its own...\n' "$name"
 	err=$TMP/flock-menu-$$.err
-	if "$FLOCK_DESKTOP" up "$name" >/dev/null 2>"$err"; then
+	# flock-desktop spawns its helper without an agent, and a helper without one
+	# cannot take a question. So the helper is made here, with the agent, and
+	# flock-desktop then finds it and only adds the screen.
+	if "$PELICAN" spawn "$name" --agent "$AGENT" \
+		--image "${PELICAN_DESKTOP_IMAGE:-$SCREEN_IMAGE}" \
+		--network "${PELICAN_DESKTOP_NETWORK:-desktop}" \
+		${PELICAN_DESKTOP_PROFILE:+--profile "$PELICAN_DESKTOP_PROFILE"} >/dev/null 2>"$err" &&
+		"$FLOCK_DESKTOP" up "$name" >/dev/null 2>>"$err"; then
 		printf '  %s is ready and has its own screen.\n' "$name"
 		printf '  Pick 3 to ask it something, or 5 to look at its screen.\n'
 	else
@@ -344,11 +362,19 @@ live_view_of() {
 	printf '  Opening a live view of %s...\n\n' "$name"
 	err=$TMP/flock-menu-$$.err
 	if out=$("$FLOCK_DESKTOP" watch "$name" 2>"$err"); then
+		sockpath=$(printf '%s\n' "$out" | sed -n 's/^VNC: unix socket \([^ ]*\) .*/\1/p' | sed -n '1p')
 		addr=$(printf '%s\n' "$out" | sed -n 's/^VNC: connect a client to \(.*\) port \([0-9][0-9]*\).*/\1:\2/p' | sed -n '1p')
 		if [ -z "$addr" ]; then
 			addr=$(printf '%s\n' "$out" | sed -n 's/.* -> \([^ ]*\) (private).*/\1/p' | sed -n '1p')
 		fi
-		if [ -z "$addr" ]; then
+		if [ -n "$sockpath" ] && [ -z "$addr" ]; then
+			printf '  The view is running. It is not on a network port: it stays on this\n'
+			printf '  computer and carries the screen over your login. From a laptop, run\n'
+			printf '  these two things (the second one in another window):\n\n'
+			printf '    socat TCP-LISTEN:5900,bind=127.0.0.1,reuseaddr EXEC:"ssh %s@%s vnc %s"\n' \
+				"$(id -un 2>/dev/null || printf helper)" "$(host_addr)" "$name"
+			printf '    a VNC viewer, pointed at localhost:5900\n'
+		elif [ -z "$addr" ]; then
 			printf '  The view is running, but I could not read its address. It said:\n\n'
 			printf '%s\n' "$out" | sed 's/^/    /'
 		else
@@ -466,6 +492,30 @@ act_goodbye() {
 		printf '%s\n' "$out" | sed 's/^/    /'
 	fi
 }
+
+# ---- a forced command that is not the menu ---------------------------------
+# sshd runs this script for every login, with what the client typed in
+# SSH_ORIGINAL_COMMAND. The one thing besides the menu is `vnc NAME`: it pipes
+# that helper's screen. The name is checked by pattern and never reaches a shell.
+if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then
+	set -f
+	# shellcheck disable=SC2086
+	set -- $SSH_ORIGINAL_COMMAND
+	set +f
+	if [ $# -eq 2 ] && [ "$1" = vnc ]; then
+		case $2 in
+		[!A-Za-z0-9]* | *[!A-Za-z0-9._-]*)
+			printf 'flock-menu: that is not a helper name\n' >&2
+			exit 64
+			;;
+		esac
+		have_screen_tools || {
+			printf 'flock-menu: the screen tools are not installed here\n' >&2
+			exit 69
+		}
+		exec "$FLOCK_DESKTOP" bridge "$2"
+	fi
+fi
 
 # ---- the menu --------------------------------------------------------------
 # A trapped signal interrupts read(), which then reports failure just as a
