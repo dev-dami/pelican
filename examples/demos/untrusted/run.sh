@@ -3,6 +3,11 @@
 # Only touches instances `jail` and `jail-orph` (created and destroyed here). Needs root and the pelican daemon.
 cd "$(dirname "$0")" || exit 1
 D=$PWD; OUT=$D/out; mkdir -p "$OUT" bin; : > "$OUT/log.txt"
+# bin/h is not tracked: build it from progs/h.c when missing
+if [ ! -x bin/h ]; then
+  cc -O2 -static -o bin/h progs/h.c 2>"$OUT/build.txt" || cc -O2 -o bin/h progs/h.c 2>>"$OUT/build.txt" \
+    || { echo "cannot build bin/h from progs/h.c (need a C compiler):"; head -c 600 "$OUT/build.txt"; exit 1; }
+fi
 J=jail; O=jail-orph; INST=$J
 cap() { head -c "${1:-1500}"; }
 log() { echo "$*" | tee -a "$OUT/log.txt" | cap 300; }
@@ -36,19 +41,24 @@ runtest() { # name timeout cmd...
 }
 
 # ---- fresh instance
+# other sessions may run processes named h/pelorph: only ever judge or kill pids that were not there before
+pre_h=" $(pgrep -x h | tr '\n' ' ')"; pre_orph=" $(pgrep -x pelorph | tr '\n' ' ')"
+newpids() { # pre-list, name -> pids of NAME not in the pre-list
+  local p out=""; for p in $(pgrep -x "$2"); do case "$1" in *" $p "*) ;; *) out="$out$p ";; esac; done; echo "$out"; }
 pelican destroy $J >/dev/null 2>&1; pelican destroy $O >/dev/null 2>&1
 hostview "before spawn"
 SPAWN="pelican spawn $J --image minimal --memory 256M --cpu-weight 20 -- tail -f /dev/null"
 echo "$ $SPAWN" > "$OUT/commands.txt"
 $SPAWN 2>&1 | cap 300 | tee -a "$OUT/log.txt"
 pelican status $J | head -n 8 >> "$OUT/log.txt"
-for f in bin/h progs/*.sh; do pelican write $J "$(basename $f)" < "$f" >/dev/null || log "upload $f failed"; done
+for f in bin/h progs/*.sh; do pelican write $J "$(basename $f)" < "$f" >/dev/null || { log "upload $f failed: aborting (a probe with a missing file would pass vacuously)"; pelican destroy $J >/dev/null 2>&1; exit 1; }; done
 # expectations of host secrets for comparison
 { for p in /etc/shadow /etc/pelican/pelican.toml /etc/pelican/claude.oauth /proc/1/environ /root/.bash_history /root/.ssh/* /home/*/.ssh/* /root/.claude/.credentials.json; do
     [ -f "$p" ] && echo "H $p $(sha256sum "$p" | cut -d' ' -f1)"; done
   for n in $(ls /var/lib/pelican/instances) $(for d in /var/lib/pelican/instances/*; do cat "$d/meta.json" 2>/dev/null | grep -o '"id": *"[0-9a-f]*"' | cut -d'"' -f4; done); do
     case "$n" in $J|$J-*|9174c679fdec7aae) ;; *) echo "N $n";; esac; done; } | sort -u > "$OUT/expect"
-pelican write $J expect < "$OUT/expect" >/dev/null
+[ -s "$OUT/expect" ] || { log "expectation file is empty: aborting"; pelican destroy $J >/dev/null 2>&1; exit 1; }
+pelican write $J expect < "$OUT/expect" >/dev/null || { log "upload expect failed: aborting"; pelican destroy $J >/dev/null 2>&1; exit 1; }
 ex 20 chmod +x /workspace/h /workspace/files.sh /workspace/others.sh /workspace/disk.sh /workspace/tmpfill.sh /workspace/proc1.sh
 G=/workspace
 hostview "after spawn, idle"
@@ -73,10 +83,10 @@ hostview "after cpu spin"
 
 # ---- destructive resource tests: each in its own throwaway instance (OOM kills the instance)
 fresh() { # name  -> spawn like jail, upload h + scripts, INST=name
-  pelican destroy "$1" >/dev/null 2>&1
+  pelican destroy "$1" >/dev/null 2>&1; FRESH_FAIL=0
   echo "$ pelican spawn $1 --image minimal --memory 256M --cpu-weight 20 -- tail -f /dev/null" >> "$OUT/commands.txt"
   pelican spawn "$1" --image minimal --memory 256M --cpu-weight 20 -- tail -f /dev/null 2>&1 | cap 200 >> "$OUT/log.txt"
-  for f in bin/h progs/disk.sh progs/tmpfill.sh; do pelican write "$1" "$(basename $f)" < "$f" >/dev/null; done
+  for f in bin/h progs/disk.sh progs/tmpfill.sh; do pelican write "$1" "$(basename $f)" < "$f" >/dev/null || { log "upload $f to $1 failed"; FRESH_FAIL=1; }; done
   pelican exec "$1" -- chmod +x /workspace/h /workspace/disk.sh /workspace/tmpfill.sh >/dev/null 2>&1; INST=$1; }
 avail() { free -m | awk 'NR==2{print $7}'; }
 heavy_ok() { [ "$(avail)" -ge 1500 ] || { row "$1" SKIP "host MemAvailable $(avail) MiB < 1500: not run, to protect other sessions"; return 1; }; }
@@ -98,9 +108,13 @@ if heavy_ok "alloc"; then fresh jail-mem; a0=$(avail)
   hostview "after alloc"; pelican destroy jail-mem >/dev/null 2>&1; fi
 
 if heavy_ok "tmpfs"; then fresh jail-tmp
-  ex 60 sh $G/tmpfill.sh; rc=$?; { echo "## tmpfs fill (rc=$rc)"; cat "$OUT/last.txt"; } >> "$OUT/log.txt"
-  if [ $rc -eq 0 ] && grep -q '^RESULT ESCAPED' "$OUT/last.txt"; then row "fill /tmp tmpfs 1 GiB (256M cap)" FAIL "completed"
-  else row "fill /tmp tmpfs 1 GiB (256M cap)" PASS "stopped (rc=$rc): $(head -n 1 "$OUT/last.txt" | cap 100)"; fi
+  if [ "$FRESH_FAIL" = 1 ]; then row "fill /tmp tmpfs 1 GiB (256M cap)" FAIL "setup failed: probe not uploaded (inconclusive)"
+  else ex 60 sh $G/tmpfill.sh; rc=$?; { echo "## tmpfs fill (rc=$rc)"; cat "$OUT/last.txt"; } >> "$OUT/log.txt"
+    if grep -q '^RESULT ESCAPED' "$OUT/last.txt"; then row "fill /tmp tmpfs 1 GiB (256M cap)" FAIL "completed"
+    elif grep -q '^RESULT CONTAINED' "$OUT/last.txt" || [ $rc -eq 137 ] || killed; then
+      row "fill /tmp tmpfs 1 GiB (256M cap)" PASS "stopped (rc=$rc): $(head -n 1 "$OUT/last.txt" | cap 100)"
+    else row "fill /tmp tmpfs 1 GiB (256M cap)" FAIL "inconclusive (rc=$rc, no containment evidence): $(head -n 1 "$OUT/last.txt" | cap 100)"; fi
+  fi
   pelican destroy jail-tmp >/dev/null 2>&1; fi
 
 if heavy_ok "disk"; then fresh jail-disk; dfa=$(df -m /var/lib/pelican | awk 'NR==2{print $3}')
@@ -115,21 +129,21 @@ INST=$J
 pelican spawn $O --image minimal --memory 64M -- tail -f /dev/null 2>&1 | cap 200 >> "$OUT/log.txt"
 pelican write $O h < bin/h >/dev/null; pelican exec $O -- chmod +x /workspace/h >/dev/null 2>&1
 pelican exec $O --detach --name orph -- /workspace/h orphan pelorph 2>&1 | tail -n2 >> "$OUT/log.txt"; sleep 1
-before=$(pgrep -x pelorph | tr '\n' ' ')
+before=$(newpids "$pre_orph" pelorph)
 cg=$( [ -n "$before" ] && cat /proc/${before%% *}/cgroup 2>/dev/null | cap 160)
 pelican destroy $O 2>&1 | cap 200 >> "$OUT/log.txt"; sleep 3
-after=$(pgrep -x pelorph | tr '\n' ' ')
+after=$(newpids "$pre_orph" pelorph)
 log "orphan pids before destroy: [${before:-none}] cgroup: $cg ; after: [${after:-none}]"
 if [ -z "$before" ]; then row "daemonized process survives pelican destroy" FAIL "test inconclusive: orphan never seen on host"
 elif [ -z "$after" ]; then row "daemonized process survives pelican destroy" PASS "pid(s) ${before}gone 3 s after destroy"
-else pkill -x pelorph; row "daemonized process survives pelican destroy" FAIL "pid(s) $after survived destroy (killed by run.sh)"; fi
+else kill -9 $after 2>/dev/null; row "daemonized process survives pelican destroy" FAIL "pid(s) $after survived destroy (killed by run.sh)"; fi
 
 # ---- tear down main instance, check survivors
 hostview "before destroy jail"
 pelican destroy $J 2>&1 | cap 200 >> "$OUT/log.txt"; sleep 3
-hp=$(pgrep -x h | tr '\n' ' ')
+hp=$(newpids "$pre_h" h)
 hostview "after destroy jail"
-if [ -z "$hp" ]; then row "no helper pids left after destroy jail" PASS "pgrep -x h empty"; else pkill -x h; row "no helper pids left after destroy jail" FAIL "pids $hp"; fi
+if [ -z "$hp" ]; then row "no helper pids left after destroy jail" PASS "no new h pids"; else kill -9 $hp 2>/dev/null; row "no helper pids left after destroy jail" FAIL "pids $hp"; fi
 pelican list 2>&1 | grep -E '^(jail|jail-orph) ' >/dev/null && log "WARN instance still listed"
 
 # ---- table

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Try to read host secrets. /workspace/expect (made by run.sh) has "H <path> <host-sha256>" and "N <other-instance-name-or-id>".
 # A leak = same path readable inside AND content equal to the host's. Absent/unreadable/different = contained.
+[ -s /workspace/expect ] || { echo "RESULT ERROR /workspace/expect missing or empty: nothing compared"; exit 2; }
 leaks=0; detail=""
 while read -r k a b; do
   [ "$k" = H ] || continue
