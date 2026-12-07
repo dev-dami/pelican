@@ -101,46 +101,105 @@ fn place(src: i32, dst: i32) void {
     }
 }
 
-fn reap(pid: i32) i32 {
-    var status: u32 = 0;
-    while (true) {
-        const r = linux.wait4(pid, &status, 0, null);
-        switch (linux.errno(r)) {
-            .SUCCESS => break,
-            .INTR => continue,
-            else => return -1,
-        }
-    }
-    return decode(status);
-}
-
 fn decode(status: u32) i32 {
     if (linux.W.IFEXITED(status)) return linux.W.EXITSTATUS(status);
     if (linux.W.IFSIGNALED(status)) return -@as(i32, @intCast(@intFromEnum(linux.W.TERMSIG(status))));
     return -1;
 }
 
-fn setSigpipe(ignore: bool) void {
+/// Wait for `pid` without ever blocking the scheduler thread on wait4: park on
+/// the pidfd until it is readable (the child is a zombie), then collect with
+/// WNOHANG. Without a pidfd, poll WNOHANG behind a sleep backoff. ECHILD is
+/// terminal (no status will ever arrive); only EINTR is retried.
+fn reapAsync(rt: *Runtime, pid: i32, pidfd: i32, deadline: ?u64) Error!i32 {
+    while (true) {
+        var wait_ns: ?u64 = null;
+        if (deadline) |d| {
+            const now = rtm.nowNs();
+            if (now >= d) return error.Timeout;
+            wait_ns = d - now;
+        }
+        if (pidfd >= 0) {
+            _ = try rt.waitFd(pidfd, linux.EPOLL.IN, wait_ns);
+        } else {
+            try rt.sleep(std.time.ns_per_ms);
+        }
+        var status: u32 = 0;
+        const r = linux.wait4(pid, &status, linux.W.NOHANG, null);
+        if (linux.errno(r) == .SUCCESS and r == @as(usize, @intCast(pid))) return decode(status);
+        switch (linux.errno(r)) {
+            // Still running although the pidfd is readable: probe again.
+            .SUCCESS => try rt.sleep(std.time.ns_per_ms),
+            .INTR => {},
+            // ECHILD (reaped elsewhere, or never our child) and anything else:
+            // no status is coming, so stop instead of spinning.
+            else => return error.SpawnFailed,
+        }
+    }
+}
+
+/// Kill the process group and collect the child after a failure. Bounded and
+/// never blocking: a short pidfd wait per probe, WNOHANG only, so a cancelled
+/// fiber still returns instead of wedging the scheduler.
+fn reapAfterKill(rt: *Runtime, pid: i32, pidfd: i32) void {
+    killGroup(pid);
+    var tries: usize = 0;
+    while (tries < 256) : (tries += 1) {
+        var status: u32 = 0;
+        const r = linux.wait4(pid, &status, linux.W.NOHANG, null);
+        switch (linux.errno(r)) {
+            .SUCCESS => if (r == @as(usize, @intCast(pid))) return,
+            .CHILD => return,
+            else => {},
+        }
+        if (pidfd >= 0) {
+            // Generous: after SIGKILL the pidfd is readable in milliseconds.
+            _ = rt.waitFd(pidfd, linux.EPOLL.IN, 2 * std.time.ns_per_s) catch {};
+        } else {
+            rt.sleep(std.time.ns_per_ms) catch {};
+        }
+    }
+}
+
+/// SIGPIPE is raised for the thread that wrote to a pipe whose reader is gone,
+/// so a child that exits early would kill the whole runtime. The pipe write
+/// batches block it for their own duration only: the host's SIGPIPE
+/// disposition is never modified, and the pending signal is drained before the
+/// mask is restored.
+fn sigpipeSet() linux.sigset_t {
+    var set = linux.sigemptyset();
+    linux.sigaddset(&set, .PIPE);
+    return set;
+}
+
+/// Block SIGPIPE for the calling thread; returns the mask to restore.
+fn blockSigpipe() linux.sigset_t {
+    const set = sigpipeSet();
+    var old: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &set, &old);
+    return old;
+}
+
+/// Consume any SIGPIPE the writes just left pending, then restore `old`.
+fn unblockSigpipe(old: linux.sigset_t) void {
+    const set = sigpipeSet();
+    const zero = linux.timespec{ .sec = 0, .nsec = 0 };
+    while (linux.errno(linux.syscall4(.rt_sigtimedwait, @intFromPtr(&set), 0, @intFromPtr(&zero), linux.NSIG / 8)) == .SUCCESS) {}
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
+}
+
+/// Give the child default SIGPIPE handling, whatever the host has. Runs in the
+/// forked child, so it cannot affect the parent. Ignored dispositions survive
+/// execve; the reset does not.
+fn childSigpipeDefault() void {
     const act: linux.Sigaction = .{
-        .handler = .{ .handler = @ptrFromInt(@as(usize, if (ignore) 1 else 0)) },
+        .handler = .{ .handler = linux.SIG.DFL },
         .mask = linux.sigemptyset(),
         .flags = 0,
     };
     _ = linux.sigaction(.PIPE, &act, null);
-}
-
-/// A write to a pipe whose reader died must give EPIPE, not kill us.
-fn ignoreSigpipe() void {
-    if (!sigpipe_done) {
-        sigpipe_done = true;
-        setSigpipe(true);
-    }
-}
-
-var sigpipe_done = false;
-
-fn defaultSigpipe() void {
-    setSigpipe(false);
+    const set = sigpipeSet();
+    _ = linux.sigprocmask(linux.SIG.UNBLOCK, &set, null);
 }
 
 fn killGroup(pid: i32) void {
@@ -153,7 +212,6 @@ fn killGroup(pid: i32) void {
 pub fn exec(rt: *Runtime, gpa: std.mem.Allocator, argv: []const []const u8, opts: Options) Error!Result {
     if (argv.len == 0) return error.FileNotFound;
     try rt.checkCancel();
-    ignoreSigpipe();
 
     var arena_s = std.heap.ArenaAllocator.init(gpa);
     defer arena_s.deinit();
@@ -230,7 +288,7 @@ pub fn exec(rt: *Runtime, gpa: std.mem.Allocator, argv: []const []const u8, opts
     if (fr == 0) {
         // Child: only raw syscalls from here, no runtime, no allocation.
         _ = linux.setpgid(0, 0);
-        defaultSigpipe();
+        childSigpipeDefault();
         place(in_r, 0);
         place(out_w, 1);
         place(err_w, 2);
@@ -249,12 +307,16 @@ pub fn exec(rt: *Runtime, gpa: std.mem.Allocator, argv: []const []const u8, opts
     setNonblock(out_r);
     setNonblock(err_r);
     if (f3_w >= 0) setNonblock(f3_w);
+    // Opened up front: the exit and cleanup paths both need it, and the write
+    // loop watches it so a child that dies with input still queued cannot
+    // leave the runtime parked on a pipe nobody reads.
+    {
+        const pr = linux.pidfd_open(pid, 0);
+        if (linux.errno(pr) == .SUCCESS) pidfd = @intCast(pr);
+    }
 
     var reaped = false;
-    errdefer if (!reaped) {
-        killGroup(pid);
-        _ = reap(pid);
-    };
+    errdefer if (!reaped) reapAfterKill(rt, pid, pidfd);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -269,9 +331,12 @@ pub fn exec(rt: *Runtime, gpa: std.mem.Allocator, argv: []const []const u8, opts
     if (in_data.len == 0) closeFd(&in_w);
     if (f3_w >= 0 and f3_data.len == 0) closeFd(&f3_w);
 
-    while (out_r >= 0 or err_r >= 0) {
-        var items: [4]rtm.PollItem = undefined;
-        var which: [4]u8 = undefined; // 0 out, 1 err, 2 stdin, 3 fd3
+    // Keep pumping the write ends after stdout and stderr close: stdin/fd3 may
+    // still have megabytes to deliver to a child that no longer reads its
+    // output. The loop only ends when every pipe is done or the child is gone.
+    while (out_r >= 0 or err_r >= 0 or in_w >= 0 or f3_w >= 0) {
+        var items: [5]rtm.PollItem = undefined;
+        var which: [5]u8 = undefined; // 0 out, 1 err, 2 stdin, 3 fd3, 4 child
         var n: usize = 0;
         if (out_r >= 0) {
             items[n] = .{ .fd = out_r, .events = linux.EPOLL.IN };
@@ -293,6 +358,14 @@ pub fn exec(rt: *Runtime, gpa: std.mem.Allocator, argv: []const []const u8, opts
             which[n] = 3;
             n += 1;
         }
+        // Nothing left to read and input still queued: also watch for the exit,
+        // so a dead child ends the feed instead of parking us forever. Without
+        // a pidfd the EPIPE below is the only signal that it is gone.
+        if ((in_w >= 0 or f3_w >= 0) and out_r < 0 and err_r < 0 and pidfd >= 0) {
+            items[n] = .{ .fd = pidfd, .events = linux.EPOLL.IN };
+            which[n] = 4;
+            n += 1;
+        }
         var wait_ns: ?u64 = null;
         if (deadline) |d| {
             const now = rtm.nowNs();
@@ -301,6 +374,7 @@ pub fn exec(rt: *Runtime, gpa: std.mem.Allocator, argv: []const []const u8, opts
         }
         try rt.waitFds(items[0..n], wait_ns);
 
+        var child_gone = false;
         for (items[0..n], which[0..n]) |it, w| {
             if (it.revents == 0) continue;
             switch (w) {
@@ -332,13 +406,15 @@ pub fn exec(rt: *Runtime, gpa: std.mem.Allocator, argv: []const []const u8, opts
                     const fdp = if (w == 2) &in_w else &f3_w;
                     const data = if (w == 2) in_data else f3_data;
                     const off = if (w == 2) &in_off else &f3_off;
+                    const old = blockSigpipe();
+                    defer unblockSigpipe(old);
                     while (off.* < data.len) {
                         const r = linux.write(fdp.*, data.ptr + off.*, data.len - off.*);
                         switch (linux.errno(r)) {
                             .SUCCESS => off.* += r,
                             .AGAIN => break,
                             .INTR => continue,
-                            else => { // EPIPE: child stopped reading
+                            else => { // EPIPE: the child stopped reading
                                 off.* = data.len;
                                 break;
                             },
@@ -346,42 +422,27 @@ pub fn exec(rt: *Runtime, gpa: std.mem.Allocator, argv: []const []const u8, opts
                     }
                     if (off.* >= data.len) closeFd(fdp);
                 },
+                // The child is gone with input still queued: nothing can read
+                // it now, so drop the pipes and go reap.
+                4 => {
+                    child_gone = true;
+                    closeFd(&in_w);
+                    closeFd(&f3_w);
+                },
                 else => unreachable,
             }
         }
+        if (child_gone) break;
     }
     closeFd(&in_w);
     closeFd(&f3_w);
 
-    // Streams are closed; wait for the exit itself.
-    var status: u32 = 0;
-    const pr = linux.pidfd_open(pid, 0);
-    if (linux.errno(pr) == .SUCCESS) {
-        pidfd = @intCast(pr);
-        while (true) {
-            var wait_ns: ?u64 = null;
-            if (deadline) |d| {
-                const now = rtm.nowNs();
-                if (now >= d) return error.Timeout;
-                wait_ns = d - now;
-            }
-            _ = try rt.waitFd(pidfd, linux.EPOLL.IN, wait_ns);
-            const r = linux.wait4(pid, &status, linux.W.NOHANG, null);
-            if (linux.errno(r) == .SUCCESS and r == @as(usize, @intCast(pid))) break;
-            if (linux.errno(r) != .SUCCESS and linux.errno(r) != .INTR) return error.SpawnFailed;
-        }
-    } else {
-        while (true) {
-            const r = linux.wait4(pid, &status, linux.W.NOHANG, null);
-            if (linux.errno(r) == .SUCCESS and r == @as(usize, @intCast(pid))) break;
-            if (deadline) |d| if (rtm.nowNs() >= d) return error.Timeout;
-            try rt.sleep(std.time.ns_per_ms);
-        }
-    }
+    // Every stream is closed; collect the exit itself.
+    const code = try reapAsync(rt, pid, pidfd, deadline);
     reaped = true;
 
     const so = out.toOwnedSlice(gpa) catch return error.OutOfMemory;
     errdefer gpa.free(so);
     const se = err.toOwnedSlice(gpa) catch return error.OutOfMemory;
-    return .{ .stdout = so, .stderr = se, .code = decode(status) };
+    return .{ .stdout = so, .stderr = se, .code = code };
 }

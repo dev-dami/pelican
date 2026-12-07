@@ -379,6 +379,8 @@ test "two fibers wait on the same fd, and one call lists an fd twice" {
             try std.testing.expectEqual(@as(?anyerror, null), try rt.join(b));
             try std.testing.expectEqual(@as(?anyerror, null), try rt.join(c));
             try std.testing.expectEqual(@as(u32, 3), hits);
+            // Every registration the runtime opened on their behalf is gone.
+            try std.testing.expectEqual(@as(usize, 0), rt.dups.items.len);
         }
     }.f);
 }
@@ -410,4 +412,133 @@ test "select with no cases or too many cases errors" {
             try std.testing.expectError(error.SystemResources, s2.wait());
         }
     }.f);
+}
+
+test "spawn rejects arguments that do not fit the stack" {
+    // 8 KiB stacks with a guard page: a 16 KiB argument tuple cannot be
+    // placed above the guard, and spawn must say so instead of faulting.
+    var rt = try Runtime.init(gpa, .{ .stack_size = 8 * 1024 });
+    defer rt.deinit();
+    const S = struct {
+        fn big(buf: [16 * 1024]u8) void {
+            _ = buf;
+        }
+        fn small(v: u32, out: *u32) void {
+            out.* = v;
+        }
+    };
+    var blob: [16 * 1024]u8 = undefined;
+    @memset(blob[0..], 1);
+    try std.testing.expectError(error.StackTooSmall, rt.spawn(S.big, .{blob}));
+    // The fiber header and its stack went back to the pools, not leaked.
+    try std.testing.expectEqual(@as(usize, 0), rt.live);
+    try std.testing.expectEqual(@as(usize, 1), rt.stack_cache.items.len);
+
+    var out: u32 = 0;
+    _ = try rt.spawn(S.small, .{ 7, &out });
+    try rt.run();
+    try std.testing.expectEqual(@as(u32, 7), out);
+    try std.testing.expectEqual(@as(usize, 0), rt.live);
+}
+
+test "join on a finished task returns its error" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            const S = struct {
+                fn fails() !void {
+                    return error.Boom;
+                }
+                fn ok(x: *u32) void {
+                    x.* = 5;
+                }
+            };
+            const t = try rt.spawn(S.fails, .{});
+            // Let the fiber run to completion and be recycled before joining,
+            // so the header no longer carries its result.
+            try rt.sleep(5 * ms);
+            try std.testing.expect(!t.alive());
+            try std.testing.expectEqual(@as(anyerror, error.Boom), (try rt.join(t)).?);
+            // ... and a successful task reports no error.
+            var x: u32 = 0;
+            const t2 = try rt.spawn(S.ok, .{&x});
+            try rt.sleep(5 * ms);
+            try std.testing.expectEqual(@as(?anyerror, null), try rt.join(t2));
+            try std.testing.expectEqual(@as(u32, 5), x);
+        }
+    }.f);
+}
+
+test "proc feeds stdin after the child closes stdout and stderr" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            const big = try gpa.alloc(u8, 1024 * 1024);
+            defer gpa.free(big);
+            @memset(big, 'z');
+            // The child closes both output streams up front and then reads all
+            // of stdin; the runtime must keep the write end open until it is
+            // drained, and the shell's exit status doubles as the byte count
+            // check.
+            const r = try proc.exec(rt, gpa, &.{ "sh", "-c", "exec >&- 2>&-; [ \"$(cat | wc -c)\" -eq 1048576 ]" }, .{
+                .stdin = big,
+                .timeout_ns = 30 * std.time.ns_per_s,
+            });
+            defer freeResult(r);
+            try std.testing.expectEqual(@as(usize, 0), r.stdout.len);
+            try std.testing.expectEqual(@as(usize, 0), r.stderr.len);
+            try std.testing.expectEqual(@as(i32, 0), r.code);
+        }
+    }.f);
+}
+
+test "a child that stops reading stdin raises no fatal SIGPIPE" {
+    // A test runner may inherit SIGPIPE ignored or blocked. The runtime has to
+    // cope with the disposition a plain program starts with, so pin it to
+    // SIG_DFL and unblock it here, and put the old state back afterwards.
+    var old_act: linux.Sigaction = undefined;
+    _ = linux.sigaction(.PIPE, null, &old_act);
+    const dfl: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+    _ = linux.sigaction(.PIPE, &dfl, null);
+    var pipe_set = linux.sigemptyset();
+    linux.sigaddset(&pipe_set, .PIPE);
+    var old_mask: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.UNBLOCK, &pipe_set, &old_mask);
+    defer {
+        _ = linux.sigaction(.PIPE, &old_act, null);
+        _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
+    }
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            const big = try gpa.alloc(u8, 1024 * 1024);
+            defer gpa.free(big);
+            @memset(big, 'q');
+            // stdin is closed before the child exits: the writes get EPIPE,
+            // and the pending SIGPIPE must be swallowed by the runtime rather
+            // than killing the process.
+            const r = try proc.exec(rt, gpa, &.{ "sh", "-c", "exec 0<&-; exit 0" }, .{
+                .stdin = big,
+                .timeout_ns = 30 * std.time.ns_per_s,
+            });
+            defer freeResult(r);
+            try std.testing.expectEqual(@as(i32, 0), r.code);
+            // The runtime is still healthy afterwards.
+            const r2 = try proc.exec(rt, gpa, &.{ "echo", "alive" }, .{});
+            defer freeResult(r2);
+            try std.testing.expectEqualStrings("alive\n", r2.stdout);
+        }
+    }.f);
+}
+
+test "runtime deinit closes a registration no fiber unwound" {
+    // A fiber that never returns from waitFds cannot run its own cleanup, so
+    // the runtime owns the registration and has to close it.
+    var rt = try Runtime.init(gpa, .{});
+    var p: [2]i32 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&p, .{ .NONBLOCK = true, .CLOEXEC = true })));
+    defer _ = linux.close(p[0]);
+    defer _ = linux.close(p[1]);
+    const d = linux.fcntl(p[0], linux.F.DUPFD_CLOEXEC, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(d));
+    try rt.dups.append(gpa, @intCast(d));
+    rt.deinit();
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(@intCast(d), linux.F.GETFD, 0)));
 }
