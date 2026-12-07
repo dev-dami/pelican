@@ -1,0 +1,260 @@
+#!/bin/sh
+# tests/test_menu.sh: drives flock-menu with a stub pelican on PATH and checks
+# the exact commands it asks for. Also parses every script and, if it is
+# installed, runs shellcheck. Runs anywhere; touches nothing system-wide.
+#
+#   sh tests/test_menu.sh
+set -u
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+MENU=$ROOT/flock-menu
+SETUP=$ROOT/setup.sh
+WORK=$(mktemp -d) || exit 1
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+PASSES=0
+FAILS=0
+
+pass() {
+	PASSES=$((PASSES + 1))
+	printf 'ok   %s\n' "$*"
+}
+fail() {
+	FAILS=$((FAILS + 1))
+	printf 'FAIL %s\n' "$*"
+}
+check() { # check <description> <command...>
+	desc=$1
+	shift
+	if "$@"; then pass "$desc"; else fail "$desc"; fi
+}
+# contains <file> <substring>
+contains() { grep -qF -- "$2" "$1" 2>/dev/null; }
+missing() { ! grep -qF -- "$2" "$1" 2>/dev/null; }
+
+# ---- the stub ---------------------------------------------------------------
+BIN=$WORK/bin
+mkdir -p "$BIN"
+cat >"$BIN/pelican" <<'STUB'
+#!/bin/sh
+# A stub: records the argv it was given, answers the two calls the menu makes.
+printf '%s\n' "$*" >>"$STUB_LOG"
+case $1 in
+list) [ -f "$STUB_LIST" ] && cat "$STUB_LIST" ;;
+spawn)
+	printf 'spawned\n'
+	;;
+turn)
+	printf 'Here is the answer you asked for.\n'
+	;;
+hibernate | resume | destroy) : ;;
+*) : ;;
+esac
+exit 0
+STUB
+chmod +x "$BIN/pelican"
+
+cat >"$BIN/desktop" <<'STUB'
+#!/bin/sh
+printf 'desktop %s\n' "$*" >>"$STUB_LOG"
+exit 0
+STUB
+chmod +x "$BIN/desktop"
+
+LIST=$WORK/list.json
+LOG=$WORK/log
+OUT=$WORK/out
+ERR=$WORK/err
+
+list_with() { # list_with <state> [<more rows on stdin as name>]
+	{
+		printf '{"instances":['
+		first=1
+		for n in "$@"; do
+			[ "$first" = 1 ] || printf ','
+			first=0
+			printf '{"name":"%s","state":"active","image":"agent","memory_current":1024,"memory_max":1048576}' "$n"
+		done
+		printf ']}'
+	} >"$LIST"
+}
+
+# run_menu <input, \n separated> [desktop path]
+run_menu() {
+	: >"$LOG"
+	: >"$OUT"
+	: >"$ERR"
+	desktop=${2:-$WORK/nonexistent}
+	printf '%b' "$1" |
+		PELICAN=$BIN/pelican \
+			STUB_LOG=$LOG STUB_LIST=$LIST \
+			FLOCK_DESKTOP=$desktop \
+			sh "$MENU" >"$OUT" 2>"$ERR"
+}
+
+# ---- 1. every script parses -------------------------------------------------
+for f in "$SETUP" "$MENU" "$ROOT/tests/test_menu.sh"; do
+	check "sh -n $(basename "$f")" sh -n "$f"
+done
+
+if command -v shellcheck >/dev/null 2>&1; then
+	for f in "$SETUP" "$MENU" "$ROOT/tests/test_menu.sh"; do
+		check "shellcheck $(basename "$f")" shellcheck -s sh -S warning "$f"
+	done
+else
+	printf 'ok   shellcheck not installed: static analysis skipped\n'
+fi
+
+# ---- 2. start a new helper --------------------------------------------------
+list_with helper-1
+run_menu '1\n\n8\n'
+check "start: spawns helper-2, the first free number" contains "$LOG" "spawn helper-2 --agent claude"
+check "start: says it is ready" contains "$OUT" "helper-2 is ready"
+check "start: no stderr" missing "$ERR" "error"
+
+# ---- 3. see what my helpers are doing --------------------------------------
+list_with helper-1
+run_menu '3\n\n8\n'
+check "see: asks for the list" contains "$LOG" "list --json"
+check "see: names the helper" contains "$OUT" "helper-1"
+check "see: says what it is up to" contains "$OUT" "ready"
+
+# ---- 4. ask a helper something ---------------------------------------------
+list_with helper-1
+run_menu '2\nwhat is a good name for a cat?\n\n8\n'
+check "ask: one turn in the helper, waking it" contains "$LOG" "turn helper-1 what is a good name for a cat? --wake"
+check "ask: the reply is shown" contains "$OUT" "Here is the answer you asked for."
+
+# ---- 5. ask the right helper when there are two ----------------------------
+list_with helper-1 helper-2
+run_menu '2\n2\nadd two numbers\n\n8\n'
+check "ask: number 2 means helper-2" contains "$LOG" "turn helper-2 add two numbers --wake"
+check "ask: not helper-1" missing "$LOG" "turn helper-1"
+
+# ---- 6. let a helper rest --------------------------------------------------
+list_with helper-1
+run_menu '5\n\n8\n'
+check "rest: hibernates it" contains "$LOG" "hibernate helper-1"
+
+# ---- 7. wake a helper ------------------------------------------------------
+printf '{"instances":[{"name":"helper-1","state":"hibernated"}]}' >"$LIST"
+run_menu '6\n\n8\n'
+check "wake: resumes it" contains "$LOG" "resume helper-1"
+
+# ---- 8. say goodbye: confirmed ---------------------------------------------
+list_with helper-1
+run_menu '7\ny\n\n8\n'
+check "goodbye: destroys it after a yes" contains "$LOG" "destroy helper-1"
+
+# ---- 9. say goodbye: refused -----------------------------------------------
+run_menu '7\nn\n\n8\n'
+check "goodbye: keeps it after a no" missing "$LOG" "destroy helper-1"
+check "goodbye: says it kept it" contains "$OUT" "kept it"
+
+# ---- 10. watch a screen: with a viewer, and without ------------------------
+list_with helper-1
+run_menu '4\n\n8\n' "$BIN/desktop"
+check "watch: opens the viewer on the helper" contains "$LOG" "desktop helper-1"
+run_menu '4\n\n8\n'
+check "watch: without a viewer it explains, without jargon" contains "$OUT" "no screen to watch yet"
+
+# ---- 11. leave -------------------------------------------------------------
+list_with helper-1
+run_menu '8\n'
+check "leave: exits 0" [ "$?" = 0 ]
+check "leave: changes nothing" missing "$LOG" "spawn"
+check "leave: changes nothing (destroy)" missing "$LOG" "destroy"
+
+# ---- 12. no jargon, no shell ----------------------------------------------
+list_with helper-1
+run_menu '1\n\n3\n\n8\n'
+for word in instance container daemon ' spawn'; do
+	check "menu output never says '$word'" missing "$OUT" "$word"
+done
+check "menu never starts a shell" missing "$MENU" "exec "
+
+# ---- 13. an unreachable service is explained, not dumped -------------------
+printf '' >"$LIST"
+cat >"$BIN/pelican" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$STUB_LOG"
+exit 1
+STUB
+chmod +x "$BIN/pelican"
+run_menu '3\n\n8\n'
+check "unreachable: says so in plain words" contains "$OUT" "cannot reach the helper service"
+# put the working stub back
+cat >"$BIN/pelican" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$STUB_LOG"
+case $1 in
+list) [ -f "$STUB_LIST" ] && cat "$STUB_LIST" ;;
+spawn) printf 'spawned\n' ;;
+turn) printf 'Here is the answer you asked for.\n' ;;
+esac
+exit 0
+STUB
+chmod +x "$BIN/pelican"
+
+# ---- 14. setup.sh --dry-run changes nothing --------------------------------
+if [ "$(id -u)" = 0 ]; then
+	CFG=/etc/pelican/pelican.toml
+	before=
+	[ -f "$CFG" ] && before=$(sha256sum "$CFG" | awk '{print $1}')
+	printf '' | sh "$SETUP" --dry-run >"$OUT" 2>"$ERR"
+	check "dry run: exits 0" [ "$?" = 0 ]
+	check "dry run: prints the steps" contains "$OUT" "==>"
+	check "dry run: says it changed nothing" contains "$OUT" "Nothing was changed"
+	check "dry run: names the ssh line" contains "$OUT" "ssh helper@"
+	after=
+	[ -f "$CFG" ] && after=$(sha256sum "$CFG" | awk '{print $1}')
+	check "dry run: pelican.toml is untouched" [ "$before" = "$after" ]
+	check "dry run: no helper login was added" test -z "$(getent passwd helper 2>/dev/null)"
+	check "dry run: no sshd drop-in was written" test ! -f /etc/ssh/sshd_config.d/60-flock-helper.conf
+else
+	printf 'ok   not root: setup.sh --dry-run checks skipped\n'
+fi
+
+# ---- 15. Ctrl-C and Ctrl-Z leave the menu standing -------------------------
+# The menu has to run as a foreground child here: a non-interactive shell gives
+# background jobs SIGINT set to "ignored", and an ignored signal cannot be
+# trapped, so a backgrounded menu could not be tested for Ctrl-C at all.
+sig_fifo=$WORK/sig.fifo
+sig_out=$WORK/sig.out
+sig_pid=$WORK/sig.pid
+sig_status=$WORK/sig.status
+: >"$sig_status"
+rm -f "$sig_fifo" "$sig_out" "$sig_pid"
+mkfifo "$sig_fifo"
+exec 5<>"$sig_fifo"
+(
+	sleep 0.7
+	p=$(cat "$sig_pid" 2>/dev/null)
+	kill -INT "$p" 2>/dev/null
+	sleep 0.4
+	if [ -d "/proc/$p" ]; then printf 'int-alive\n' >>"$sig_status"; else printf 'int-dead\n' >>"$sig_status"; fi
+	kill -TSTP "$p" 2>/dev/null
+	sleep 0.4
+	if [ -d "/proc/$p" ]; then printf 'tstp-alive\n' >>"$sig_status"; else printf 'tstp-dead\n' >>"$sig_status"; fi
+	printf '8\n' >&5
+) &
+sig_job=$!
+if command -v timeout >/dev/null 2>&1; then
+	timeout 15 sh -c 'echo $$ >"$1"; exec sh "$2"' _ "$sig_pid" "$MENU" <"$sig_fifo" >"$sig_out" 2>&1
+	sig_rc=$?
+else
+	sh -c 'echo $$ >"$1"; exec sh "$2"' _ "$sig_pid" "$MENU" <"$sig_fifo" >"$sig_out" 2>&1
+	sig_rc=$?
+fi
+wait "$sig_job" 2>/dev/null
+exec 5>&-
+check "ctrl-c: the menu is still standing" contains "$sig_status" "int-alive"
+check "ctrl-z: the menu is still standing" contains "$sig_status" "tstp-alive"
+check "ctrl-c: it says what it did" contains "$sig_out" "Ctrl-C"
+check "ctrl-z: it says what it did" contains "$sig_out" "Ctrl-Z"
+check "ctrl-c/ctrl-z: leave still works afterwards" [ "$sig_rc" = 0 ]
+
+# ---- report ----------------------------------------------------------------
+printf '\n%s passed, %s failed\n' "$PASSES" "$FAILS"
+[ "$FAILS" = 0 ] || exit 1
+exit 0
