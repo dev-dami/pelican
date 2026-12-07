@@ -104,11 +104,14 @@ encode() {
 		ffmpeg -y -loglevel error -framerate 1 -pattern_type glob \
 			-i "$FRAMES/*.png" \
 			-vf "scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle" \
-			-loop 0 "$HERE/demo.gif"
+			-loop 0 "$HERE/demo.gif" ||
+			{ say "ffmpeg failed: demo.gif not rebuilt"; return 1; }
 	elif command -v magick >/dev/null 2>&1; then
-		magick -delay 100 -loop 0 "$FRAMES/*.png" -resize 960x -layers Optimize "$HERE/demo.gif"
+		magick -delay 100 -loop 0 "$FRAMES/*.png" -resize 960x -layers Optimize "$HERE/demo.gif" ||
+			{ say "magick failed: demo.gif not rebuilt"; return 1; }
 	elif command -v convert >/dev/null 2>&1; then
-		convert -delay 100 -loop 0 "$FRAMES/*.png" -resize 960x -layers Optimize "$HERE/demo.gif"
+		convert -delay 100 -loop 0 "$FRAMES/*.png" -resize 960x -layers Optimize "$HERE/demo.gif" ||
+			{ say "convert failed: demo.gif not rebuilt"; return 1; }
 	else
 		say "no ffmpeg or ImageMagick: demo.gif not rebuilt, frames kept in $FRAMES"
 		return 1
