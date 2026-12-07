@@ -9,6 +9,10 @@ const sw = @import("switch.zig");
 
 pub const Error = error{ Cancelled, Timeout, SystemResources, OutOfMemory };
 
+/// What `join` and `Group.wait` can fail with: `Error` plus a task that
+/// finished so long ago its result left the bounded finish ring.
+pub const JoinError = Error || error{ResultEvicted};
+
 /// What `spawn` can fail with: `Error` plus a stack too small for the
 /// argument tuple.
 pub const SpawnError = Error || error{StackTooSmall};
@@ -19,7 +23,8 @@ const min_frame_headroom: usize = 512;
 
 /// Task results are remembered for this many recent finishes (about 96 KiB of
 /// runtime state), so joining a task whose fiber has already been recycled
-/// still reports its error. A join older than that reports no error.
+/// still reports its error. A join older than that fails with
+/// `error.ResultEvicted` instead of guessing that the task succeeded.
 const done_ring_len = 4096;
 
 pub const Options = struct {
@@ -160,7 +165,10 @@ pub const Runtime = struct {
         const r = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
         if (linux.errno(r) != .SUCCESS) return error.OutOfMemory;
         const p: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(r);
-        if (rt.opts.guard) _ = linux.mprotect(p, page, .{});
+        if (rt.opts.guard and linux.errno(linux.mprotect(p, page, .{})) != .SUCCESS) {
+            _ = linux.munmap(p, size);
+            return error.OutOfMemory;
+        }
         return p[0..size];
     }
 
@@ -309,6 +317,7 @@ pub const Runtime = struct {
         const prev = current_rt;
         current_rt = rt;
         defer current_rt = prev;
+        var deadlocked = false;
         while (true) {
             rt.fireTimers(nowNs());
             var n = rt.run_len;
@@ -321,13 +330,27 @@ pub const Runtime = struct {
                 rt.current = null;
                 if (f.state == .done) rt.recycle(f);
             }
-            if (rt.live == 0) return;
+            if (rt.live == 0) return if (deadlocked) error.Deadlock else {};
             if (rt.run_len > 0) {
                 rt.pollIo(0);
                 continue;
             }
             const t = rt.nextTimeoutMs();
-            if (t < 0 and rt.io_waiting == 0) return error.Deadlock;
+            if (t < 0 and rt.io_waiting == 0) {
+                if (deadlocked) return error.Deadlock;
+                // Parked fibers may have waiters linked into channel queues
+                // that live on their stacks. Cancel them so they unwind and
+                // unlink before any stack is unmapped, then report Deadlock
+                // once they are gone.
+                deadlocked = true;
+                for (rt.all_fibers.items) |pf| {
+                    if (pf.state == .parked) {
+                        pf.cancelled = true;
+                        rt.wake(pf, pf.park_seq, .cancel);
+                    }
+                }
+                continue;
+            }
             rt.pollIo(t);
         }
     }
@@ -353,8 +376,14 @@ pub const Runtime = struct {
     /// Suspend the current fiber until `wake` is called with its park seq.
     /// Returns why it woke.
     pub fn park(rt: *Runtime) Wake {
+        if (rt.self().cancelled) return .cancel;
+        return rt.parkForced();
+    }
+
+    /// Like `park` but parks even when the fiber is cancelled, for cleanup
+    /// that must not be cut short.
+    fn parkForced(rt: *Runtime) Wake {
         const f = rt.self();
-        if (f.cancelled) return .cancel;
         f.state = .parked;
         f.wake = .none;
         sw.flock_swap(&f.sp, rt.sched_sp);
@@ -389,7 +418,7 @@ pub const Runtime = struct {
     }
 
     /// Wait for `t` to finish and return its error, if any.
-    pub fn join(rt: *Runtime, t: Task) Error!?anyerror {
+    pub fn join(rt: *Runtime, t: Task) JoinError!?anyerror {
         if (!t.alive()) return rt.doneResult(t);
         const f = rt.self();
         var w: JoinWaiter = .{ .next = t.f.joiners, .f = f, .seq = f.park_seq };
@@ -404,13 +433,27 @@ pub const Runtime = struct {
         return w.err;
     }
 
+    /// Join that cannot be cancelled: waits until `t` is over even if the
+    /// calling fiber is (or becomes) cancelled. For teardown paths only.
+    fn joinForced(rt: *Runtime, t: Task) JoinError!?anyerror {
+        if (!t.alive()) return rt.doneResult(t);
+        const f = rt.self();
+        var w: JoinWaiter = .{ .next = t.f.joiners, .f = f, .seq = f.park_seq };
+        t.f.joiners = &w;
+        while (!w.done) {
+            _ = rt.parkForced();
+            if (!w.done) w.seq = f.park_seq;
+        }
+        return w.err;
+    }
+
     /// Result of a task that is already over, from the bounded finish ring.
-    /// Unknown ids (older than `done_ring_len` finishes) report no error.
-    fn doneResult(rt: *Runtime, t: Task) ?anyerror {
+    /// A task older than `done_ring_len` finishes is `error.ResultEvicted`.
+    fn doneResult(rt: *Runtime, t: Task) error{ResultEvicted}!?anyerror {
         for (rt.done) |d| {
             if (d.id == t.id and d.gen == t.gen) return d.err;
         }
-        return null;
+        return error.ResultEvicted;
     }
 
     fn unlinkJoiner(target: *Fiber, w: *JoinWaiter) void {
@@ -635,15 +678,39 @@ pub const Group = struct {
         g.tasks.appendAssumeCapacity(t);
     }
 
-    /// Join every task. Returns the first task error seen, if any.
-    pub fn wait(g: *Group) Error!?anyerror {
+    /// Join every task. Returns the first task error seen, if any. Never
+    /// returns while a child is still live: if the caller is cancelled, the
+    /// children are cancelled and joined first, then `error.Cancelled` is
+    /// returned.
+    pub fn wait(g: *Group) JoinError!?anyerror {
         var first: ?anyerror = null;
+        var failure: ?JoinError = null;
         for (g.tasks.items) |t| {
-            const e = try g.rt.join(t);
-            if (first == null) first = e;
+            if (failure != null) {
+                _ = g.rt.joinForced(t) catch {};
+                continue;
+            }
+            if (g.rt.join(t)) |e| {
+                if (first == null) first = e;
+            } else |err| {
+                failure = err;
+                if (err == error.Cancelled) {
+                    g.cancelAll();
+                    _ = g.rt.joinForced(t) catch {};
+                }
+            }
         }
         g.tasks.clearRetainingCapacity();
+        if (failure) |e| return e;
         return first;
+    }
+
+    /// Cancel every child and wait until all are over. Teardown after a
+    /// failed spawn: the caller may free whatever the children use afterwards.
+    pub fn cancelAndJoin(g: *Group) void {
+        g.cancelAll();
+        for (g.tasks.items) |t| _ = g.rt.joinForced(t) catch {};
+        g.tasks.clearRetainingCapacity();
     }
 
     pub fn cancelAll(g: *Group) void {

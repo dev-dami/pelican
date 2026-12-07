@@ -49,6 +49,8 @@ fn flockSwapImpl() callconv(.naked) void {
             \\stp d10, d11, [sp, #112]
             \\stp d12, d13, [sp, #128]
             \\stp d14, d15, [sp, #144]
+            \\mrs x10, fpcr
+            \\str x10, [sp, #160]
             \\mov x9, sp
             \\str x9, [x0]
             \\mov sp, x1
@@ -62,6 +64,8 @@ fn flockSwapImpl() callconv(.naked) void {
             \\ldp d10, d11, [sp, #112]
             \\ldp d12, d13, [sp, #128]
             \\ldp d14, d15, [sp, #144]
+            \\ldr x10, [sp, #160]
+            \\msr fpcr, x10
             \\add sp, sp, #176
             \\ret
         ),
