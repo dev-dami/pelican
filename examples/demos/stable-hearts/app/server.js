@@ -82,7 +82,8 @@ function createServer(store = createStore()) {
   });
 
   return http.createServer(async (req, res) => {
-    const { pathname } = new URL(req.url, 'http://localhost');
+    let pathname;
+    try { ({ pathname } = new URL(req.url, 'http://localhost')); } catch { return send(res, 400, { error: 'Bad request URL' }); }
     try {
       if (pathname === '/api/horses' && req.method === 'GET')
         return send(res, 200, { horses: store.horses(), swiped: store.swiped() });
@@ -91,6 +92,7 @@ function createServer(store = createStore()) {
       if (pathname === '/api/swipe' && req.method === 'POST') {
         let body;
         try { body = await readJson(req); } catch { return send(res, 400, { error: 'Invalid JSON' }); }
+        if (body === null || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'Body must be a JSON object' });
         const r = store.swipe(Number(body.horseId), body.direction);
         return send(res, r.status, r.body);
       }
