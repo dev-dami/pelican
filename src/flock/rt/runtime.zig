@@ -9,6 +9,19 @@ const sw = @import("switch.zig");
 
 pub const Error = error{ Cancelled, Timeout, SystemResources, OutOfMemory };
 
+/// What `spawn` can fail with: `Error` plus a stack too small for the
+/// argument tuple.
+pub const SpawnError = Error || error{StackTooSmall};
+
+/// Stack space kept below the spawn argument tuple for the entry shim and the
+/// first frame of the spawned function.
+const min_frame_headroom: usize = 512;
+
+/// Task results are remembered for this many recent finishes (about 96 KiB of
+/// runtime state), so joining a task whose fiber has already been recycled
+/// still reports its error. A join older than that reports no error.
+const done_ring_len = 4096;
+
 pub const Options = struct {
     /// Reserved per fiber; only touched pages cost memory.
     stack_size: usize = 256 * 1024,
@@ -29,7 +42,7 @@ pub const Fiber = struct {
     state: State = .free,
     wake: Wake = .none,
     cancelled: bool = false,
-    gen: u32 = 0,
+    gen: u64 = 0,
     park_seq: u32 = 0,
     id: u64 = 0,
     err: ?anyerror = null,
@@ -40,16 +53,21 @@ pub const Fiber = struct {
 };
 
 /// A handle to a spawned fiber. Stays valid after the fiber ends: joining a
-/// finished task returns at once.
+/// finished task returns at once. A handle is only trusted while both the
+/// generation and the id still match the fiber it points at, so a recycled
+/// header can never be mistaken for the task the handle names.
 pub const Task = struct {
     f: *Fiber,
-    gen: u32,
+    gen: u64,
     id: u64,
 
     pub fn alive(t: Task) bool {
-        return t.f.gen == t.gen and t.f.state != .done and t.f.state != .free;
+        return t.f.gen == t.gen and t.f.id == t.id and t.f.state != .done and t.f.state != .free;
     }
 };
+
+/// One remembered finish: enough to answer a late `join`.
+const Done = struct { id: u64 = 0, gen: u64 = 0, err: ?anyerror = null };
 
 const JoinWaiter = struct {
     next: ?*JoinWaiter,
@@ -59,7 +77,7 @@ const JoinWaiter = struct {
     done: bool = false,
 };
 
-const Timer = struct { deadline: u64, f: *Fiber, seq: u32, gen: u32 };
+const Timer = struct { deadline: u64, f: *Fiber, seq: u32, gen: u64 };
 
 pub const PollItem = struct {
     fd: i32,
@@ -101,6 +119,12 @@ pub const Runtime = struct {
     live: usize = 0,
     next_id: u64 = 1,
     rotor: u32 = 0,
+    /// Epoll registrations owned by `waitFds`: each is a dup of a caller's fd,
+    /// tracked here so `deinit` can close whatever a dead fiber left behind.
+    dups: std.ArrayList(i32) = .empty,
+    /// Bounded ring of recent finishes (see `done_ring_len`).
+    done: [done_ring_len]Done = [_]Done{.{}} ** done_ring_len,
+    done_next: usize = 0,
     // counters for `flock top` and benches
     spawned_total: u64 = 0,
     switches: u64 = 0,
@@ -120,6 +144,10 @@ pub const Runtime = struct {
         }
         rt.all_fibers.deinit(rt.gpa);
         rt.timers.deinit(rt.gpa);
+        // Registrations still open here belong to fibers that never returned
+        // from waitFds (deadlock or a runtime torn down mid-flight).
+        for (rt.dups.items) |d| _ = linux.close(d);
+        rt.dups.deinit(rt.gpa);
         _ = linux.close(rt.epfd);
     }
 
@@ -160,11 +188,11 @@ pub const Runtime = struct {
 
     /// Start `func(args...)` as a new fiber. `func` may return an error
     /// union; the error is kept for `join`.
-    pub fn spawn(rt: *Runtime, comptime func: anytype, args: anytype) Error!Task {
+    pub fn spawn(rt: *Runtime, comptime func: anytype, args: anytype) SpawnError!Task {
         return rt.spawnNamed("", func, args);
     }
 
-    pub fn spawnNamed(rt: *Runtime, name: []const u8, comptime func: anytype, args: anytype) Error!Task {
+    pub fn spawnNamed(rt: *Runtime, name: []const u8, comptime func: anytype, args: anytype) SpawnError!Task {
         const Args = @TypeOf(args);
         const Thunk = struct {
             fn start(f: *Fiber) void {
@@ -186,8 +214,17 @@ pub const Runtime = struct {
             rt.free_fibers = f;
         }
         const stack = try rt.takeStack();
+        errdefer rt.releaseStack(stack);
         const top = @intFromPtr(stack.ptr) + stack.len;
-        const arg_at = std.mem.alignBackward(usize, top - @sizeOf(Args), @max(@alignOf(Args), 16));
+        // The guard page is the lowest page of the mapping; nothing below it
+        // is writable. Everything from `arg_at` downwards is the spawned
+        // function's own stack, so leave it headroom on top of the guard.
+        const guard_bytes: usize = if (rt.opts.guard) std.heap.pageSize() else 0;
+        const frame_lo = @intFromPtr(stack.ptr) + guard_bytes + min_frame_headroom;
+        const arg_align = @max(@alignOf(Args), 16);
+        if (top < frame_lo + @sizeOf(Args) + arg_align) return error.StackTooSmall;
+        const arg_at = std.mem.alignBackward(usize, top - @sizeOf(Args), arg_align);
+        if (arg_at < frame_lo) return error.StackTooSmall;
         const a: *Args = @ptrFromInt(arg_at);
         a.* = args;
         const frame_top = std.mem.alignBackward(usize, arg_at, 16);
@@ -221,6 +258,10 @@ pub const Runtime = struct {
 
     fn finish(rt: *Runtime, f: *Fiber) noreturn {
         f.state = .done;
+        // Remember the result before the header is recycled: a join that
+        // arrives after this still has to see the error.
+        rt.done[rt.done_next] = .{ .id = f.id, .gen = f.gen, .err = f.err };
+        rt.done_next = (rt.done_next + 1) % done_ring_len;
         var j = f.joiners;
         while (j) |w| {
             j = w.next;
@@ -349,7 +390,7 @@ pub const Runtime = struct {
 
     /// Wait for `t` to finish and return its error, if any.
     pub fn join(rt: *Runtime, t: Task) Error!?anyerror {
-        if (!t.alive()) return null;
+        if (!t.alive()) return rt.doneResult(t);
         const f = rt.self();
         var w: JoinWaiter = .{ .next = t.f.joiners, .f = f, .seq = f.park_seq };
         t.f.joiners = &w;
@@ -361,6 +402,15 @@ pub const Runtime = struct {
             if (!w.done) w.seq = f.park_seq;
         }
         return w.err;
+    }
+
+    /// Result of a task that is already over, from the bounded finish ring.
+    /// Unknown ids (older than `done_ring_len` finishes) report no error.
+    fn doneResult(rt: *Runtime, t: Task) ?anyerror {
+        for (rt.done) |d| {
+            if (d.id == t.id and d.gen == t.gen) return d.err;
+        }
+        return null;
     }
 
     fn unlinkJoiner(target: *Fiber, w: *JoinWaiter) void {
@@ -489,6 +539,7 @@ pub const Runtime = struct {
             for (items[0..added]) |*it| {
                 _ = linux.epoll_ctl(rt.epfd, linux.EPOLL.CTL_DEL, it._dup, null);
                 _ = linux.close(it._dup);
+                rt.dropDup(it._dup);
                 it._dup = -1;
             }
             rt.io_waiting -= added;
@@ -519,6 +570,14 @@ pub const Runtime = struct {
             }
             added += 1;
             rt.io_waiting += 1;
+            rt.dups.append(rt.gpa, it._dup) catch |e| {
+                _ = linux.epoll_ctl(rt.epfd, linux.EPOLL.CTL_DEL, it._dup, null);
+                _ = linux.close(it._dup);
+                it._dup = -1;
+                added -= 1;
+                rt.io_waiting -= 1;
+                return e;
+            };
         }
         if (timeout_ns) |ns| try rt.addTimer(nowNs() +| ns, f, seq);
         switch (rt.park()) {
@@ -532,6 +591,17 @@ pub const Runtime = struct {
         var it = [1]PollItem{.{ .fd = fd, .events = events }};
         try rt.waitFds(&it, timeout_ns);
         return it[0].revents;
+    }
+
+    /// Forget a registration this runtime owns (the fd itself is closed by
+    /// the caller).
+    fn dropDup(rt: *Runtime, fd: i32) void {
+        for (rt.dups.items, 0..) |d, i| {
+            if (d == fd) {
+                _ = rt.dups.swapRemove(i);
+                return;
+            }
+        }
     }
 
     fn pollIo(rt: *Runtime, timeout_ms: i32) void {
@@ -559,7 +629,7 @@ pub const Group = struct {
         g.tasks.deinit(g.rt.gpa);
     }
 
-    pub fn spawn(g: *Group, comptime func: anytype, args: anytype) Error!void {
+    pub fn spawn(g: *Group, comptime func: anytype, args: anytype) SpawnError!void {
         try g.tasks.ensureUnusedCapacity(g.rt.gpa, 1);
         const t = try g.rt.spawn(func, args);
         g.tasks.appendAssumeCapacity(t);
