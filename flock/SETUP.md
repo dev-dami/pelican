@@ -1,6 +1,6 @@
 # flock
 
-flock is the friendly layer on top of [pelican](../pelican): pelican gives every
+flock is the friendly layer on top of [pelican](..): pelican gives every
 AI helper its own sandbox, flock gives you one command to install it and one
 plain-language menu to use it. Nobody who logs in ever types a pelican command.
 
@@ -70,7 +70,7 @@ without systemd, run `/usr/local/share/flock/flock-screen-build` as root once.
 The release is downloaded with `gh` (the repository is private) and checked
 against `sha256sums` before anything is unpacked; without a signed-in `gh`, setup
 falls back to a source build. `PELICAN_VERSION=x.y.z` picks a release; the default
-is the newest one listed, which can be newer than a source tree next to this repo.
+is the newest one listed, which can be newer than the source tree this directory lives in.
 
 The earlier end-to-end runs, with everything in place:
 
@@ -173,7 +173,7 @@ and checks the state before it changes anything, so running it twice is boring:
 | Socket access | `pelican config set security.socket_group=pelican`, then `systemctl restart pelican`. The socket is opened once at start, so a reload is not enough: it is a restart, and anything mid-turn stops. `config set` exits 3 for a setting that needs that restart; the script checks the file and the socket instead of trusting the status. |
 | Toolbox | `pelican image create agent` (about 36 MiB, copied from the host). Skipped when the image exists. |
 | Your AI key | Reads it from `--key-file FILE` or `$FLOCK_KEY`, else asks once (not echoed), else with `--skip-key` leaves it for later. Written to `/etc/pelican/secrets/<provider>.key`, mode 0600, root only: it never enters a sandbox. Then `pelican config set agents.creds.claude_api_key_file=…`. Skipped when a key file is already there. |
-| The menu | Installs `flock-menu` as `/usr/local/bin/flock-menu`, and — when `$PELICAN_SRC/contrib/desktop` is there (a pelican source tree next to this repo is found by itself) — the screen tools: the real script and the settings it reads go to `/usr/local/share/flock/`, and `/usr/local/bin/flock-desktop` is a two-line front door that runs the copy there. |
+| The menu | Installs `flock-menu` as `/usr/local/bin/flock-menu`, and — when `$PELICAN_SRC/contrib/desktop` is there (the pelican tree containing this directory is found by itself) — the screen tools: the real script and the settings it reads go to `/usr/local/share/flock/`, and `/usr/local/bin/flock-desktop` is a two-line front door that runs the copy there. |
 | The login | `useradd --create-home --gid pelican --shell /usr/local/bin/flock-menu helper`, `--ssh-key FILE` goes into `/home/helper/.ssh/authorized_keys`. `--user NAME` picks another login. |
 | The front door | Only with `--ssh`: writes `/etc/ssh/sshd_config.d/60-flock-helper.conf` (`Match User helper`, `ForceCommand /usr/local/bin/flock-menu`, no TCP/agent/stream/X11 forwarding, `PermitTunnel no`, `PermitOpen none`), then validates it with `sshd -t` and `sshd -T -C user=…`. If either objects, the file is removed (or the previous one restored) and the step fails loudly. |
 

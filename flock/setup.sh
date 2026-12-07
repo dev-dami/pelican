@@ -170,10 +170,10 @@ else
 	say "flock setup. This takes a couple of minutes; it is safe to run again."
 fi
 
-# A pelican source tree next to this repo supplies the pieces only it has (its
+# The pelican source tree this directory lives in supplies the pieces only it has (its
 # install.sh, and contrib/desktop for the screen). An explicit PELICAN_SRC wins.
-if [ -z "$PELICAN_SRC" ] && [ -f "$SELF_DIR/../pelican/build.zig" ]; then
-	PELICAN_SRC=$SELF_DIR/../pelican
+if [ -z "$PELICAN_SRC" ] && [ -f "$SELF_DIR/../build.zig" ]; then
+	PELICAN_SRC=$SELF_DIR/..
 fi
 if [ -n "$PELICAN_SRC" ]; then
 	note "pelican's source tree: $PELICAN_SRC"
@@ -360,8 +360,8 @@ find_binary() {
 		took
 		return 0
 	fi
-	if [ -z "$PELICAN_SRC" ] && [ -f "$SELF_DIR/../pelican/build.zig" ]; then
-		PELICAN_SRC=$SELF_DIR/../pelican
+	if [ -z "$PELICAN_SRC" ] && [ -f "$SELF_DIR/../build.zig" ]; then
+		PELICAN_SRC=$SELF_DIR/..
 		note "no source tree given: using $PELICAN_SRC"
 	fi
 	if [ -n "$PELICAN_SRC" ] && [ -x "$PELICAN_SRC/zig-out/bin/pelican" ]; then
