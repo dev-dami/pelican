@@ -1,5 +1,5 @@
 """Shared helpers for the live show: events, state, redaction, publishing."""
-import json, os, re, shutil, time, fcntl
+import json, os, re, shutil, tempfile, time, fcntl
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 LIVE = os.path.join(ROOT, "live")
@@ -58,10 +58,16 @@ def publish(*rel):
             continue
         dst = os.path.join(p, r)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        tmp = dst + ".tmp"
-        shutil.copyfile(src, tmp)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, dst)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".pub-")
+        os.close(fd)
+        try:
+            shutil.copyfile(src, tmp)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dst)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
 
 
 def emit(lane, kind, text="", **extra):
@@ -86,12 +92,15 @@ def load_state():
 
 
 def save_state(**kw):
-    st = load_state()
-    st.update(_redact_obj(kw))
-    st["updated"] = round(time.time(), 2)
-    tmp = os.path.join(LIVE, "state.json.tmp")
-    with open(tmp, "w") as f:
-        json.dump(st, f)
-    os.replace(tmp, os.path.join(LIVE, "state.json"))
-    publish("state.json")
+    os.makedirs(LIVE, exist_ok=True)
+    with open(os.path.join(LIVE, "state.lock"), "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)  # serialize read-modify-write across processes
+        st = load_state()
+        st.update(_redact_obj(kw))
+        st["updated"] = round(time.time(), 2)
+        fd, tmp = tempfile.mkstemp(dir=LIVE, prefix=".state-")
+        with os.fdopen(fd, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, os.path.join(LIVE, "state.json"))
+        publish("state.json")
     return st

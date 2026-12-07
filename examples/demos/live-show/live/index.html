@@ -102,7 +102,7 @@ footer .phase{margin-left:auto;padding:0 16px;color:var(--dim);font-size:11px;le
   <div class="meter"><b id="best">--</b><span>best score</span></div>
   <div class="tc" id="tc">00:00:00</div>
 </header>
-<div id="final" style="padding:10px 16px;background:#10161a;border-bottom:1px solid #2a3540;font:14px system-ui;color:#d7dee4">Final: scores 6 / 8 / 7 after 3 rounds (target 9 not reached). <a style="color:#b6ff5c" href="show.gif">GIF</a> &middot; <a style="color:#b6ff5c" href="summary.md">summary</a></div>
+<div id="final" hidden style="padding:10px 16px;background:#10161a;border-bottom:1px solid #2a3540;font:14px system-ui;color:#d7dee4"><span id="finalTxt"></span> <a style="color:#b6ff5c" href="show.gif">GIF</a> &middot; <a style="color:#b6ff5c" href="summary.md">summary</a></div>
 <main>
   <section class="stagecam">
     <div class="monitor"><img id="frame" alt="Live frame of the sandboxed desktop: Claude Code TUI left, Firefox right"><div class="empty" id="noframe">NO SIGNAL</div>
@@ -205,6 +205,12 @@ async function pollState() {
   const t = s.tests || {};
   $('tests').innerHTML = t.pass == null ? '<span>tests: not run yet</span>' :
     `<b class="pass">${t.pass}</b><span>pass</span><b class="${t.fail ? 'fail' : 'pass'}">${t.fail}</b><span>fail · re-run in stage sandbox</span>`;
+  {
+    const f = $('final'), tgt = s.target;
+    f.hidden = !done;
+    if (done) $('finalTxt').textContent = sc.length ? `Final: scores ${sc.join(' / ')} after ${sc.length} round${sc.length === 1 ? '' : 's'}` +
+      (tgt ? (Math.max(...sc) >= tgt ? ` (target ${tgt} reached)` : ` (target ${tgt} not reached)`) : '') : 'Show finished.';
+  }
   $('tally').classList.toggle('off', done); $('tallyTxt').textContent = done ? 'WRAPPED' : 'ON AIR';
   if (s.frame_t) $('osd2').textContent = `frame ${hhmmss(s.frame_t)} UTC`;
   {

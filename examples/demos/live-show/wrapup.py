@@ -20,18 +20,28 @@ def build_gif():
                 lst.write(f"file '{os.path.join(FRAMES, f)}'\nduration {1 / fps}\n")
             lst.write(f"file '{os.path.join(FRAMES, pick[-1])}'\n")
         vf = f"scale={width}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst.name,
-                        "-vf", vf, "-loop", "0", out], check=False)
+        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst.name,
+                            "-vf", vf, "-loop", "0", out], check=False)
         os.unlink(lst.name)
-        if os.path.exists(out) and os.path.getsize(out) <= LIMIT:
+        ok = r.returncode == 0 and os.path.exists(out) and 0 < os.path.getsize(out) <= LIMIT
+        if ok:
             return out, len(pick)
-    return out, 0
+        if os.path.exists(out):
+            os.unlink(out)  # failed or oversized candidate: never leave it as the result
+    return None, 0
 
 
 def main():
     gif, n = build_gif()
-    hist = json.load(open(os.path.join(REC, "history.json"))) if os.path.exists(os.path.join(REC, "history.json")) else []
-    usage = json.load(open(os.path.join(REC, "usage.json"))) if os.path.exists(os.path.join(REC, "usage.json")) else {}
+    def load_rec(*names, default):
+        for name in names:
+            path = os.path.join(REC, name)
+            if os.path.exists(path):
+                return json.load(open(path))
+        return default
+
+    hist = load_rec("tui-history.json", "history.json", default=[])
+    usage = load_rec("tui-usage.json", "usage.json", default={})
     nframes = len([f for f in os.listdir(FRAMES) if f.endswith(".png")]) if os.path.isdir(FRAMES) else 0
     L = ["# Live show summary", "",
          "Three agents, three jobs, all sandboxed: one codes, one drives the screen, one judges, and they loop until it's good.", "",

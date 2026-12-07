@@ -93,7 +93,7 @@ def copy_app():
               filter=lambda ti: None if re.search(r"(^|/)(node_modules|\.git|server\.log)($|/)", ti.name) else ti)
     SR.stage_write("app.tgz", buf.getvalue())
     r = sx("cd /workspace && rm -rf stable-hearts && tar -xzf app.tgz && rm app.tgz && cd stable-hearts && "
-           "git init -q 2>/dev/null; git add -A 2>/dev/null; git -c user.email=s@s -c user.name=show commit -qm base 2>/dev/null; ls")
+           "git init -q && git add -A && git -c user.email=s@s -c user.name=show commit -qm base")
     if r.returncode:
         raise RuntimeError("app copy failed: " + r.stderr[-300:])
 
@@ -154,9 +154,10 @@ def start_server():
 def start_pointer():
     """wayvnc + a host RFB client = a real virtual pointer, so clicks reach Firefox."""
     r = sh([FD, "watch", STAGE], env=DESK_ENV, timeout=60)
-    m = re.search(r"port (\d+)", r.stdout + r.stderr)
-    if not m:
-        emit("show", "error", "pointer: no VNC port")
+    out = r.stdout + r.stderr
+    m = re.search(r"unix socket (\S+)", out) or re.search(r"port (\d+)", out)
+    if r.returncode or not m:
+        emit("show", "error", "pointer: no VNC endpoint (expected `VNC: unix socket PATH`)")
         return
     log = open(os.path.join(REC, "vncptr.log"), "a")
     p = subprocess.Popen([sys.executable, os.path.join(ROOT, "vncptr.py"), "serve", m.group(1)],
@@ -241,13 +242,20 @@ def tui_type(text):
     sh([FD, "key", STAGE, "Return"], env=DESK_ENV)
 
 
+def clear_round_file(n):
+    """Drop a completion file left by an earlier run so it cannot satisfy the next wait."""
+    sx(f"mkdir -p /workspace/status && rm -f /workspace/status/round-{int(n)}.txt")
+
+
 def wait_round_file(n, timeout=15 * 60):
-    p = os.path.join(WS, "status", f"round-{n}.txt")
+    # Read INSIDE the sandbox: the coder controls /workspace and could point this path
+    # (a symlink) at a host file if we opened it from the host.
+    p = f"/workspace/status/round-{int(n)}.txt"
     t0 = time.time()
     while time.time() - t0 < timeout:
-        if os.path.exists(p) and os.path.getsize(p) > 0:
+        if sx(f"test -s {p}", 30).returncode == 0:
             time.sleep(2)
-            return open(p).read()[:2000]
+            return sx(f"head -c 2000 {p}", 30).stdout
         time.sleep(5)
     return None
 
@@ -311,9 +319,10 @@ def rounds(n_rounds, target):
     os.environ["OP_MIN_X"] = str(OP_MIN_X)
     prompt = ROUND1
     for rnd in range(1, n_rounds + 1):
-        save_state(round=rnd, of=n_rounds)
+        save_state(round=rnd, of=n_rounds, target=target)
         status(f"round {rnd}: judge's brief is being TYPED into the Claude Code TUI", "coder")
         emit("coder", "prompt", prompt, round=rnd)
+        clear_round_file(rnd)
         tui_type(prompt)
         status(f"round {rnd}: Claude Code TUI is reading, editing and testing (left half)", "coder")
         summ = wait_round_file(rnd)
@@ -337,6 +346,9 @@ def rounds(n_rounds, target):
             status(f"score {score} >= {target}: show ends after round {rnd}", "done")
             break
         prompt = round_prompt(rnd + 1, verdict, fixes, rep.get("issues") or [])
+    else:
+        status(f"target {target} not reached after {n_rounds} rounds: show ends", "done")
+    save_state(done=True, phase="done")
     json.dump({"tokens": SR.TOKENS, "tui": tui_tokens()}, open(os.path.join(REC, "tui-usage.json"), "w"), indent=1)
     return hist
 
@@ -358,8 +370,10 @@ def stop():
 
 def ffrestart():
     """Sync vendor/bin/ff into the stage workspace and relaunch Firefox (to verify prefs on a fresh frame)."""
-    shutil.copyfile(os.path.join(ROOT, "vendor", "bin", "ff"), os.path.join(WS, "vendor", "bin", "ff"))
-    sx("for p in $(ps -eo pid,args | grep '[f]irefox' | cut -c1-6); do kill -9 $p; done; sleep 2; rm -f /tmp/ffhome/prof/lock /tmp/ffhome/prof/.parentlock; true")
+    # Write through the sandbox (pelican write), never host-side into the sandbox-owned tree
+    # (a symlink planted there would redirect a host copyfile).
+    SR.stage_write("vendor/bin/ff", open(os.path.join(ROOT, "vendor", "bin", "ff"), "rb").read())
+    sx("chmod +x /workspace/vendor/bin/ff; pkill -9 -f '[f]irefox'; sleep 2; rm -f /tmp/ffhome/prof/lock /tmp/ffhome/prof/.parentlock; true")
     sh([FD, "run", STAGE, "/workspace/vendor/bin/ff", "http://127.0.0.1:8080/"], env=DESK_ENV)
 
 

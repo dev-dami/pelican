@@ -28,6 +28,14 @@ def real_token():
     return json.load(open(CRED))["claudeAiOauth"]["accessToken"]
 
 
+def body_len(headers):
+    """Parse content-length strictly; None when absent-or-zero, ValueError when bad."""
+    raw = (headers.get("content-length") or "0").strip()
+    if not raw.isdigit():
+        raise ValueError("bad content-length")
+    return int(raw)
+
+
 def log(msg):
     sys.stdout.write(time.strftime("%H:%M:%S ") + msg + "\n")
     sys.stdout.flush()
@@ -52,8 +60,11 @@ class H(BaseHTTPRequestHandler):
 
     def handle_any(self):
         path = self.path.split("?")[0]
+        try:
+            n = body_len(self.headers)
+        except ValueError:
+            return self.deny(400, "bad content-length")
         if (self.command, path) not in ALLOW:
-            n = int(self.headers.get("content-length") or 0)
             if n:
                 self.rfile.read(min(n, 10_000_000))
             return self.deny(403, "path not allowed")
@@ -61,10 +72,12 @@ class H(BaseHTTPRequestHandler):
         tok = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
         if not hmac.compare_digest(tok.encode(), PLACEHOLDER.encode()):
             return self.deny(401, "bad gateway token")
-        n = int(self.headers.get("content-length") or 0)
         body = self.rfile.read(n) if n else None
         hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
-        hdrs["authorization"] = "Bearer " + real_token()
+        try:
+            hdrs["authorization"] = "Bearer " + real_token()
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            return self.deny(503, f"credentials unavailable ({type(e).__name__})")
         hdrs["host"] = UPSTREAM
         try:
             c = http.client.HTTPSConnection(UPSTREAM, timeout=600)

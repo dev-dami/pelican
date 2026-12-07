@@ -310,7 +310,7 @@ Yes. Any executable becomes an agent through an `[agents.<name>]` table.
 ## Flock
 
 flock is a set of tools on top of pelican for working with AI helpers: a fiber
-runtime and agent layer in Zig (`zig-out/bin/flock`, built by `zig build`), a headless desktop an agent
+runtime and agent layer in Zig (`zig-out/bin/flock-agent`, built by `zig build`), a headless desktop an agent
 can see and click (`contrib/desktop`), and a one-command setup with a plain
 menu behind a restricted SSH login (`flock/`). Demos live in `examples/demos`.
 Read [docs/FLOCK.md](docs/FLOCK.md) for what is tested and what is not.

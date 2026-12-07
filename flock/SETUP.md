@@ -10,7 +10,7 @@ On a host where pelican is already installed, as root:
 
 ```sh
 git clone <this repo> flock && cd flock
-sudo sh setup.sh --desktop --ssh --ssh-key ~/.ssh/id_ed25519.pub
+sudo sh flock/setup.sh --desktop --ssh --ssh-key ~/.ssh/id_ed25519.pub
 ssh helper@<host-ip>
 ```
 
@@ -237,8 +237,12 @@ Two limits are worth knowing, both by design:
 
 Entry 2 and entry 5 need the `desktop` image plus `[networks.desktop]` and
 `[profiles.desktop]` in `/etc/pelican/pelican.toml` (see pelican's
-`contrib/desktop/README.md`). `setup.sh` does not create those; without them
-entry 2 fails with pelican's own message and nothing else breaks.
+`contrib/desktop/README.md`). With `--desktop`, `setup.sh` writes both tables
+itself when that file exists and has no `[networks.desktop]` table; if the
+file is missing, or already has `[networks.desktop]`, it leaves the file alone
+and you add or check the tables yourself (do not add them twice: a duplicate
+table makes pelican reject the file). Without them entry 2 fails with
+pelican's own message and nothing else breaks.
 
 ## DeepSeek (or another OpenAI-shaped API)
 
@@ -268,6 +272,10 @@ Pointing an agent at that provider needs its own `[agents.<name>]` adapter with
 
 ```sh
 sudo rm -f /etc/ssh/sshd_config.d/60-flock-helper-helper.conf && sudo systemctl reload ssh
+# the screen units (only present if you ran --desktop): stop them before deleting what they run
+sudo systemctl disable --now flock-screen.path flock-screen.service 2>/dev/null
+sudo rm -f /etc/systemd/system/flock-screen.path /etc/systemd/system/flock-screen.service /etc/tmpfiles.d/flock-screen.conf
+sudo systemctl daemon-reload
 sudo rm -f /usr/local/bin/flock-menu /usr/local/bin/flock-desktop
 sudo rm -rf /usr/local/share/flock
 sudo userdel -r helper
@@ -288,7 +296,7 @@ key, written by leaving it out): delete the `socket_group` line from
 ## Tests
 
 ```sh
-sh tests/test_menu.sh
+sh flock/tests/test_menu.sh
 ```
 
 Drives the menu against a stub `pelican` and a stub `flock-desktop` that log

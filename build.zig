@@ -48,7 +48,9 @@ pub fn build(b: *std.Build) void {
     const flock_tests = b.addTest(.{ .root_module = flock_test_mod, .filters = filters });
     b.step("test-flock", "Run flock runtime tests").dependOn(&b.addRunArtifact(flock_tests).step);
 
-    const flock_exe = b.addExecutable(.{ .name = "flock", .root_module = b.createModule(.{
+    // Installed as flock-agent, not flock: a bare `flock` on PATH must stay util-linux flock
+    // (scripts/release.sh calls `flock -w`).
+    const flock_exe = b.addExecutable(.{ .name = "flock-agent", .root_module = b.createModule(.{
         .root_source_file = b.path("src/flock_main.zig"),
         .target = target,
         .optimize = optimize,
