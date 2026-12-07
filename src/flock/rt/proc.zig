@@ -143,8 +143,17 @@ fn reapAsync(rt: *Runtime, pid: i32, pidfd: i32, deadline: ?u64) Error!i32 {
 /// fiber still returns instead of wedging the scheduler.
 fn reapAfterKill(rt: *Runtime, pid: i32, pidfd: i32) void {
     killGroup(pid);
+    // A cancelled fiber would see waitFd/sleep fail at once and spin out its
+    // tries before the child is reaped, leaving a zombie. Reaping is cleanup
+    // that must finish, so the cancelled flag is lifted for its duration and
+    // restored after (re-raised if another cancel arrives meanwhile).
+    const f = rt.self();
+    var was_cancelled = f.cancelled;
+    defer f.cancelled = f.cancelled or was_cancelled;
     var tries: usize = 0;
     while (tries < 256) : (tries += 1) {
+        if (f.cancelled) was_cancelled = true;
+        f.cancelled = false;
         var status: u32 = 0;
         const r = linux.wait4(pid, &status, linux.W.NOHANG, null);
         switch (linux.errno(r)) {

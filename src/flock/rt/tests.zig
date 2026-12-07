@@ -542,3 +542,71 @@ test "runtime deinit closes a registration no fiber unwound" {
     rt.deinit();
     try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(@intCast(d), linux.F.GETFD, 0)));
 }
+
+test "deadlock unwinds parked select waiters out of channel queues" {
+    var rt = try Runtime.init(gpa, .{ .stack_size = 512 * 1024 });
+    defer rt.deinit();
+    var c = try Chan(u32).init(gpa, 0);
+    defer c.deinit(gpa);
+    const S = struct {
+        fn waiter(ch: *Chan(u32)) void {
+            _ = ch.recv() catch {};
+        }
+    };
+    _ = try rt.spawn(S.waiter, .{&c});
+    try std.testing.expectError(error.Deadlock, rt.run());
+    // Without the unwind the parked fiber's stack-resident waiter would still
+    // be linked here when the stacks are unmapped.
+    try std.testing.expect(c.raw.recvq.head == null);
+    try std.testing.expectEqual(@as(usize, 0), rt.live);
+}
+
+test "Group.wait cancelled cancels and joins children before returning" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            const S = struct {
+                fn child(r: *Runtime, alive: *u32) !void {
+                    alive.* += 1;
+                    defer alive.* -= 1;
+                    // Cleanup that takes a few turns after the cancel.
+                    r.sleep(10_000 * ms) catch {};
+                    for (0..3) |_| r.yield();
+                }
+                fn parent(r: *Runtime, alive: *u32, left_with: *u32) !void {
+                    var g = Group.init(r);
+                    defer g.deinit();
+                    try g.spawn(child, .{ r, alive });
+                    try g.spawn(child, .{ r, alive });
+                    const e = g.wait();
+                    left_with.* = alive.*;
+                    try std.testing.expectError(error.Cancelled, e);
+                }
+            };
+            var alive: u32 = 0;
+            var left_with: u32 = 99;
+            const p = try rt.spawn(S.parent, .{ rt, &alive, &left_with });
+            try rt.sleep(5 * ms);
+            try std.testing.expectEqual(@as(u32, 2), alive);
+            rt.cancel(p);
+            try std.testing.expectEqual(@as(?anyerror, null), try rt.join(p));
+            try std.testing.expectEqual(@as(u32, 0), left_with);
+        }
+    }.f);
+}
+
+test "join of a task evicted from the finish ring is ResultEvicted" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            const S = struct {
+                fn fails() !void {
+                    return error.Boom;
+                }
+                fn nop() void {}
+            };
+            const first = try rt.spawn(S.fails, .{});
+            for (0..4200) |_| _ = try rt.spawn(S.nop, .{});
+            try rt.sleep(20 * ms);
+            try std.testing.expectError(error.ResultEvicted, rt.join(first));
+        }
+    }.f);
+}

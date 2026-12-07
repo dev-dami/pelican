@@ -95,7 +95,17 @@ pub const JsonOut = struct {
     }
 };
 
+/// Embed `raw` (a model-supplied JSON text) as a value. Malformed JSON must
+/// never reach a request body or a checkpoint, so it is wrapped as
+/// `{"_invalid_input": "<raw>"}` instead.
 pub fn writeRaw(jw: *Stringify, raw: []const u8) !void {
+    const valid = raw.len == 0 or (std.json.Scanner.validate(std.heap.page_allocator, raw) catch false);
+    if (!valid) {
+        try jw.beginObject();
+        try field(jw, "_invalid_input", raw);
+        try jw.endObject();
+        return;
+    }
     try jw.beginWriteRaw();
     try jw.writer.writeAll(if (raw.len == 0) "{}" else raw);
     jw.endWriteRaw();
@@ -119,7 +129,10 @@ pub fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
         .integer => |i| i,
-        .float => |f| @intFromFloat(f),
+        // Only floats that are whole-number representable in an i64; NaN,
+        // infinities and 1e100 would otherwise trip @intFromFloat's safety
+        // check.
+        .float => |f| if (std.math.isFinite(f) and f >= -9.2e18 and f <= 9.2e18) @as(i64, @intFromFloat(f)) else null,
         else => null,
     };
 }

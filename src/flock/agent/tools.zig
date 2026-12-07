@@ -32,9 +32,17 @@ pub const Tool = struct {
 
 pub const max_output = 30_000;
 
+/// Cut `s` to at most `limit` bytes, backing up to a UTF-8 boundary so a
+/// multi-byte character is never split.
+fn clipTo(arena: Allocator, s: []const u8, limit: usize) ![]const u8 {
+    if (s.len <= limit) return s;
+    var end = limit;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
+    return std.fmt.allocPrint(arena, "{s}\n[truncated {d} bytes]", .{ s[0..end], s.len - end });
+}
+
 fn clip(arena: Allocator, s: []const u8) ![]const u8 {
-    if (s.len <= max_output) return s;
-    return std.fmt.allocPrint(arena, "{s}\n[truncated {d} bytes]", .{ s[0..max_output], s.len - max_output });
+    return clipTo(arena, s, max_output);
 }
 
 fn strArg(input: Value, key: []const u8) ![]const u8 {
@@ -54,8 +62,11 @@ fn fmtResult(arena: Allocator, r: rtp.proc.Result) !Output {
         if (list.items.len > 0 and list.items[list.items.len - 1] != '\n') try list.append(arena, '\n');
         try list.appendSlice(arena, r.stderr);
     }
-    if (r.code != 0) try list.print(arena, "\n[exit code {d}]", .{r.code});
-    return .{ .text = try clip(arena, list.items), .is_error = r.code != 0 };
+    // Clip the output first: the exit code is the one thing the model must
+    // always see, so it is appended after the cut.
+    var text = try clip(arena, list.items);
+    if (r.code != 0) text = try std.fmt.allocPrint(arena, "{s}\n[exit code {d}]", .{ text, r.code });
+    return .{ .text = text, .is_error = r.code != 0 };
 }
 
 // ------------------------------------------------------------------ sandbox
@@ -75,8 +86,35 @@ fn readFile(ctx: *ToolCtx, input: Value) anyerror!Output {
 fn writeFile(ctx: *ToolCtx, input: Value) anyerror!Output {
     const path = try strArg(input, "path");
     const content = try strArg(input, "content");
-    const r = try ctx.sandbox.exec(ctx.arena, &.{ "sh", "-c", "mkdir -p -- \"$(dirname -- \"$1\")\" && cat > \"$1\"", "sh", path }, content);
-    if (r.code != 0) return fmtResult(ctx.arena, r);
+    // Content travels as base64 in argv, never on stdin: through
+    // `pelican exec` on the daemon the remote command's stdin is /dev/null,
+    // so a stdin-fed `cat` would silently write an empty file. Large content
+    // goes in chunks (a single argv string is capped at 128 KiB) appended to
+    // a part file that is renamed into place at the end.
+    const enc = std.base64.standard.Encoder;
+    const chunk_raw = 48 * 1024;
+    if (content.len <= chunk_raw) {
+        const b64 = try ctx.arena.alloc(u8, enc.calcSize(content.len));
+        const r = try ctx.sandbox.exec(ctx.arena, &.{ "sh", "-c", "mkdir -p -- \"$(dirname -- \"$1\")\" && printf %s \"$2\" | base64 -d > \"$1\"", "sh", path, enc.encode(b64, content) }, null);
+        if (r.code != 0) return fmtResult(ctx.arena, r);
+    } else {
+        var off: usize = 0;
+        while (off < content.len) : (off += chunk_raw) {
+            const part = content[off..@min(off + chunk_raw, content.len)];
+            const b64 = try ctx.arena.alloc(u8, enc.calcSize(part.len));
+            const script = if (off == 0)
+                "mkdir -p -- \"$(dirname -- \"$1\")\" && printf %s \"$2\" | base64 -d > \"$1.flock-part\""
+            else
+                "printf %s \"$2\" | base64 -d >> \"$1.flock-part\"";
+            const r = try ctx.sandbox.exec(ctx.arena, &.{ "sh", "-c", script, "sh", path, enc.encode(b64, part) }, null);
+            if (r.code != 0) {
+                _ = ctx.sandbox.exec(ctx.arena, &.{ "rm", "-f", "--", try std.fmt.allocPrint(ctx.arena, "{s}.flock-part", .{path}) }, null) catch {};
+                return fmtResult(ctx.arena, r);
+            }
+        }
+        const r = try ctx.sandbox.exec(ctx.arena, &.{ "sh", "-c", "mv -f -- \"$1.flock-part\" \"$1\"", "sh", path }, null);
+        if (r.code != 0) return fmtResult(ctx.arena, r);
+    }
     return .{ .text = try std.fmt.allocPrint(ctx.arena, "wrote {d} bytes to {s}", .{ content.len, path }) };
 }
 

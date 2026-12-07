@@ -57,7 +57,10 @@ fn runSlot(slot: *Slot) void {
     slot.out = tool.run(&slot.ctx, input) catch |e| .{ .text = @errorName(e), .is_error = true };
 }
 
-fn dropOldImages(messages: []m.Message, keep: u32) void {
+/// Returns the bytes of image data it unlinked from the conversation (they
+/// stay allocated in the conversation arena until it is compacted).
+fn dropOldImages(messages: []m.Message, keep: u32) usize {
+    var dropped: usize = 0;
     var seen: u32 = 0;
     var i = messages.len;
     while (i > 0) {
@@ -70,9 +73,33 @@ fn dropOldImages(messages: []m.Message, keep: u32) void {
         seen += 1;
         if (seen <= keep) continue;
         for (@constCast(messages[i].blocks)) |*b| if (b.* == .tool_result) {
+            if (b.tool_result.image) |im| dropped += im.len;
             b.tool_result.image = null;
         };
     }
+    return dropped;
+}
+
+/// Counter field of a checkpoint: absent is 0, anything else must be a
+/// non-negative integer that fits `T`.
+fn counter(comptime T: type, obj: std.json.ObjectMap, key: []const u8) !T {
+    if (obj.get(key) == null) return 0;
+    const v = m.getInt(obj, key) orelse return error.BadCheckpoint;
+    return std.math.cast(T, v) orelse error.BadCheckpoint;
+}
+
+/// Copy the whole conversation into a fresh arena and free the old one, so
+/// dropped screenshots give their memory back.
+fn compactConv(gpa: Allocator, conv_arena: *std.heap.ArenaAllocator, messages: []m.Message) !void {
+    var fresh = std.heap.ArenaAllocator.init(gpa);
+    errdefer fresh.deinit();
+    const fa = fresh.allocator();
+    const blocks = try fa.alloc([]m.Block, messages.len);
+    for (messages, blocks) |msg, *b| b.* = try m.cloneBlocks(fa, msg.blocks);
+    for (messages, blocks) |*msg, b| msg.blocks = b;
+    var old = conv_arena.*;
+    conv_arena.* = fresh;
+    old.deinit();
 }
 
 fn writeCheckpoint(sa: Allocator, gpa: Allocator, path: []const u8, messages: []const m.Message, steps: u32, usage: m.Usage) !void {
@@ -101,6 +128,8 @@ pub fn runAgent(rt: *rtp.Runtime, gpa: Allocator, spec: Spec) anyerror!Outcome {
     defer messages.deinit(gpa);
     var steps: u32 = 0;
     var usage: m.Usage = .{};
+    var dropped_bytes: usize = 0;
+    const compact_after: usize = 8 * 1024 * 1024;
 
     // resume
     var resumed = false;
@@ -110,9 +139,9 @@ pub fn runAgent(rt: *rtp.Runtime, gpa: Allocator, spec: Spec) anyerror!Outcome {
         const obj = m.getObj(v) orelse return error.BadCheckpoint;
         const ms = m.parseMessages(conv, obj.get("messages") orelse return error.BadCheckpoint) catch return error.BadCheckpoint;
         try messages.appendSlice(gpa, ms);
-        steps = @intCast(m.getInt(obj, "steps") orelse 0);
-        usage.input = @intCast(m.getInt(obj, "input_tokens") orelse 0);
-        usage.output = @intCast(m.getInt(obj, "output_tokens") orelse 0);
+        steps = try counter(u32, obj, "steps");
+        usage.input = try counter(@TypeOf(usage.input), obj, "input_tokens");
+        usage.output = try counter(@TypeOf(usage.output), obj, "output_tokens");
         resumed = messages.items.len > 0;
     };
     if (!resumed) {
@@ -142,6 +171,9 @@ pub fn runAgent(rt: *rtp.Runtime, gpa: Allocator, spec: Spec) anyerror!Outcome {
         usage.add(resp.usage);
         steps += 1;
         if (resp.stop_reason == .refusal) return error.Refused;
+        // A reply cut off at the token limit is not a finished answer, and
+        // its tool input may be truncated JSON.
+        if (resp.stop_reason == .max_tokens) return error.MaxTokens;
         try messages.append(gpa, .{ .role = .assistant, .blocks = try m.cloneBlocks(conv, resp.blocks) });
 
         if (resp.stop_reason != .tool_use or !hasToolUse(resp.blocks)) {
@@ -170,7 +202,9 @@ pub fn runAgent(rt: *rtp.Runtime, gpa: Allocator, spec: Spec) anyerror!Outcome {
         };
         var g = rtp.Group.init(rt);
         defer g.deinit();
-        errdefer g.cancelAll();
+        // On any error the fibers must be over before `slots` and the step
+        // arena are freed.
+        errdefer g.cancelAndJoin();
         for (slots) |*s| try g.spawn(runSlot, .{s});
         _ = try g.wait();
 
@@ -182,7 +216,11 @@ pub fn runAgent(rt: *rtp.Runtime, gpa: Allocator, spec: Spec) anyerror!Outcome {
             .is_error = s.out.is_error,
         } };
         try messages.append(gpa, .{ .role = .user, .blocks = results });
-        dropOldImages(messages.items, spec.keep_images);
+        dropped_bytes += dropOldImages(messages.items, spec.keep_images);
+        if (dropped_bytes >= compact_after) {
+            try compactConv(gpa, &conv_arena, messages.items);
+            dropped_bytes = 0;
+        }
         if (spec.checkpoint_path) |p| try writeCheckpoint(sa, gpa, p, messages.items, steps, usage);
     }
     return error.MaxSteps;

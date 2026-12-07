@@ -88,7 +88,9 @@ pub fn args(gpa: Allocator) Error![]const []const u8 {
 pub fn loadKey(gpa: Allocator, env_name: []const u8, file_path: ?[]const u8) Error![]const u8 {
     if (try getenv(gpa, env_name)) |k| if (k.len > 0) return k;
     if (file_path) |p| if (try readFile(gpa, p, 4096)) |raw| {
-        return std.mem.trim(u8, raw, " \t\r\n");
+        defer gpa.free(raw);
+        const line = std.mem.trim(u8, raw[0 .. std.mem.indexOfScalar(u8, raw, '\n') orelse raw.len], " \t\r");
+        if (line.len > 0) return try gpa.dupe(u8, line);
     };
     return error.FileRead;
 }

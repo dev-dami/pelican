@@ -380,3 +380,204 @@ test "e2e: scripted agent drives a real foot terminal on desk1" {
         }
     }.f);
 }
+
+/// Models the daemon's `pelican exec`: the remote command's stdin is /dev/null,
+/// so any stdin a tool passes is dropped.
+const NoStdin = struct {
+    inner: *sandbox.Local,
+    saw_stdin: bool = false,
+    pub fn exec(self: *NoStdin, arena: std.mem.Allocator, argv: []const []const u8, stdin: ?[]const u8) anyerror!rtp.proc.Result {
+        if (stdin != null) self.saw_stdin = true;
+        return self.inner.exec(arena, argv, null);
+    }
+};
+
+fn runWriteFile(rt: *Runtime, sb: sandbox.Sandbox, arena: std.mem.Allocator, path: []const u8, content: []const u8) !tools.Output {
+    var ctx: tools.ToolCtx = .{ .rt = rt, .arena = arena, .sandbox = sb };
+    var jb: std.ArrayList(u8) = .empty;
+    var w: std.Io.Writer.Allocating = .fromArrayList(arena, &jb);
+    var jw: std.json.Stringify = .{ .writer = &w.writer };
+    try jw.beginObject();
+    try model.field(&jw, "path", path);
+    try model.field(&jw, "content", content);
+    try jw.endObject();
+    const body = try w.toOwnedSlice();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    return tools.write_file_tool.run(&ctx, v);
+}
+
+test "write_file delivers content without stdin (daemon exec has stdin=/dev/null), small and chunked" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            var arena_s = std.heap.ArenaAllocator.init(gpa);
+            defer arena_s.deinit();
+            const arena = arena_s.allocator();
+            var local: sandbox.Local = .{ .rt = rt };
+            var ns: NoStdin = .{ .inner = &local };
+            const sb = sandbox.Sandbox.init(NoStdin, &ns);
+            var pb: [256]u8 = undefined;
+            const dir = tmpPath(&pb, "wf");
+            const path = try std.fmt.allocPrint(arena, "{s}/sub/file.txt", .{dir});
+            defer {
+                _ = local.exec(arena, &.{ "rm", "-rf", "--", dir }, null) catch {};
+            }
+            // Quotes, newlines, a dollar sign, a NUL and an emoji.
+            const small = "it's \"quoted\"\n$HOME `x`\x00 \u{1F600} end";
+            var out = try runWriteFile(rt, sb, arena, path, small);
+            try std.testing.expect(!out.is_error);
+            try std.testing.expect(!ns.saw_stdin);
+            const got = (try @import("util.zig").readFile(arena, path, 1 << 20)).?;
+            try std.testing.expectEqualStrings(small, got);
+            // Larger than one argv chunk.
+            const big = try arena.alloc(u8, 150 * 1024 + 7);
+            for (big, 0..) |*b, i| b.* = if (i % 61 == 60) '\n' else @as(u8, @intCast(33 + (i *% 31) % 90));
+            out = try runWriteFile(rt, sb, arena, path, big);
+            try std.testing.expect(!out.is_error);
+            try std.testing.expect(!ns.saw_stdin);
+            const got2 = (try @import("util.zig").readFile(arena, path, 1 << 22)).?;
+            try std.testing.expectEqualSlices(u8, big, got2);
+            // Empty content truncates.
+            out = try runWriteFile(rt, sb, arena, path, "");
+            try std.testing.expect(!out.is_error);
+            try std.testing.expectEqual(@as(usize, 0), (try @import("util.zig").readFile(arena, path, 1 << 20)).?.len);
+        }
+    }.f);
+}
+
+test "getInt rejects out-of-range and non-finite floats instead of panicking" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "{\"a\":1e100,\"b\":-1e100,\"c\":12.0,\"d\":7}", .{});
+    const o = model.getObj(v).?;
+    try std.testing.expectEqual(@as(?i64, null), model.getInt(o, "a"));
+    try std.testing.expectEqual(@as(?i64, null), model.getInt(o, "b"));
+    try std.testing.expectEqual(@as(?i64, 12), model.getInt(o, "c"));
+    try std.testing.expectEqual(@as(?i64, 7), model.getInt(o, "d"));
+}
+
+test "malformed tool input is wrapped, never written raw" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs: []const model.Message = &.{.{ .role = .assistant, .blocks = &.{.{ .tool_use = .{ .id = "t", .name = "shell", .input_json = "{\"command\":\"ls" } }} }};
+    const j = try model.messagesToJson(a, msgs);
+    _ = try std.json.parseFromSliceLeaky(std.json.Value, a, j, .{});
+    try std.testing.expect(std.mem.indexOf(u8, j, "_invalid_input") != null);
+}
+
+test "tool output clip keeps UTF-8 whole and the exit code" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            var arena_s = std.heap.ArenaAllocator.init(gpa);
+            defer arena_s.deinit();
+            const arena = arena_s.allocator();
+            var local: sandbox.Local = .{ .rt = rt };
+            var ctx: tools.ToolCtx = .{ .rt = rt, .arena = arena, .sandbox = local.sandbox() };
+            // 'a' then 3-byte characters, so the 30000th byte lands mid-character.
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"command\":\"printf a; i=0; while [ $i -lt 20000 ]; do printf '\\u20ac'; i=$((i+1)); done; exit 3\"}", .{});
+            const out = try tools.shell_tool.run(&ctx, v);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(out.text));
+            try std.testing.expect(std.mem.indexOf(u8, out.text, "[truncated") != null);
+            try std.testing.expect(std.mem.endsWith(u8, out.text, "[exit code 3]"));
+            try std.testing.expect(out.is_error);
+        }
+    }.f);
+}
+
+test "startAll rolls back started stations when a later one fails; lanes=0 rejected" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            var line = factory.Line.init(gpa);
+            defer line.deinit();
+            const in = try line.chan(u32, 4);
+            const mid = try line.chan(u32, 4);
+            const out = try line.chan(u32, 4);
+            var d: Doubler = .{};
+            var s1: DoublerStation = .{ .rt = rt, .in = in, .out = mid, .ctx = &d, .lanes = 2 };
+            var s2: DoublerStation = .{ .rt = rt, .in = mid, .out = out, .ctx = &d, .lanes = 0 };
+            try std.testing.expectError(error.NoLanes, factory.Line.startAll(.{ &s1, &s2 }));
+            // s1's lanes were cancelled and joined: nothing of them is live.
+            try std.testing.expectEqual(@as(usize, 1), rt.live); // only this root fiber
+        }
+    }.f);
+}
+
+test "waitAll returns a lane error instead of discarding it" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            var line = factory.Line.init(gpa);
+            defer line.deinit();
+            const in = try line.chan(u32, 4);
+            const out = try line.chan(u32, 4);
+            var d: Doubler = .{};
+            var st: DoublerStation = .{ .rt = rt, .in = in, .out = out, .ctx = &d, .lanes = 1 };
+            try factory.Line.startAll(.{&st});
+            // Closing `out` first makes the lane stop; an error from recv on a
+            // cancelled lane is a lane error. Cancel the lane via the group.
+            try rt.sleep(2 * ms);
+            st.group.cancelAll();
+            try std.testing.expectError(error.Cancelled, factory.Line.waitAll(.{&st}));
+        }
+    }.f);
+}
+
+test "openai refusal field maps to a refusal" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const r = try openai.parseResponse(arena.allocator(), "{\"choices\":[{\"message\":{\"content\":null,\"refusal\":\"no\"},\"finish_reason\":\"stop\"}]}");
+    try std.testing.expectEqual(model.StopReason.refusal, r.stop_reason);
+}
+
+test "loadKey uses only the first line of the key file" {
+    var pb: [256]u8 = undefined;
+    const p = tmpPath(&pb, "key");
+    const util = @import("util.zig");
+    try util.writeFileAtomic(gpa, p, "  sk-first  \nsecond line\n");
+    defer {
+        unlinkPath(p);
+    }
+    const k = try util.loadKey(gpa, "FLOCK_TEST_NO_SUCH_ENV", p);
+    defer gpa.free(k);
+    try std.testing.expectEqualStrings("sk-first", k);
+}
+
+test "a max_tokens reply is an error, not a success" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            const script = [_]model.Response{
+                .{ .blocks = &.{.{ .text = "cut off" }}, .stop_reason = .max_tokens },
+            };
+            var mk: mock.Mock = .{ .gpa = gpa, .script = &script };
+            defer mk.deinit();
+            var local: sandbox.Local = .{ .rt = rt };
+            try std.testing.expectError(error.MaxTokens, loop.runAgent(rt, gpa, .{
+                .model = mk.model(),
+                .sandbox = local.sandbox(),
+                .tools = &tools.builtin,
+                .task = "x",
+            }));
+        }
+    }.f);
+}
+
+test "checkpoint with an out-of-range counter is BadCheckpoint, not a panic" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            var pb: [256]u8 = undefined;
+            const p = tmpPath(&pb, "badck");
+            defer unlinkPath(p);
+            try @import("util.zig").writeFileAtomic(gpa, p, "{\"version\":1,\"steps\":1e100,\"messages\":[]}");
+            const script = [_]model.Response{.{ .blocks = &.{.{ .text = "x" }} }};
+            var mk: mock.Mock = .{ .gpa = gpa, .script = &script };
+            defer mk.deinit();
+            var local: sandbox.Local = .{ .rt = rt };
+            try std.testing.expectError(error.BadCheckpoint, loop.runAgent(rt, gpa, .{
+                .model = mk.model(),
+                .sandbox = local.sandbox(),
+                .tools = &tools.builtin,
+                .task = "x",
+                .checkpoint_path = p,
+            }));
+        }
+    }.f);
+}
