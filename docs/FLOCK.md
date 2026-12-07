@@ -25,17 +25,14 @@ zig build test                  # pelican's own unit tests
 Needs zig 0.16, like the rest of the repo.
 
 The binary is installed as `flock-agent` so that it never shadows util-linux
-`flock` (which `scripts/release.sh` calls). Its own usage text and the
-subcommand names in these docs still say `flock run` and `flock bench`: run
-them as `flock-agent run` and `flock-agent bench`.
+`flock` (which `scripts/release.sh` calls).
 
 ### Running the agent safely
 
-- `flock run` needs `--sandbox NAME` to run the agent's shell and file tools
+- `flock-agent run` needs `--sandbox NAME` to run the agent's shell and file tools
   inside a pelican instance. Without it, run refuses to start; the only way to
   run those tools on the host is the explicit `--unsafe-host` flag, which
-  prints a warning. [untested: the flag is added by a parallel change and was not
-  checked against this tree.] A model that follows injected content can run
+  prints a warning. A model that follows injected content can run
   commands or change files wherever the tools run, so on a host that matters,
   always pass `--sandbox`. The computer-use tools (`--desktop NAME`) act on
   that desktop instance, not on the host.

@@ -128,11 +128,11 @@ Regenerate the gif with `contrib/desktop/demo.sh [NAME]` (ffmpeg or ImageMagick)
 
 ## Agent loop end to end
 
-`flock run` can drive this desktop with a scripted mock model (no API key). The
+`flock-agent run` can drive this desktop with a scripted mock model (no API key). The
 computer tools call bare `flock-desktop`, so the script has to be on `PATH`:
 
     export PATH="$PWD/contrib/desktop:$PATH"
-    flock run --model mock --sandbox desk1 --desktop desk1 \
+    flock-agent run --model mock --sandbox desk1 --desktop desk1 \
         --script contrib/desktop/e2e-script.json "demo"
 
 The script opens foot, types `echo flock-e2e-ok > /workspace/e2e.txt`, presses

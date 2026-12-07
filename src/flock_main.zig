@@ -199,18 +199,18 @@ fn run(gpa: std.mem.Allocator, argv: []const []const u8) !void {
             o.task = a;
         } else fail("unexpected argument {s}\n", .{a});
     }
-    if (o.task.len == 0) fail("usage: flock run --model mock|anthropic|deepseek (--sandbox NAME | --unsafe-host) [--desktop NAME] [--script FILE] TASK\n", .{});
+    if (o.task.len == 0) fail("usage: flock-agent run --model mock|anthropic|deepseek (--sandbox NAME | --unsafe-host) [--desktop NAME] [--script FILE] TASK\n", .{});
     // The builtin shell tool runs whatever the model asks for. Without a
     // sandbox that is this host, as this user, so refuse unless the operator
     // said out loud that they want it.
     if (o.sandbox == null and !o.unsafe_host) fail(
-        "flock run: refusing to run model-chosen commands on this host.\n" ++
+        "flock-agent run: refusing to run model-chosen commands on this host.\n" ++
             "  --sandbox NAME   run every tool command inside the Pelican instance NAME\n" ++
             "  --unsafe-host    run them here, as you, with no isolation (the model is told)\n",
         .{},
     );
     if (o.unsafe_host) warn(
-        "flock run: --unsafe-host: NOT SANDBOXED. Every command the model chooses runs on this host as you.\n",
+        "flock-agent run: --unsafe-host: NOT SANDBOXED. Every command the model chooses runs on this host as you.\n",
         .{},
     );
     var rt = try rtp.Runtime.init(gpa, .{ .stack_size = 1024 * 1024 });
@@ -319,5 +319,5 @@ pub fn main() !void {
     if (std.mem.eql(u8, cmd, "bench")) return bench(gpa);
     if (std.mem.eql(u8, cmd, "run")) return run(gpa, argv[1..]);
     if (std.mem.eql(u8, cmd, "factory-demo")) return factoryDemo(gpa);
-    fail("usage: flock bench | run ... | factory-demo\n", .{});
+    fail("usage: flock-agent bench | run ... | factory-demo\n", .{});
 }
