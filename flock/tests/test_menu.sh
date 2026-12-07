@@ -217,7 +217,9 @@ run_menu '2\n\n5\n1\n\n9\n' "$BIN/desktop"
 for word in instance container daemon ' spawn'; do
 	check "menu output never says '$word'" missing "$OUT" "$word"
 done
-check "menu never starts a shell" missing "$MENU" "exec "
+# The one exec is the vnc bridge, which is not a shell.
+no_shell_exec() { ! grep -F 'exec ' "$MENU" | grep -vF 'exec "$FLOCK_DESKTOP" bridge "$2"' | grep -q .; }
+check "menu never starts a shell" no_shell_exec
 
 # ---- 16. an unreachable service is explained, not dumped -------------------
 printf '' >"$LIST"
@@ -375,14 +377,19 @@ check "screen build: a second run builds nothing" missing "$LOG" "image extend"
 # setup.sh sourced with FLOCK_SOURCE_ONLY=1 defines its functions and stops.
 src_setup() { FLOCK_SOURCE_ONLY=1 sh -c 'f=$1; shift; cmd=$*; set --; . "$f"; eval "$cmd"' _ "$SETUP" "$@"; }
 
-now_s=$(date +%s.%N)
+# Overlap is proved with a handshake, not a clock: each job says it started, then
+# waits (bounded) until the other has started too. Run one after the other, the
+# first would never see the second and says so.
+HS=$WORK/handshake
+export HS
+rm -rf "$HS"
+mkdir -p "$HS"
 src_setup 'SEQ=0
-fa() { sleep 0.6; echo A-done; }
-fb() { sleep 0.6; echo B-done; }
+fa() { : >"$HS/a"; i=0; while [ ! -f "$HS/b" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; [ -f "$HS/b" ] && echo A-done || echo A-alone; }
+fb() { : >"$HS/b"; i=0; while [ ! -f "$HS/a" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; [ -f "$HS/a" ] && echo B-done || echo B-alone; }
 bg_start a fa; bg_start b fb; bg_join a; bg_join b' >"$OUT" 2>"$ERR"
-took_s=$(awk -v a="$now_s" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }')
 check "parallel: both jobs ran and their words are shown in order" sh -c "grep -n done '$OUT' | tr '\n' ' ' | grep -q 'A-done.*B-done'"
-check "parallel: two 0.6 s jobs overlap (took ${took_s}s, under 1.1)" awk -v t="$took_s" 'BEGIN { exit !(t < 1.1) }'
+check "parallel: each job saw the other running at the same time" missing "$OUT" "alone"
 
 now_s=$(date +%s.%N)
 src_setup 'SEQ=1
@@ -539,6 +546,116 @@ check "ctrl-z: the menu is still standing" contains "$sig_status" "tstp-alive"
 check "ctrl-c: it says what it did" contains "$sig_out" "Ctrl-C"
 check "ctrl-z: it says what it did" contains "$sig_out" "Ctrl-Z"
 check "ctrl-c/ctrl-z: leave still works afterwards" [ "$sig_rc" = 0 ]
+
+# ---- 18. review fixes: literal names, agent choice, screen helper, vnc ------
+list_with helper-1
+run_menu '2\n\n9\n' "$BIN/desktop"
+check "screen: the helper is made with an agent so option 3 can ask it" contains "$LOG" "spawn helper-2 --agent claude --image desktop --network desktop --profile desktop"
+
+# a hibernated helper-1 listed before an active helper.1 must not hide helper.1's state
+printf '{"instances":[{"name":"helper-1","state":"hibernated"},{"name":"helper.1","state":"active"}]}' >"$LIST"
+run_menu '4\n\n9\n'
+check "state: helper.1 is not mistaken for helper-1" sh -c "grep 'helper.1' '$OUT' | grep -q ready"
+run_menu '6\n2\n\n9\n'
+check "state: resting helper.1 hibernates it (it was not already resting)" contains "$LOG" "hibernate helper.1"
+
+# the agent a helper runs follows what setup wrote
+list_with helper-1
+printf 'codex\n' >"$WORK/agent"
+: >"$LOG"
+printf '1\n\n9\n' | PELICAN=$BIN/pelican STUB_LOG=$LOG STUB_LIST=$LIST FLOCK_AGENT_FILE=$WORK/agent \
+	FLOCK_DESKTOP=$WORK/nonexistent sh "$MENU" >"$OUT" 2>"$ERR"
+check "agent: a codex host starts helpers with codex" contains "$LOG" "spawn helper-2 --agent codex"
+printf 'evil; rm -rf /\n' >"$WORK/agent"
+: >"$LOG"
+printf '1\n\n9\n' | PELICAN=$BIN/pelican STUB_LOG=$LOG STUB_LIST=$LIST FLOCK_AGENT_FILE=$WORK/agent \
+	FLOCK_DESKTOP=$WORK/nonexistent sh "$MENU" >"$OUT" 2>"$ERR"
+check "agent: anything unexpected in the file means claude" contains "$LOG" "spawn helper-2 --agent claude"
+rm -f "$WORK/agent"
+ln -s /etc/hostname "$WORK/agent" 2>/dev/null
+: >"$LOG"
+printf '1\n\n9\n' | PELICAN=$BIN/pelican STUB_LOG=$LOG STUB_LIST=$LIST FLOCK_AGENT_FILE=$WORK/agent \
+	FLOCK_DESKTOP=$WORK/nonexistent sh "$MENU" >"$OUT" 2>"$ERR"
+check "agent: a symlink in its place is ignored" contains "$LOG" "spawn helper-2 --agent claude"
+
+# a live view that is a unix socket (flock-desktop's current output)
+cat >"$BIN/desktop-unix" <<'STUB'
+#!/bin/sh
+printf 'desktop %s\n' "$*" >>"$STUB_LOG"
+case $1 in
+watch) printf 'VNC: unix socket /tmp/xdg/helper-1.vnc.sock (owner only); from a laptop: ssh -L 5900:/tmp/xdg/helper-1.vnc.sock USER@HOST, then a VNC client on localhost:5900\n' ;;
+bridge) printf 'bridged %s\n' "$2" ;;
+esac
+exit 0
+STUB
+chmod +x "$BIN/desktop-unix"
+list_with helper-1
+run_menu '5\n2\n\n9\n' "$BIN/desktop-unix"
+check "live view (unix socket): the address is understood" missing "$OUT" "could not read its address"
+check "live view (unix socket): shows the ssh vnc line" contains "$OUT" "vnc helper-1"
+check "live view (unix socket): no port forwarding advice" missing "$OUT" "ssh -L"
+
+# SSH_ORIGINAL_COMMAND: vnc NAME goes to the bridge, nothing else does
+vnc_run() { # vnc_run <SSH_ORIGINAL_COMMAND>
+	: >"$LOG"
+	printf '9\n' | env PELICAN="$BIN/pelican" STUB_LOG="$LOG" STUB_LIST="$LIST" FLOCK_DESKTOP="$BIN/desktop-unix" \
+		SSH_ORIGINAL_COMMAND="$1" sh "$MENU" >"$OUT" 2>"$ERR"
+}
+vnc_run 'vnc helper-1'
+check "ssh vnc: dispatches to the bridge" contains "$OUT" "bridged helper-1"
+check "ssh vnc: no menu" missing "$OUT" "Your helpers"
+for bad in 'vnc ../x' 'vnc -x' 'vnc a;id' 'vnc a b' 'vnc $(id)' 'vnc .hidden' 'vnc'; do
+	vnc_run "$bad"
+	check "ssh vnc: '$bad' never reaches the bridge" missing "$OUT" "bridged"
+	check "ssh vnc: '$bad' never runs the bridge program" missing "$LOG" "desktop bridge"
+done
+vnc_run 'ls -la'
+check "ssh other command: still just the menu" contains "$OUT" "Your helpers"
+
+# flock-screen-build: the lock is required, and a state that cannot be written is a failure
+cat >"$BIN/pelican-never" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$STUB_LOG"
+exit 0
+STUB
+chmod +x "$BIN/pelican-never"
+NOFLOCK=$WORK/noflock-bin
+mkdir -p "$NOFLOCK"
+for t in sh cat rm mv mkdir dirname mktemp tail tr chmod printf; do
+	p=$(command -v "$t") && [ -x "$p" ] && ln -sf "$p" "$NOFLOCK/$t"
+done
+rm -f "$DESK_FILE" "$STATE" "$REQ"
+: >"$LOG"
+: >"$REQ"
+env PATH="$NOFLOCK" PELICAN="$BIN/pelican-never" STUB_LOG="$LOG" FLOCK_SCREEN_STATE="$STATE" FLOCK_SCREEN_REQUEST="$REQ" \
+	"$NOFLOCK/sh" "$ROOT/flock-screen-build" >/dev/null 2>&1
+check "screen build: no flock(1) means no build" [ "$?" != 0 ]
+check "screen build: ... and the request is left alone" [ -f "$REQ" ]
+check "screen build: ... and pelican is never called" [ ! -s "$LOG" ]
+check "screen build: ... and the state says why" contains "$STATE" "failed: flock"
+
+if command -v flock >/dev/null 2>&1; then
+	rm -f "$STATE" "$STATE.lock"
+	: >"$REQ"
+	: >"$LOG"
+	mkdir "$STATE.lock" # opening a directory for writing fails: the lock cannot be taken
+	env PELICAN="$BIN/pelican-never" STUB_LOG="$LOG" FLOCK_SCREEN_STATE="$STATE" FLOCK_SCREEN_REQUEST="$REQ" \
+		sh "$ROOT/flock-screen-build" >/dev/null 2>&1
+	check "screen build: a lock that cannot be opened stops the build" [ "$?" != 0 ]
+	check "screen build: ... without consuming the request" [ -f "$REQ" ]
+	check "screen build: ... without calling pelican" [ ! -s "$LOG" ]
+	rmdir "$STATE.lock"
+fi
+
+# the state file cannot be written: nonzero, never a quiet success
+rm -rf "$STATE" "$STATE.tmp" "$STATE.lock"
+mkdir "$STATE.tmp" # printf > a directory fails
+: >"$REQ"
+: >"$LOG"
+env PELICAN="$BIN/pelican-never" STUB_LOG="$LOG" FLOCK_SCREEN_STATE="$STATE" FLOCK_SCREEN_REQUEST="$REQ" \
+	sh "$ROOT/flock-screen-build" >/dev/null 2>&1
+check "screen build: an unwritable state file is a failure" [ "$?" != 0 ]
+rmdir "$STATE.tmp"
 
 # ---- report ----------------------------------------------------------------
 printf '\n%s passed, %s failed\n' "$PASSES" "$FAILS"
