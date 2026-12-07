@@ -13,6 +13,12 @@ PELICAN=${PELICAN:-pelican}
 FLOCK_DESKTOP=${FLOCK_DESKTOP:-/usr/local/bin/flock-desktop}
 TMP=${TMPDIR:-/tmp}
 
+# A helper with a screen must not be sent to sleep in the middle of a click, so
+# it starts with the profile setup.sh's config sets up (see SETUP.md). The
+# screen settings themselves sit next to the screen tools and need no variable.
+PELICAN_DESKTOP_PROFILE=${PELICAN_DESKTOP_PROFILE:-desktop}
+export PELICAN_DESKTOP_PROFILE
+
 # ---- picking apart what the service tells us --------------------------------
 # It answers with one long line: {"helpers":[{"name":"helper-1","state":"..."}]}
 # Older releases call the rows "instances"; both are read here, because a menu
@@ -145,7 +151,7 @@ pick_helper() {
 	return 1
 }
 
-# ---- the seven things ------------------------------------------------------
+# ---- what each entry does ------------------------------------------------------
 act_start() {
 	name=$(next_name)
 	printf '\n  Getting %s ready...\n' "$name"
@@ -203,23 +209,152 @@ act_see() {
 	done
 }
 
+# ---- screens ---------------------------------------------------------------
+have_screen_tools() { [ -x "$FLOCK_DESKTOP" ]; }
+
+no_screen_tools() {
+	printf '  The screen tools are not installed on this computer.\n'
+	printf '  Ask whoever set this up to run the setup again with --desktop.\n'
+	printf '  Nothing is broken; you can still start and ask helpers.\n'
+}
+
+# act_start_screen: a helper that has a screen of its own from the start.
+act_start_screen() {
+	blank
+	if ! have_screen_tools; then
+		no_screen_tools
+		return 0
+	fi
+	name=$(next_name)
+	printf '  Getting %s ready with a screen of its own...\n' "$name"
+	err=$TMP/flock-menu-$$.err
+	if "$FLOCK_DESKTOP" up "$name" >/dev/null 2>"$err"; then
+		printf '  %s is ready and has its own screen.\n' "$name"
+		printf '  Pick 3 to ask it something, or 5 to look at its screen.\n'
+	else
+		printf '  That did not work. This is what it said:\n\n'
+		tail -n 20 "$err" 2>/dev/null | sed 's/^/    /'
+	fi
+	rm -f "$err"
+}
+
+# Where a picture goes: the helper's own home, so it is easy to find again.
+picture_dir() {
+	if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ]; then
+		printf '%s' "$HOME"
+	else
+		printf '%s' "$TMP"
+	fi
+}
+
+# The first picture viewer this machine has that works in a text window.
+picture_viewer() {
+	for v in chafa viu timg img2txt catimg; do
+		if command -v "$v" >/dev/null 2>&1; then
+			printf '%s' "$v"
+			return 0
+		fi
+	done
+	return 1
+}
+
+show_picture() {
+	viewer=$(picture_viewer) || return 1
+	"$viewer" "$1"
+}
+
+picture_of() {
+	name=$1
+	out=$(picture_dir)/screen-$name-$(date +%Y%m%d-%H%M%S).png
+	blank
+	printf '  Taking a picture of %s'"'"'s screen...\n\n' "$name"
+	err=$TMP/flock-menu-$$.err
+	if "$FLOCK_DESKTOP" shot "$name" "$out" >/dev/null 2>"$err"; then
+		if show_picture "$out"; then
+			blank
+			printf '  That was %s'"'"'s screen just now. The picture is saved in\n  %s\n' "$name" "$out"
+		else
+			printf '  The picture is saved in\n\n    %s\n\n' "$out"
+			printf '  Open that file to see it (I cannot draw pictures in this window).\n'
+		fi
+	else
+		printf '  That did not work. This is what it said:\n\n'
+		tail -n 20 "$err" 2>/dev/null | sed 's/^/    /'
+	fi
+	rm -f "$err"
+}
+
+# This computer's own address, for the one-line tip a laptop needs.
+host_addr() {
+	addr=$(ip route get 1.1.1.1 2>/dev/null |
+		awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }')
+	if [ -z "$addr" ]; then
+		addr=$(hostname -I 2>/dev/null | awk '{ print $1 }')
+	fi
+	printf '%s' "${addr:-this-computer}"
+}
+
+live_view_of() {
+	name=$1
+	blank
+	printf '  Opening a live view of %s...\n\n' "$name"
+	err=$TMP/flock-menu-$$.err
+	if out=$("$FLOCK_DESKTOP" watch "$name" 2>"$err"); then
+		addr=$(printf '%s\n' "$out" | sed -n 's/^VNC: connect a client to \(.*\) port \([0-9][0-9]*\).*/\1:\2/p' | sed -n '1p')
+		if [ -z "$addr" ]; then
+			addr=$(printf '%s\n' "$out" | sed -n 's/.* -> \([^ ]*\) (private).*/\1/p' | sed -n '1p')
+		fi
+		if [ -z "$addr" ]; then
+			printf '  The view is running, but I could not read its address. It said:\n\n'
+			printf '%s\n' "$out" | sed 's/^/    /'
+		else
+			host=${addr%:*}
+			port=${addr##*:}
+			printf '  Open a viewer at %s\n\n' "$addr"
+			printf '  Any viewer that speaks VNC will do. The view belongs to this\n'
+			printf '  login, so the viewer has to run as the same person: on this\n'
+			printf '  computer itself, that works as it is. From a laptop, one line\n'
+			printf '  would carry it over:\n\n'
+			printf '    ssh -L %s:%s:%s %s@%s\n\n' \
+				"$port" "$host" "$port" "$(id -un 2>/dev/null || printf helper)" "$(host_addr)"
+			printf '  That line is refused today: this login may not forward ports,\n'
+			printf '  on purpose. From a laptop, "a picture of the screen now" is the\n'
+			printf '  way to look instead.\n'
+		fi
+	else
+		printf '  That did not work. This is what it said:\n\n'
+		tail -n 20 "$err" 2>/dev/null | sed 's/^/    /'
+	fi
+	rm -f "$err"
+}
+
 act_watch() {
 	pick_helper || return 0
 	name=$PICKED
 	blank
-	if [ -x "$FLOCK_DESKTOP" ]; then
-		printf '  Opening the screen of %s. Close it to come back here.\n\n' "$name"
-		if "$FLOCK_DESKTOP" "$name"; then
-			printf '  Closed the screen.\n'
-		else
-			code=$?
-			printf '  The screen closed on its own (code %s).\n' "$code"
-		fi
-	else
-		printf '  %s has no screen to watch yet.\n' "$name"
-		printf '  Watching a screen needs the desktop part, which is not installed here.\n'
-		printf '  Nothing is broken; ask it something instead (2).\n'
+	if ! have_screen_tools; then
+		printf '  %s has no screen to watch here.\n' "$name"
+		no_screen_tools
+		return 0
 	fi
+	printf '  %s'"'"'s screen:\n\n' "$name"
+	printf '    1) See a picture of the screen now\n'
+	printf '    2) Open a live view\n'
+	printf '    3) Go back\n'
+	blank
+	printf '  Which one? (1-3) '
+	if ! IFS= read -r choice; then
+		SIGNALED=0
+		blank
+		return 0
+	fi
+	SIGNALED=0
+	case $choice in
+	1) picture_of "$name" ;;
+	2) live_view_of "$name" ;;
+	3 | '') ;; # back: nothing to do
+	*) printf '  Pick 1, 2 or 3. Nothing else does anything here.\n' ;;
+	esac
 }
 
 act_rest() {
@@ -295,11 +430,11 @@ act_goodbye() {
 SIGNALED=0
 on_int() {
 	SIGNALED=1
-	printf '\n  (Ctrl-C: nothing is lost. Pick a number, or 8 to leave.)\n'
+	printf '\n  (Ctrl-C: nothing is lost. Pick a number, or 9 to leave.)\n'
 }
 on_stop() {
 	SIGNALED=1
-	printf '\n  (Ctrl-Z does nothing here. Pick a number, or 8 to leave.)\n'
+	printf '\n  (Ctrl-Z does nothing here. Pick a number, or 9 to leave.)\n'
 }
 trap on_int INT
 trap on_stop TSTP
@@ -323,15 +458,16 @@ while :; do
 	printf '  ==============================================\n'
 	blank
 	printf '    1) Start a new helper\n'
-	printf '    2) Ask a helper something\n'
-	printf '    3) See what my helpers are doing\n'
-	printf '    4) Watch a helper'"'"'s screen\n'
-	printf '    5) Let a helper rest\n'
-	printf '    6) Wake a helper\n'
-	printf '    7) Say goodbye to a helper\n'
-	printf '    8) Leave\n'
+	printf '    2) Start a helper with its own screen\n'
+	printf '    3) Ask a helper something\n'
+	printf '    4) See what my helpers are doing\n'
+	printf '    5) Watch a helper'"'"'s screen\n'
+	printf '    6) Let a helper rest\n'
+	printf '    7) Wake a helper\n'
+	printf '    8) Say goodbye to a helper\n'
+	printf '    9) Leave\n'
 	blank
-	printf '  What would you like? (1-8) '
+	printf '  What would you like? (1-9) '
 	if ! IFS= read -r choice; then
 		if [ "$SIGNALED" = 1 ]; then
 			SIGNALED=0
@@ -344,18 +480,19 @@ while :; do
 	SIGNALED=0
 	case $choice in
 	1) act_start; pause_back ;;
-	2) act_ask; pause_back ;;
-	3) act_see; pause_back ;;
-	4) act_watch; pause_back ;;
-	5) act_rest; pause_back ;;
-	6) act_wake; pause_back ;;
-	7) act_goodbye; pause_back ;;
-	8 | q | Q)
+	2) act_start_screen; pause_back ;;
+	3) act_ask; pause_back ;;
+	4) act_see; pause_back ;;
+	5) act_watch; pause_back ;;
+	6) act_rest; pause_back ;;
+	7) act_wake; pause_back ;;
+	8) act_goodbye; pause_back ;;
+	9 | q | Q)
 		blank
 		printf '  Bye. Your helpers keep going; log back in any time.\n'
 		exit 0
 		;;
 	'') ;; # just Enter: show the menu again
-	*) printf '\n  Pick a number from 1 to 8. Nothing else does anything here.\n' ;;
+	*) printf '\n  Pick a number from 1 to 9. Nothing else does anything here.\n' ;;
 	esac
 done

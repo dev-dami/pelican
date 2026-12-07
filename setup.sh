@@ -35,6 +35,8 @@ Options:
   --user NAME         the login to create (default: helper)
   --ssh-key FILE      copy FILE into that login's authorized_keys
   --key-file FILE     read the AI key from FILE instead of asking
+  --skip-key          leave the AI key for later: helpers still start, but
+                      asking one anything has to wait for a key
   --provider NAME     claude (default), openai or deepseek
   --host-ip IP        print this address in the final hint
   -h, --help          show this help
@@ -45,7 +47,7 @@ EOF
 }
 
 # ---- arguments --------------------------------------------------------------
-DRY=0 DESKTOP=0 SSH=0
+DRY=0 DESKTOP=0 SSH=0 SKIP_KEY=0
 HELPER_USER=helper
 SSH_KEY= KEY_FILE= PROVIDER=claude HOST_IP=
 PELICAN_SRC=${PELICAN_SRC:-}
@@ -63,6 +65,7 @@ while [ $# -gt 0 ]; do
 	--ssh-key=*) SSH_KEY=${1#--ssh-key=} ;;
 	--key-file) need_val "$@"; KEY_FILE=$2; shift ;;
 	--key-file=*) KEY_FILE=${1#--key-file=} ;;
+	--skip-key) SKIP_KEY=1 ;;
 	--provider) need_val "$@"; PROVIDER=$2; shift ;;
 	--provider=*) PROVIDER=${1#--provider=} ;;
 	--host-ip) need_val "$@"; HOST_IP=$2; shift ;;
@@ -83,6 +86,15 @@ if [ "$DRY" = 1 ]; then
 	say "flock setup, dry run: I will describe every step and change nothing."
 else
 	say "flock setup. This takes a couple of minutes; it is safe to run again."
+fi
+
+# A pelican source tree next to this repo supplies the pieces only it has (its
+# install.sh, and contrib/desktop for the screen). An explicit PELICAN_SRC wins.
+if [ -z "$PELICAN_SRC" ] && [ -f "$SELF_DIR/../pelican/build.zig" ]; then
+	PELICAN_SRC=$SELF_DIR/../pelican
+fi
+if [ -n "$PELICAN_SRC" ]; then
+	note "pelican's source tree: $PELICAN_SRC"
 fi
 
 # ---- 1. this machine --------------------------------------------------------
@@ -237,12 +249,20 @@ install_daemon() {
 
 # ---- 5. the socket group ----------------------------------------------------
 SOCK=/run/pelican/pelican.sock
+
+# A socket the pelican group can use: srw-rw---- (or wider).
+socket_group_ok() {
+	[ -S "$SOCK" ] || return 1
+	case $(stat -c %A "$SOCK" 2>/dev/null || echo '') in
+	srw-rw---- | srwxrwx---) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
 socket_group() {
 	step "Letting a helper use pelican without being root"
 	cur=$(pelican config get security.socket_group 2>/dev/null || true)
-	if [ "$cur" = pelican ]; then
-		ok "security.socket_group is already pelican"
-	else
+	if [ "$cur" != pelican ]; then
 		if [ "$DRY" = 1 ]; then
 			note "would run: pelican config set security.socket_group=pelican"
 			note "would run: systemctl restart pelican   (a restart, not a reload: the socket is opened once)"
@@ -250,10 +270,38 @@ socket_group() {
 			return 0
 		fi
 		note "this needs a restart of pelican; anything running right now stops, which is fine at setup time"
-		pelican config set security.socket_group=pelican || die "pelican refused the setting (see the message above)"
+		# A setting the running daemon cannot take yet is written to the file and
+		# reported as pending, and `config set` exits non-zero for it (3). The
+		# restart below is what applies it, so the file is what gets checked.
+		if ! out=$(pelican config set security.socket_group=pelican 2>&1); then
+			if [ "$(pelican config get security.socket_group 2>/dev/null)" != pelican ]; then
+				printf '%s\n' "$out" >&2
+				die "pelican refused the setting (see the message above)"
+			fi
+			note "written to the config file; the restart below is what applies it"
+		fi
 		systemctl restart pelican || die "could not restart pelican: journalctl -u pelican -n 50"
 		ok "set and restarted"
+	elif socket_group_ok; then
+		ok "security.socket_group is pelican and $SOCK is $(stat -c %A "$SOCK")"
+		took
+		return 0
+	elif [ "$DRY" = 1 ]; then
+		note "would run: systemctl restart pelican   (the socket was opened before the setting was added)"
+		took
+		return 0
+	else
+		note "security.socket_group is already in the config, but the socket was opened"
+		note "before it was added, so it still refuses the group: restarting pelican"
+		systemctl restart pelican || die "could not restart pelican: journalctl -u pelican -n 50"
+		ok "restarted"
 	fi
+	# A restart returns before the daemon has opened its socket again.
+	i=0
+	while [ "$i" -lt 50 ] && [ ! -S "$SOCK" ]; do
+		i=$((i + 1))
+		sleep 0.1
+	done
 	if [ -S "$SOCK" ]; then
 		mode=$(stat -c %A "$SOCK" 2>/dev/null || echo '??')
 		case $mode in
@@ -392,6 +440,13 @@ store_key() {
 		took
 		return 0
 	fi
+	if [ "$SKIP_KEY" = 1 ]; then
+		note "leaving the AI key for later (--skip-key): helpers start, but asking"
+		note "one anything ends in an error until a key is stored. Add it any time"
+		note "with: sh setup.sh --key-file FILE   (or run setup.sh again and paste it)"
+		took
+		return 0
+	fi
 	if [ "$DRY" = 1 ]; then
 		if [ -n "$KEY_FILE" ]; then
 			[ -f "$KEY_FILE" ] || die "--key-file $KEY_FILE: no such file"
@@ -451,29 +506,73 @@ install_menu() {
 	took
 }
 
-# The desktop wrapper (a separate piece of work in pelican's tree) is installed
-# when it is there; without it, menu entry 4 says so instead of failing.
+# The screen tools are pelican's contrib/desktop: flock-desktop plus the
+# settings files it reads from beside itself (sway.conf, foot.ini). They are
+# installed together in /usr/local/share/flock, and /usr/local/bin/flock-desktop
+# is a two-line front door to them, so they are found without any environment.
+DESKTOP_BIN=/usr/local/bin/flock-desktop
+DESKTOP_SHARE=/usr/local/share/flock
+desktop_shim() {
+	cat <<'EOF'
+#!/bin/sh
+# Installed by flock's setup.sh. The real script and the settings it reads live
+# in /usr/local/share/flock, so it finds them next to itself.
+exec /usr/local/share/flock/flock-desktop "$@"
+EOF
+}
+
 desktop_wrapper() {
-	wrapper=$PELICAN_SRC/contrib/desktop/flock-desktop
-	if [ -z "$PELICAN_SRC" ] || [ ! -f "$wrapper" ]; then
-		note "no screen viewer to install yet: entry 4 will explain that instead of opening a screen"
-		return 0
-	fi
-	if [ -f /usr/local/bin/flock-desktop ] && cmp -s "$wrapper" /usr/local/bin/flock-desktop; then
-		ok "screen viewer already in place (/usr/local/bin/flock-desktop)"
+	src=$PELICAN_SRC/contrib/desktop
+	if [ -z "$PELICAN_SRC" ] || [ ! -f "$src/flock-desktop" ]; then
+		note "no screen tools to install (they live in pelican's contrib/desktop;"
+		note "set PELICAN_SRC to a pelican source tree to add them). Entries 2 and"
+		note "5 will explain that instead of opening a screen."
 		return 0
 	fi
 	if [ "$DRY" = 1 ]; then
-		note "would install $wrapper as /usr/local/bin/flock-desktop (0755)"
+		note "would install $src/flock-desktop and its settings into $DESKTOP_SHARE"
+		note "would install $DESKTOP_BIN, which runs the copy there"
 		return 0
 	fi
-	install -m 0755 -o root -g root "$wrapper" /usr/local/bin/flock-desktop ||
-		die "could not install /usr/local/bin/flock-desktop"
-	ok "installed the screen viewer (/usr/local/bin/flock-desktop)"
+	install -d -m 0755 -o root -g root "$DESKTOP_SHARE" ||
+		die "could not create $DESKTOP_SHARE"
+	fresh=0
+	for f in "$src"/*; do
+		[ -f "$f" ] || continue
+		case ${f##*/} in
+		README.md | *.md | *.png) continue ;; # notes and pictures: not needed
+		esac
+		mode=0644
+		if [ "${f##*/}" = flock-desktop ]; then mode=0755; fi
+		if [ -f "$DESKTOP_SHARE/${f##*/}" ] && cmp -s "$f" "$DESKTOP_SHARE/${f##*/}"; then
+			continue
+		fi
+		install -m "$mode" -o root -g root "$f" "$DESKTOP_SHARE/${f##*/}" ||
+			die "could not install $DESKTOP_SHARE/${f##*/}"
+		fresh=1
+	done
+	if [ "$fresh" = 1 ]; then
+		ok "installed the screen tools in $DESKTOP_SHARE"
+	else
+		ok "the screen tools in $DESKTOP_SHARE are up to date"
+	fi
+	want=$DESKTOP_BIN.flock-tmp
+	desktop_shim >"$want" || die "could not write $want"
+	if [ -f "$DESKTOP_BIN" ] && cmp -s "$want" "$DESKTOP_BIN"; then
+		rm -f "$want"
+		ok "already in place ($DESKTOP_BIN)"
+		return 0
+	fi
+	chmod 0755 "$want"
+	mv "$want" "$DESKTOP_BIN" || die "could not install $DESKTOP_BIN"
+	ok "installed $DESKTOP_BIN"
 }
 
 create_user() {
 	step "Adding the login '$HELPER_USER'"
+	if ! getent group pelican >/dev/null 2>&1; then
+		warn "there is no 'pelican' group on this machine yet; the menu will not reach the service until there is (run this again after the pelican install step)"
+	fi
 	if getent passwd "$HELPER_USER" >/dev/null 2>&1; then
 		note "'$HELPER_USER' already exists; making sure it is set up right"
 		shell=$(getent passwd "$HELPER_USER" | cut -d: -f7)
@@ -488,15 +587,28 @@ create_user() {
 		fi
 	else
 		if [ "$DRY" = 1 ]; then
-			note "would run: useradd --create-home --shell /usr/local/bin/flock-menu $HELPER_USER"
+			note "would run: useradd --create-home --gid pelican --shell /usr/local/bin/flock-menu $HELPER_USER"
 		else
-			useradd --create-home --shell /usr/local/bin/flock-menu "$HELPER_USER" ||
+			useradd --create-home --gid pelican --shell /usr/local/bin/flock-menu "$HELPER_USER" ||
 				die "could not create the login $HELPER_USER"
 			ok "created '$HELPER_USER' (home /home/$HELPER_USER)"
 		fi
 	fi
+	# The daemon decides who may use its socket from the connecting process's
+	# own group, and the kernel's peer credentials carry the primary group only
+	# (a supplementary group is invisible to it). So pelican has to be this
+	# login's main group, not one of several.
+	if [ "$(id -gn "$HELPER_USER" 2>/dev/null)" = pelican ]; then
+		ok "its main group is pelican (that is what the service looks at)"
+	elif [ "$DRY" = 1 ]; then
+		note "would run: usermod -g pelican $HELPER_USER"
+	else
+		usermod -g pelican "$HELPER_USER" || die "could not make pelican the main group of $HELPER_USER"
+		ok "pelican is its main group now"
+	fi
+	# Listed as a member too, so /etc/group and `id` agree with what works.
 	if id -nG "$HELPER_USER" 2>/dev/null | tr ' ' '\n' | grep -qx pelican; then
-		ok "in the pelican group"
+		ok "listed in the pelican group"
 	else
 		if [ "$DRY" = 1 ]; then
 			note "would run: usermod -aG pelican $HELPER_USER"
@@ -666,6 +778,12 @@ finish() {
 	if [ "$SSH" != 1 ]; then
 		say ""
 		say "Note: sshd was left alone. Add --ssh to make that login land in the menu."
+	fi
+	key_paths
+	if [ ! -s "$KEY_PATH" ]; then
+		say ""
+		say "Note: no AI key is stored yet. Helpers start and screens work; asking"
+		say "one something waits until a key is there:  sh setup.sh --key-file FILE"
 	fi
 	say ""
 	say "Run me again any time; every step checks before it changes anything."
