@@ -1,3 +1,13 @@
+![A sandboxed sway desktop: two foot terminals, titlebars and a bar reading "pelican sandbox"](demo.gif)
+
+What you are seeing (`demo.sh` echoes each command as it runs it):
+
+1. The empty desktop with the "pelican sandbox" bar: `flock-desktop reset desk1`.
+2. The first terminal opens and `echo "hello from a sandboxed agent"` appears: `flock-desktop run desk1 foot -T 'agent shell'`, then `type desk1 '...'` and `key desk1 Return`.
+3. A second terminal tiles in beside it: `flock-desktop run desk1 foot -T 'agent shell 2'`.
+4. The blue focus border and cursor jump between terminals, and the next keystrokes land in the clicked one: `flock-desktop click desk1 300 400`, then `click desk1 950 400`.
+5. `uname -a` and `ls -a /workspace` run in the right terminal: `flock-desktop type desk1 'uname -a'`, `key desk1 Return`. `shot desk1 demo.png` took the still.
+
 # Desktop: a GUI desktop in a Pelican sandbox
 
 `flock-desktop` runs a headless desktop (sway on the wlroots `headless`
@@ -60,10 +70,12 @@ Then `pelican config reload`.
 export PELICAN_DESKTOP_PROFILE=desktop     # the profile above
 contrib/desktop/flock-desktop up desk1     # spawn if needed, start sway
 contrib/desktop/flock-desktop run desk1 foot
-contrib/desktop/flock-desktop click desk1 400 300
+contrib/desktop/flock-desktop click desk1 400 300 [left|right]
+contrib/desktop/flock-desktop move desk1 400 300
 contrib/desktop/flock-desktop type desk1 'echo hello'
 contrib/desktop/flock-desktop key desk1 Return
-contrib/desktop/flock-desktop shot desk1 demo.png
+contrib/desktop/flock-desktop shot desk1 demo.png   # NAME OUT.png
+contrib/desktop/flock-desktop reset desk1   # destroy, then up
 contrib/desktop/flock-desktop watch desk1   # prints host:port for a VNC client
 contrib/desktop/flock-desktop down desk1    # destroy instance and workspace
 ```
@@ -71,7 +83,11 @@ contrib/desktop/flock-desktop down desk1    # destroy instance and workspace
 Environment: `PELICAN` (binary), `PELICAN_DESKTOP_IMAGE` (`desktop`),
 `PELICAN_DESKTOP_NETWORK` (`desktop`), `PELICAN_DESKTOP_PROFILE` (none),
 `PELICAN_DESKTOP_RUNTIME` (`/tmp/xdg`), `PELICAN_DESKTOP_VNC_PORT` (`5900`),
-`PELICAN_DESKTOP_CONF` (`sway.conf` next to the script).
+`PELICAN_DESKTOP_CONF` (`sway.conf` next to the script),
+`PELICAN_DESKTOP_FOOT_INI` (`foot.ini`), `PELICAN_DESKTOP_SWAYBAR`
+(`/usr/bin/swaybar`), `PELICAN_DESKTOP_STATUS_SH` (`status.sh`).
+
+Regenerate the gif with `contrib/desktop/demo.sh [NAME]` (ffmpeg or ImageMagick).
 
 ## How it works, and what bit
 
@@ -92,6 +108,9 @@ Environment: `PELICAN` (binary), `PELICAN_DESKTOP_IMAGE` (`desktop`),
   `wayvnc 127.0.0.1 5900` inside plus `pelican port NAME 5900 --private`,
   which prints the loopback address to point a VNC client at (owner uid only;
   a VNC client answers `RFB 003.008`).
-- `sway.conf` holds the 1280x800 `HEADLESS-1` output and nothing else: no bar,
-  no keybindings, Xwayland off. `focus_follows_mouse no` keeps the keyboard
+- `sway.conf` holds the 1280x800 `HEADLESS-1` output, titlebars and focus
+  colours, and a top bar whose `status_command` is `status.sh` (written into
+  the instance as `.flock-status`, with the name filled in). `foot.ini` sets
+  14pt DejaVu Sans Mono and is copied to `/workspace/.config/foot/`. No
+  keybindings, Xwayland off. `focus_follows_mouse no` keeps the keyboard
   focus stable while the cursor is moved with absolute commands.

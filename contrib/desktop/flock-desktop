@@ -6,7 +6,8 @@
 # and every subcommand is a thin wrapper over `pelican exec` and `pelican proc`:
 #
 #   flock-desktop up NAME           spawn NAME if needed, write sway.conf, start sway
-#   flock-desktop shot NAME OUT.png grim the screen and copy the PNG to the host
+#   flock-desktop reset NAME        destroy NAME if it exists, then up it
+#   flock-desktop shot NAME OUT.png grim the screen (with cursor) into OUT.png
 #   flock-desktop move NAME X Y     put the cursor at X,Y
 #   flock-desktop click NAME X Y [left|right]
 #   flock-desktop type NAME TEXT    type TEXT into the focused window
@@ -19,6 +20,11 @@
 # desktop) and PELICAN_DESKTOP_NETWORK (default desktop, which must have
 # unix_sockets = true: a Wayland compositor needs AF_UNIX). See README.md here
 # for building the image and the policy.
+#
+# `up` also brings the two files the demo needs into the instance: foot.ini
+# (a 14pt font) and a swaybar. The sway image carries no swaybar, so when the
+# instance has none, `up` copies the host's into the workspace and points
+# sway.conf's bar at it.
 set -eu
 
 PROG=flock-desktop
@@ -32,6 +38,17 @@ RUNTIME=${PELICAN_DESKTOP_RUNTIME:-/tmp/xdg}
 VNC_PORT=${PELICAN_DESKTOP_VNC_PORT:-5900}
 DISPLAY_NAME=${PELICAN_DESKTOP_DISPLAY:-wayland-1}
 CONF=${PELICAN_DESKTOP_CONF:-$(dirname "$0")/sway.conf}
+FOOT_INI=${PELICAN_DESKTOP_FOOT_INI:-$(dirname "$0")/foot.ini}
+STATUS_SH=${PELICAN_DESKTOP_STATUS_SH:-$(dirname "$0")/status.sh}
+# swaybar is not in the desktop image; `up` copies this host binary in when the
+# instance has none of its own.
+HOST_SWAYBAR=${PELICAN_DESKTOP_SWAYBAR:-/usr/bin/swaybar}
+# ...and no cursor theme either, so `up` copies this host theme in.
+HOST_CURSORS=${PELICAN_DESKTOP_CURSORS:-/usr/share/icons/Adwaita/cursors}
+CURSOR_THEME=${PELICAN_DESKTOP_CURSOR_THEME:-Adwaita}
+# In-instance XDG_CONFIG_HOME: foot.ini lives under it, and app processes are
+# started with it set.
+CONFIG_HOME=/workspace/.config
 # Optional [profiles.<name>]: set hibernate = false there, or the governor can
 # evict the desktop in the middle of a session whenever host memory pressure
 # passes instance.memory_pressure_max.
@@ -42,6 +59,7 @@ usage() {
 Usage: flock-desktop <command> [args]
 
   up NAME                 spawn NAME if missing, write sway.conf, start sway
+  reset NAME              destroy NAME if it exists, then up it
   shot NAME OUT.png       screenshot the desktop into OUT.png on this host
   move NAME X Y           move the cursor to X,Y
   click NAME X Y [btn]    click at X,Y (btn: left or right, default left)
@@ -54,7 +72,9 @@ Usage: flock-desktop <command> [args]
 Environment: PELICAN (binary, default pelican), PELICAN_DESKTOP_IMAGE
 (desktop), PELICAN_DESKTOP_NETWORK (desktop), PELICAN_DESKTOP_PROFILE (none),
 PELICAN_DESKTOP_RUNTIME (/tmp/xdg), PELICAN_DESKTOP_VNC_PORT (5900),
-PELICAN_DESKTOP_CONF (sway.conf next to this script).
+PELICAN_DESKTOP_CONF (sway.conf next to this script), PELICAN_DESKTOP_FOOT_INI
+(foot.ini next to this script), PELICAN_DESKTOP_SWAYBAR (/usr/bin/swaybar),
+PELICAN_DESKTOP_STATUS_SH (status.sh next to this script).
 EOF
 }
 
@@ -85,6 +105,22 @@ has_inst() {
 	$PELICAN list | awk 'NR > 1 { print $1 }' | grep -qx "$1"
 }
 
+# state_of NAME: the state column from `pelican list` (active, evicted,
+# hibernated), or empty if there is no such instance.
+state_of() {
+	$PELICAN list | awk -v n="$1" 'NR > 1 && $1 == n { print $2 }'
+}
+
+# ensure_active NAME: a governor-evicted or hibernated instance refuses even a
+# write, and only `resume` brings it back.
+ensure_active() {
+	_state=$(state_of "$1")
+	[ -n "$_state" ] || return 0
+	[ "$_state" = active ] && return 0
+	say "instance $1 is $_state; resuming it"
+	$PELICAN resume "$1" >/dev/null
+}
+
 has_proc() {
 	$PELICAN proc ls "$1" | awk 'NR > 1 { print $1 }' | grep -qx "$2"
 }
@@ -107,22 +143,68 @@ need_inst() {
 
 cmd_up() {
 	name=$1
+	# The name is substituted into the bar's status line, so keep it to shell-
+	# and sed-safe characters.
+	case $name in
+	'' | *[!A-Za-z0-9._-]*) die "up: '$name' is not an instance name" ;;
+	esac
 	[ -f "$CONF" ] || die "no sway config at $CONF (set PELICAN_DESKTOP_CONF)"
+	[ -f "$FOOT_INI" ] || die "no foot config at $FOOT_INI (set PELICAN_DESKTOP_FOOT_INI)"
+	[ -f "$STATUS_SH" ] || die "no bar status script at $STATUS_SH (set PELICAN_DESKTOP_STATUS_SH)"
 	if has_inst "$name"; then
 		say "instance $name exists; reusing it"
+		ensure_active "$name"
 	else
 		say "spawning $name (image $IMAGE, network $NETWORK${PROFILE:+, profile $PROFILE})"
 		$PELICAN spawn "$name" --image "$IMAGE" --network "$NETWORK" \
 			${PROFILE:+--profile "$PROFILE"} -- sleep infinity >/dev/null ||
 			die "spawn failed; is image '$IMAGE' built and network '$NETWORK' in pelican.toml?"
 	fi
-	$PELICAN write "$name" sway.conf <"$CONF" >/dev/null
-	in_inst "$name" "mkdir -p $RUNTIME && chmod 700 $RUNTIME" >/dev/null
+	in_inst "$name" "mkdir -p $CONFIG_HOME/foot $RUNTIME && chmod 700 $RUNTIME" >/dev/null
+	# The terminal font is a foot setting, not a sway one: it reaches foot
+	# through XDG_CONFIG_HOME, which `run` exports for every app it starts.
+	$PELICAN write "$name" .config/foot/foot.ini <"$FOOT_INI" >/dev/null
+	# swaybar is not in the desktop image. Prefer the image's own, then a copy
+	# already in the workspace, then copy this host's in: `swaybar` is a thin
+	# front end on the sway IPC socket, so the host build drives the sandboxed
+	# compositor fine.
+	if in_inst "$name" "test -x /usr/bin/swaybar" >/dev/null 2>&1; then
+		swaybar=/usr/bin/swaybar
+	elif in_inst "$name" "test -x /workspace/.flock-bin/swaybar" >/dev/null 2>&1; then
+		swaybar=/workspace/.flock-bin/swaybar
+	else
+		[ -x "$HOST_SWAYBAR" ] ||
+			die "no swaybar in $name and none at $HOST_SWAYBAR (set PELICAN_DESKTOP_SWAYBAR)"
+		$PELICAN write "$name" .flock-bin/swaybar <"$HOST_SWAYBAR" >/dev/null
+		in_inst "$name" "chmod +x /workspace/.flock-bin/swaybar" >/dev/null
+		swaybar=/workspace/.flock-bin/swaybar
+		say "copied host swaybar into $name"
+	fi
+	# No cursor theme in the image means wlroots has no pointer image to draw,
+	# and `grim -c` captures an empty frame. Copy the host's Adwaita cursors in
+	# as one tarball (59 files, all symlinks resolved) and point wlroots there.
+	if [ -d "$HOST_CURSORS" ] &&
+		! in_inst "$name" "test -f /workspace/.icons/Adwaita/cursors/left_ptr" >/dev/null 2>&1; then
+		in_inst "$name" "mkdir -p /workspace/.icons/Adwaita" >/dev/null
+		tar -chf - -C "$HOST_CURSORS" . |
+			$PELICAN write "$name" .icons/Adwaita/cursors.tar >/dev/null
+		in_inst "$name" "cd /workspace/.icons/Adwaita &&
+			mkdir -p cursors && cd cursors && tar xf ../cursors.tar && rm ../cursors.tar" >/dev/null
+		say "copied host cursor theme into $name"
+	fi
+	sed -e "s|@SWAYBAR@|$swaybar|g" "$CONF" |
+		$PELICAN write "$name" sway.conf >/dev/null
+	# The bar's status line: a script, with the instance name filled in, because
+	# sway hands a status_command to /bin/sh with its quotes stripped.
+	sed -e "s|@NAME@|$name|g" "$STATUS_SH" |
+		$PELICAN write "$name" .flock-status >/dev/null
+	in_inst "$name" "chmod +x /workspace/.flock-status" >/dev/null
 	if has_proc "$name" sway; then
-		say "sway already running"
+		say "sway already running; reloading its config"
+		in_inst "$name" "/usr/bin/swaymsg reload" >/dev/null
 	else
 		$PELICAN proc start "$name" sway --restart never \
-			--env "XDG_RUNTIME_DIR=$RUNTIME,WLR_BACKENDS=headless,WLR_RENDERER=pixman,WLR_LIBINPUT_NO_DEVICES=1,XDG_SESSION_TYPE=wayland" \
+			--env "XDG_RUNTIME_DIR=$RUNTIME,XDG_CONFIG_HOME=$CONFIG_HOME,XCURSOR_PATH=/workspace/.icons,XCURSOR_THEME=$CURSOR_THEME,XCURSOR_SIZE=24,WLR_BACKENDS=headless,WLR_RENDERER=pixman,WLR_NO_HARDWARE_CURSORS=1,WLR_LIBINPUT_NO_DEVICES=1,XDG_SESSION_TYPE=wayland" \
 			-- /usr/bin/sway -c /workspace/sway.conf >/dev/null
 	fi
 	i=0
@@ -138,11 +220,25 @@ cmd_up() {
 	die "sway did not come up on $name (see pelican proc attach $name sway)"
 }
 
+# reset NAME: a fresh desktop. Windows from an earlier session would otherwise
+# still be tiled into the first frame, and the workspace's own files go with
+# it, so do not run this while you care about either.
+cmd_reset() {
+	name=$1
+	if has_inst "$name"; then
+		$PELICAN destroy "$name" >/dev/null
+		say "destroyed $name"
+	fi
+	cmd_up "$name"
+}
+
 cmd_shot() {
 	name=$1
 	out=$2
 	need_inst "$name"
-	in_inst "$name" "/usr/bin/grim /tmp/flock-shot.png" >/dev/null
+	# -c puts the pointer in the frame: a click that moves the focus is only
+	# evidence if the cursor it came from is visible.
+	in_inst "$name" "/usr/bin/grim -c /tmp/flock-shot.png" >/dev/null
 	in_inst "$name" "cp /tmp/flock-shot.png /workspace/.flock-shot.png" >/dev/null
 	$PELICAN read "$name" .flock-shot.png >"$out"
 	say "wrote $out"
@@ -206,7 +302,7 @@ cmd_run() {
 	done
 	proc="app-$(basename "$1" | sed 's/[^A-Za-z0-9]/_/g')-$(date +%s)"
 	$PELICAN exec "$name" --detach --name "$proc" -- /bin/sh -c \
-		"export XDG_RUNTIME_DIR=$RUNTIME WAYLAND_DISPLAY=$DISPLAY_NAME LC_ALL=C.UTF-8 LANG=C.UTF-8; exec$line" >/dev/null
+		"export XDG_RUNTIME_DIR=$RUNTIME XDG_CONFIG_HOME=$CONFIG_HOME WAYLAND_DISPLAY=$DISPLAY_NAME LC_ALL=C.UTF-8 LANG=C.UTF-8; exec$line" >/dev/null
 	say "started $proc on $name"
 }
 
@@ -244,6 +340,7 @@ cmd=$1
 shift
 case $cmd in
 up) [ $# -eq 1 ] || die "up takes one name"; cmd_up "$1" ;;
+reset) [ $# -eq 1 ] || die "reset takes one name"; cmd_reset "$1" ;;
 shot) [ $# -eq 2 ] || die "shot takes a name and an output path"; cmd_shot "$1" "$2" ;;
 move) [ $# -eq 3 ] || die "move takes a name, X and Y"; cmd_move "$1" "$2" "$3" ;;
 click) [ $# -ge 3 ] && [ $# -le 4 ] || die "click takes a name, X, Y and an optional button"; cmd_click "$@" ;;
