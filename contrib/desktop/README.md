@@ -105,9 +105,14 @@ Regenerate the gif with `contrib/desktop/demo.sh [NAME]` (ffmpeg or ImageMagick)
   the startup delay matter: a fresh virtual keyboard drops its first keystroke
   without them.
 - `key` is `wtype -k`, `run` is `pelican exec --detach`, and `watch` starts
-  `wayvnc 127.0.0.1 5900` inside plus `pelican port NAME 5900 --private`,
-  which prints the loopback address to point a VNC client at (owner uid only;
-  a VNC client answers `RFB 003.008`).
+  `wayvnc 127.0.0.1 5900` inside, `pelican port NAME 5900 --auth token`, and a
+  small python3-stdlib relay on host `127.0.0.1:5900` (`PELICAN_DESKTOP_VIEW_PORT`)
+  that sends the token as the first line of each connection, so a plain VNC
+  client (or an `ssh -L 5900:127.0.0.1:5900 USER@HOST` tunnel) just works and
+  answers `RFB 003.008`. The token never reaches argv or the output. Any local
+  user can reach the relay port; the sshd side limits a laptop to that one port
+  with `PermitOpen 127.0.0.1:5900` (see flock SETUP). One relay per view port;
+  `watch` replaces it. It dies with the host or `kill $(cat /tmp/flock-desktop-relay-UID-5900.pid)`.
 - `sway.conf` holds the 1280x800 `HEADLESS-1` output, titlebars and focus
   colours, and a top bar whose `status_command` is `status.sh` (written into
   the instance as `.flock-status`, with the name filled in). `foot.ini` sets

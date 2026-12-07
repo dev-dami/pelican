@@ -13,7 +13,7 @@
 #   flock-desktop type NAME TEXT    type TEXT into the focused window
 #   flock-desktop key NAME KEY      press one wtype key name (e.g. Return, Tab)
 #   flock-desktop run NAME CMD...   launch an app on the desktop (detached)
-#   flock-desktop watch NAME        start wayvnc + a private port forward
+#   flock-desktop watch NAME        start wayvnc + a token forward + host relay
 #   flock-desktop down NAME         destroy the instance and its workspace
 #
 # The image and the network policy come from PELICAN_DESKTOP_IMAGE (default
@@ -36,6 +36,7 @@ IMAGE=${PELICAN_DESKTOP_IMAGE:-desktop}
 NETWORK=${PELICAN_DESKTOP_NETWORK:-desktop}
 RUNTIME=${PELICAN_DESKTOP_RUNTIME:-/tmp/xdg}
 VNC_PORT=${PELICAN_DESKTOP_VNC_PORT:-5900}
+VIEW_PORT=${PELICAN_DESKTOP_VIEW_PORT:-5900}
 DISPLAY_NAME=${PELICAN_DESKTOP_DISPLAY:-wayland-1}
 CONF=${PELICAN_DESKTOP_CONF:-$(dirname "$0")/sway.conf}
 FOOT_INI=${PELICAN_DESKTOP_FOOT_INI:-$(dirname "$0")/foot.ini}
@@ -66,12 +67,13 @@ Usage: flock-desktop <command> [args]
   type NAME TEXT          type TEXT into the focused window
   key NAME KEY            press one key by name (wtype -k, e.g. Return, Tab)
   run NAME CMD...         launch CMD on the desktop (detached process)
-  watch NAME              start wayvnc and a private forward; print the address
+  watch NAME              start wayvnc, a token forward and a loopback relay
   down NAME               destroy the instance and its workspace
 
 Environment: PELICAN (binary, default pelican), PELICAN_DESKTOP_IMAGE
 (desktop), PELICAN_DESKTOP_NETWORK (desktop), PELICAN_DESKTOP_PROFILE (none),
 PELICAN_DESKTOP_RUNTIME (/tmp/xdg), PELICAN_DESKTOP_VNC_PORT (5900),
+PELICAN_DESKTOP_VIEW_PORT (5900, host loopback port of the relay),
 PELICAN_DESKTOP_CONF (sway.conf next to this script), PELICAN_DESKTOP_FOOT_INI
 (foot.ini next to this script), PELICAN_DESKTOP_SWAYBAR (/usr/bin/swaybar),
 PELICAN_DESKTOP_STATUS_SH (status.sh next to this script).
@@ -306,6 +308,46 @@ cmd_run() {
 	say "started $proc on $name"
 }
 
+# The relay: a loopback-only listener on the host that prepends the forward's
+# token to every new connection and pipes bytes both ways. A VNC client cannot
+# send a token line, and an SSH -L tunnel is not the owner's uid, so this is
+# the one hop that bridges them. Python 3 stdlib only (no socat on the box).
+# The token comes in through FD_RELAY_TOKEN, never argv.
+RELAY_PY='
+import os, socket, sys, threading
+lport, taddr = int(sys.argv[1]), sys.argv[2]
+th, tp = taddr.rsplit(":", 1)
+tok = os.environ.pop("FD_RELAY_TOKEN").encode() + b"\n"
+ls = socket.socket()
+ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ls.bind(("127.0.0.1", lport))
+ls.listen(8)
+def pump(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d:
+                break
+            b.sendall(d)
+    except OSError:
+        pass
+    for s in (a, b):
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+def serve(c):
+    try:
+        u = socket.create_connection((th, int(tp)), 5)
+        u.sendall(tok)
+    except OSError:
+        c.close(); return
+    threading.Thread(target=pump, args=(u, c), daemon=True).start()
+    pump(c, u)
+    c.close(); u.close()
+while True:
+    c, _ = ls.accept()
+    threading.Thread(target=serve, args=(c,), daemon=True).start()
+'
+
 cmd_watch() {
 	name=$1
 	need_inst "$name"
@@ -316,13 +358,34 @@ cmd_watch() {
 			"export XDG_RUNTIME_DIR=$RUNTIME WAYLAND_DISPLAY=$DISPLAY_NAME; exec /usr/bin/wayvnc 127.0.0.1 $VNC_PORT" >/dev/null
 		sleep 1
 	fi
-	out=$($PELICAN port "$name" "$VNC_PORT" --private)
-	say "$out"
-	addr=$(printf '%s\n' "$out" | sed -n 's/.* -> \([^ ]*\) (private).*/\1/p')
-	[ -n "$addr" ] || die "cannot read the forwarded address from: $out"
-	host=${addr%:*}
-	port=${addr##*:}
-	printf 'VNC: connect a client to %s port %s (loopback, owner uid only)\n' "$host" "$port"
+	command -v python3 >/dev/null 2>&1 || die "watch needs python3 on this host for the relay"
+	out=$($PELICAN port "$name" "$VNC_PORT" --auth token)
+	addr=$(printf '%s\n' "$out" | sed -n 's/.* -> \([^ ]*\) (token).*/\1/p' | sed -n '1p')
+	token=$(printf '%s\n' "$out" | sed -n 's/^token: \([0-9a-f]\{64\}\)$/\1/p' | sed -n '1p')
+	[ -n "$addr" ] && [ -n "$token" ] || die "cannot read the forward address and token from pelican port"
+	# One relay per view port: replace ours if it is already running.
+	pidf=${TMPDIR:-/tmp}/flock-desktop-relay-$(id -u)-$VIEW_PORT.pid
+	if [ -f "$pidf" ]; then
+		old=$(cat "$pidf" 2>/dev/null || true)
+		if [ -n "$old" ] && tr '\0' ' ' <"/proc/$old/cmdline" 2>/dev/null | grep -q 'flock-desktop-relay'; then
+			kill "$old" 2>/dev/null || true
+			sleep 0.3
+		fi
+		rm -f "$pidf"
+	fi
+	FD_RELAY_TOKEN=$token setsid python3 -I -c "$RELAY_PY" "$VIEW_PORT" "$addr" flock-desktop-relay \
+		</dev/null >/dev/null 2>&1 &
+	echo $! >"$pidf"
+	i=0
+	while [ $i -lt 20 ]; do
+		python3 -I -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' "$VIEW_PORT" 2>/dev/null && break
+		i=$((i + 1))
+		sleep 0.25
+	done
+	[ $i -lt 20 ] || die "relay did not come up on 127.0.0.1:$VIEW_PORT (port busy?)"
+	say "relay up on 127.0.0.1:$VIEW_PORT -> $name (token held by the relay, not shown)"
+	printf 'VNC: connect a client to 127.0.0.1 port %s (loopback; from a laptop: ssh -L %s:127.0.0.1:%s USER@HOST)\n' \
+		"$VIEW_PORT" "$VIEW_PORT" "$VIEW_PORT"
 }
 
 cmd_down() {
