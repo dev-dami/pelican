@@ -1,0 +1,174 @@
+//! Tools the loop can call. Shell and file tools go through the Sandbox;
+//! computer-use tools call a host script (default `flock-desktop`).
+const std = @import("std");
+const rtp = @import("../rt/root.zig");
+const m = @import("model.zig");
+const sandbox_mod = @import("sandbox.zig");
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+
+/// Per-call context. `arena` is scratch owned by the loop; results may point
+/// into it (the loop copies them out).
+pub const ToolCtx = struct {
+    rt: *rtp.Runtime,
+    arena: Allocator,
+    sandbox: sandbox_mod.Sandbox,
+    desktop_bin: []const u8 = "flock-desktop",
+    desktop_name: ?[]const u8 = null,
+};
+
+pub const Output = struct {
+    text: []const u8 = "",
+    /// PNG, base64.
+    image: ?[]const u8 = null,
+    is_error: bool = false,
+};
+
+pub const Tool = struct {
+    def: m.ToolDef,
+    run: *const fn (ctx: *ToolCtx, input: Value) anyerror!Output,
+};
+
+pub const max_output = 30_000;
+
+fn clip(arena: Allocator, s: []const u8) ![]const u8 {
+    if (s.len <= max_output) return s;
+    return std.fmt.allocPrint(arena, "{s}\n[truncated {d} bytes]", .{ s[0..max_output], s.len - max_output });
+}
+
+fn strArg(input: Value, key: []const u8) ![]const u8 {
+    const o = m.getObj(input) orelse return error.BadToolInput;
+    return m.getStr(o, key) orelse error.BadToolInput;
+}
+
+fn intArg(input: Value, key: []const u8) !i64 {
+    const o = m.getObj(input) orelse return error.BadToolInput;
+    return m.getInt(o, key) orelse error.BadToolInput;
+}
+
+fn fmtResult(arena: Allocator, r: rtp.proc.Result) !Output {
+    var list: std.ArrayList(u8) = .empty;
+    try list.appendSlice(arena, r.stdout);
+    if (r.stderr.len > 0) {
+        if (list.items.len > 0 and list.items[list.items.len - 1] != '\n') try list.append(arena, '\n');
+        try list.appendSlice(arena, r.stderr);
+    }
+    if (r.code != 0) try list.print(arena, "\n[exit code {d}]", .{r.code});
+    return .{ .text = try clip(arena, list.items), .is_error = r.code != 0 };
+}
+
+// ------------------------------------------------------------------ sandbox
+
+fn shell(ctx: *ToolCtx, input: Value) anyerror!Output {
+    const cmd = try strArg(input, "command");
+    const r = try ctx.sandbox.exec(ctx.arena, &.{ "sh", "-c", cmd }, null);
+    return fmtResult(ctx.arena, r);
+}
+
+fn readFile(ctx: *ToolCtx, input: Value) anyerror!Output {
+    const path = try strArg(input, "path");
+    const r = try ctx.sandbox.exec(ctx.arena, &.{ "cat", "--", path }, null);
+    return fmtResult(ctx.arena, r);
+}
+
+fn writeFile(ctx: *ToolCtx, input: Value) anyerror!Output {
+    const path = try strArg(input, "path");
+    const content = try strArg(input, "content");
+    const r = try ctx.sandbox.exec(ctx.arena, &.{ "sh", "-c", "mkdir -p -- \"$(dirname -- \"$1\")\" && cat > \"$1\"", "sh", path }, content);
+    if (r.code != 0) return fmtResult(ctx.arena, r);
+    return .{ .text = try std.fmt.allocPrint(ctx.arena, "wrote {d} bytes to {s}", .{ content.len, path }) };
+}
+
+// ------------------------------------------------------------------ desktop
+
+fn desktop(ctx: *ToolCtx, args: []const []const u8, stdin: ?[]const u8) !rtp.proc.Result {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(ctx.arena, ctx.desktop_bin);
+    if (ctx.desktop_name) |n| {
+        try argv.append(ctx.arena, "--name");
+        try argv.append(ctx.arena, n);
+    }
+    try argv.appendSlice(ctx.arena, args);
+    return rtp.proc.exec(ctx.rt, ctx.arena, argv.items, .{ .stdin = stdin, .timeout_ns = 60 * std.time.ns_per_s });
+}
+
+fn screenshot(ctx: *ToolCtx, input: Value) anyerror!Output {
+    _ = input;
+    const r = try desktop(ctx, &.{"screenshot"}, null);
+    if (r.code != 0) return fmtResult(ctx.arena, r);
+    const enc = std.base64.standard.Encoder;
+    const buf = try ctx.arena.alloc(u8, enc.calcSize(r.stdout.len));
+    return .{ .text = "screenshot", .image = enc.encode(buf, r.stdout) };
+}
+
+fn click(ctx: *ToolCtx, input: Value) anyerror!Output {
+    const x = try std.fmt.allocPrint(ctx.arena, "{d}", .{try intArg(input, "x")});
+    const y = try std.fmt.allocPrint(ctx.arena, "{d}", .{try intArg(input, "y")});
+    const button = (if (m.getObj(input)) |o| m.getStr(o, "button") else null) orelse "left";
+    return fmtResult(ctx.arena, try desktop(ctx, &.{ "click", x, y, button }, null));
+}
+
+fn move(ctx: *ToolCtx, input: Value) anyerror!Output {
+    const x = try std.fmt.allocPrint(ctx.arena, "{d}", .{try intArg(input, "x")});
+    const y = try std.fmt.allocPrint(ctx.arena, "{d}", .{try intArg(input, "y")});
+    return fmtResult(ctx.arena, try desktop(ctx, &.{ "move", x, y }, null));
+}
+
+fn typeText(ctx: *ToolCtx, input: Value) anyerror!Output {
+    // Text goes over stdin so it never shows up in argv.
+    return fmtResult(ctx.arena, try desktop(ctx, &.{"type"}, try strArg(input, "text")));
+}
+
+fn pressKey(ctx: *ToolCtx, input: Value) anyerror!Output {
+    return fmtResult(ctx.arena, try desktop(ctx, &.{ "key", try strArg(input, "key") }, null));
+}
+
+// ----------------------------------------------------------------- registry
+
+pub const shell_tool: Tool = .{ .def = .{
+    .name = "shell",
+    .description = "Run a shell command (sh -c) in the sandbox. Returns stdout, stderr and a non-zero exit code.",
+    .input_schema_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}",
+}, .run = shell };
+
+pub const read_file_tool: Tool = .{ .def = .{
+    .name = "read_file",
+    .description = "Read a file in the sandbox.",
+    .input_schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+}, .run = readFile };
+
+pub const write_file_tool: Tool = .{ .def = .{
+    .name = "write_file",
+    .description = "Write (create or overwrite) a file in the sandbox; parent directories are created.",
+    .input_schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}",
+}, .run = writeFile };
+
+pub const builtin = [_]Tool{ shell_tool, read_file_tool, write_file_tool };
+
+pub const computer = [_]Tool{
+    .{ .def = .{
+        .name = "screenshot",
+        .description = "Take a screenshot of the desktop.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{}}",
+    }, .run = screenshot },
+    .{ .def = .{
+        .name = "click",
+        .description = "Click at screen coordinates.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]}},\"required\":[\"x\",\"y\"]}",
+    }, .run = click },
+    .{ .def = .{
+        .name = "move",
+        .description = "Move the pointer to screen coordinates.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}},\"required\":[\"x\",\"y\"]}",
+    }, .run = move },
+    .{ .def = .{
+        .name = "type_text",
+        .description = "Type text on the keyboard.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}",
+    }, .run = typeText },
+    .{ .def = .{
+        .name = "key",
+        .description = "Press a key or chord, e.g. Return, ctrl+c.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}",
+    }, .run = pressKey },
+};

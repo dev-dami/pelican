@@ -40,7 +40,7 @@ pub fn build(b: *std.Build) void {
 
     // flock: single-threaded fiber runtime (tests + demo). Independent of pelican.
     const flock_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/flock/rt/root.zig"),
+        .root_source_file = b.path("src/flock/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = false,
