@@ -68,6 +68,7 @@ const RunOpts = struct {
     model: []const u8 = "mock",
     sandbox: ?[]const u8 = null,
     desktop: ?[]const u8 = null,
+    script: ?[]const u8 = null,
     task: []const u8 = "",
 };
 
@@ -99,7 +100,12 @@ fn runInner(job: *RunJob) !void {
     const model_override = try agent.util.getenv(gpa, "FLOCK_MODEL");
     var mdl: agent.model.Model = undefined;
     if (std.mem.eql(u8, o.model, "mock")) {
-        mk = .{ .gpa = gpa, .script = &mock_script };
+        var script: []const agent.model.Response = &mock_script;
+        if (o.script) |path| {
+            const text = (try agent.util.readFile(gpa, path, 1024 * 1024)) orelse fail("no script file {s}\n", .{path});
+            script = agent.mock.parseScript(gpa, text) catch |e| fail("bad script {s}: {s}\n", .{ path, @errorName(e) });
+        }
+        mk = .{ .gpa = gpa, .script = script };
         mdl = mk.model();
     } else if (std.mem.eql(u8, o.model, "anthropic")) {
         const home = (try agent.util.getenv(gpa, "HOME")) orelse "";
@@ -145,15 +151,15 @@ fn run(gpa: std.mem.Allocator, argv: []const []const u8) !void {
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const a = argv[i];
-        if (std.mem.eql(u8, a, "--model") or std.mem.eql(u8, a, "--sandbox") or std.mem.eql(u8, a, "--desktop")) {
+        if (std.mem.eql(u8, a, "--model") or std.mem.eql(u8, a, "--sandbox") or std.mem.eql(u8, a, "--desktop") or std.mem.eql(u8, a, "--script")) {
             i += 1;
             if (i >= argv.len) fail("{s} needs a value\n", .{a});
-            if (std.mem.eql(u8, a, "--model")) o.model = argv[i] else if (std.mem.eql(u8, a, "--sandbox")) o.sandbox = argv[i] else o.desktop = argv[i];
+            if (std.mem.eql(u8, a, "--model")) o.model = argv[i] else if (std.mem.eql(u8, a, "--sandbox")) o.sandbox = argv[i] else if (std.mem.eql(u8, a, "--desktop")) o.desktop = argv[i] else o.script = argv[i];
         } else if (o.task.len == 0) {
             o.task = a;
         } else fail("unexpected argument {s}\n", .{a});
     }
-    if (o.task.len == 0) fail("usage: flock run --model mock|anthropic|deepseek [--sandbox NAME] [--desktop NAME] TASK\n", .{});
+    if (o.task.len == 0) fail("usage: flock run --model mock|anthropic|deepseek [--sandbox NAME] [--desktop NAME] [--script FILE] TASK\n", .{});
     var rt = try rtp.Runtime.init(gpa, .{ .stack_size = 1024 * 1024 });
     defer rt.deinit();
     var job: RunJob = .{ .rt = &rt, .gpa = gpa, .opts = o };

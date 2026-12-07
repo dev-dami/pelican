@@ -4,6 +4,7 @@ const std = @import("std");
 const rtp = @import("../rt/root.zig");
 const m = @import("model.zig");
 const sandbox_mod = @import("sandbox.zig");
+const util = @import("util.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 
@@ -81,46 +82,80 @@ fn writeFile(ctx: *ToolCtx, input: Value) anyerror!Output {
 
 // ------------------------------------------------------------------ desktop
 
-fn desktop(ctx: *ToolCtx, args: []const []const u8, stdin: ?[]const u8) !rtp.proc.Result {
+pub const screen_w = 1280;
+pub const screen_h = 800;
+
+/// Run `flock-desktop VERB NAME ARGS...` on the host. Always argv, never a shell.
+fn desktop(ctx: *ToolCtx, verb: []const u8, args: []const []const u8) !rtp.proc.Result {
+    const name = ctx.desktop_name orelse return error.NoDesktop;
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(ctx.arena, ctx.desktop_bin);
-    if (ctx.desktop_name) |n| {
-        try argv.append(ctx.arena, "--name");
-        try argv.append(ctx.arena, n);
-    }
+    try argv.append(ctx.arena, verb);
+    try argv.append(ctx.arena, name);
     try argv.appendSlice(ctx.arena, args);
-    return rtp.proc.exec(ctx.rt, ctx.arena, argv.items, .{ .stdin = stdin, .timeout_ns = 60 * std.time.ns_per_s });
+    return rtp.proc.exec(ctx.rt, ctx.arena, argv.items, .{ .timeout_ns = 60 * std.time.ns_per_s });
+}
+
+var shot_counter = std.atomic.Value(u32).init(0);
+
+fn unlinkPath(arena: Allocator, p: []const u8) void {
+    const z = arena.dupeZ(u8, p) catch return;
+    _ = std.os.linux.unlink(z.ptr);
 }
 
 fn screenshot(ctx: *ToolCtx, input: Value) anyerror!Output {
     _ = input;
-    const r = try desktop(ctx, &.{"screenshot"}, null);
+    const tmp = try std.fmt.allocPrint(ctx.arena, "/tmp/flock-shot-{d}-{d}-{d}.png", .{
+        std.os.linux.getpid(), rtp.nowNs(), shot_counter.fetchAdd(1, .monotonic),
+    });
+    defer unlinkPath(ctx.arena, tmp);
+    const r = try desktop(ctx, "shot", &.{tmp});
     if (r.code != 0) return fmtResult(ctx.arena, r);
+    const png = (try util.readFile(ctx.arena, tmp, 32 * 1024 * 1024)) orelse return .{ .text = "screenshot file missing", .is_error = true };
     const enc = std.base64.standard.Encoder;
-    const buf = try ctx.arena.alloc(u8, enc.calcSize(r.stdout.len));
-    return .{ .text = "screenshot", .image = enc.encode(buf, r.stdout) };
+    const buf = try ctx.arena.alloc(u8, enc.calcSize(png.len));
+    return .{ .text = "screenshot", .image = enc.encode(buf, png) };
+}
+
+/// A coordinate in 0..limit-1, or a tool error the model can read.
+fn coord(ctx: *ToolCtx, input: Value, key: []const u8, limit: i64) !union(enum) { ok: []const u8, bad: Output } {
+    const v = try intArg(input, key);
+    if (v < 0 or v >= limit) return .{ .bad = .{
+        .text = try std.fmt.allocPrint(ctx.arena, "{s}={d} is outside the {d}x{d} screen", .{ key, v, screen_w, screen_h }),
+        .is_error = true,
+    } };
+    return .{ .ok = try std.fmt.allocPrint(ctx.arena, "{d}", .{v}) };
 }
 
 fn click(ctx: *ToolCtx, input: Value) anyerror!Output {
-    const x = try std.fmt.allocPrint(ctx.arena, "{d}", .{try intArg(input, "x")});
-    const y = try std.fmt.allocPrint(ctx.arena, "{d}", .{try intArg(input, "y")});
+    const x = switch (try coord(ctx, input, "x", screen_w)) { .ok => |s| s, .bad => |o| return o };
+    const y = switch (try coord(ctx, input, "y", screen_h)) { .ok => |s| s, .bad => |o| return o };
     const button = (if (m.getObj(input)) |o| m.getStr(o, "button") else null) orelse "left";
-    return fmtResult(ctx.arena, try desktop(ctx, &.{ "click", x, y, button }, null));
+    return fmtResult(ctx.arena, try desktop(ctx, "click", &.{ x, y, button }));
 }
 
 fn move(ctx: *ToolCtx, input: Value) anyerror!Output {
-    const x = try std.fmt.allocPrint(ctx.arena, "{d}", .{try intArg(input, "x")});
-    const y = try std.fmt.allocPrint(ctx.arena, "{d}", .{try intArg(input, "y")});
-    return fmtResult(ctx.arena, try desktop(ctx, &.{ "move", x, y }, null));
+    const x = switch (try coord(ctx, input, "x", screen_w)) { .ok => |s| s, .bad => |o| return o };
+    const y = switch (try coord(ctx, input, "y", screen_h)) { .ok => |s| s, .bad => |o| return o };
+    return fmtResult(ctx.arena, try desktop(ctx, "move", &.{ x, y }));
 }
 
 fn typeText(ctx: *ToolCtx, input: Value) anyerror!Output {
-    // Text goes over stdin so it never shows up in argv.
-    return fmtResult(ctx.arena, try desktop(ctx, &.{"type"}, try strArg(input, "text")));
+    return fmtResult(ctx.arena, try desktop(ctx, "type", &.{try strArg(input, "text")}));
 }
 
 fn pressKey(ctx: *ToolCtx, input: Value) anyerror!Output {
-    return fmtResult(ctx.arena, try desktop(ctx, &.{ "key", try strArg(input, "key") }, null));
+    return fmtResult(ctx.arena, try desktop(ctx, "key", &.{try strArg(input, "key")}));
+}
+
+fn openApp(ctx: *ToolCtx, input: Value) anyerror!Output {
+    const cmd = try strArg(input, "command");
+    // Split on whitespace into argv; the launcher quotes each word itself.
+    var args: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, cmd, " \t\r\n");
+    while (it.next()) |w| try args.append(ctx.arena, w);
+    if (args.items.len == 0) return error.BadToolInput;
+    return fmtResult(ctx.arena, try desktop(ctx, "run", args.items));
 }
 
 // ----------------------------------------------------------------- registry
@@ -153,8 +188,8 @@ pub const computer = [_]Tool{
     }, .run = screenshot },
     .{ .def = .{
         .name = "click",
-        .description = "Click at screen coordinates.",
-        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]}},\"required\":[\"x\",\"y\"]}",
+        .description = "Click at screen coordinates (1280x800).",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\"]}},\"required\":[\"x\",\"y\"]}",
     }, .run = click },
     .{ .def = .{
         .name = "move",
@@ -163,12 +198,17 @@ pub const computer = [_]Tool{
     }, .run = move },
     .{ .def = .{
         .name = "type_text",
-        .description = "Type text on the keyboard.",
+        .description = "Type text into the focused window. The text is typed literally.",
         .input_schema_json = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}",
     }, .run = typeText },
     .{ .def = .{
         .name = "key",
-        .description = "Press a key or chord, e.g. Return, ctrl+c.",
+        .description = "Press one key by name, e.g. Return, Tab, Escape.",
         .input_schema_json = "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}",
     }, .run = pressKey },
+    .{ .def = .{
+        .name = "open_app",
+        .description = "Launch a program on the desktop (detached), e.g. foot for a terminal. Whitespace-separated words become argv.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}",
+    }, .run = openApp },
 };

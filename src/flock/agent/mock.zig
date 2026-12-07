@@ -43,3 +43,35 @@ pub const Mock = struct {
         return self.repeat orelse error.ScriptExhausted;
     }
 };
+
+/// Parse a script file: a JSON list of responses. Each element is
+/// `{"text": "...", "tools": [{"name": "shell", "input": {...}}]}`; both keys
+/// are optional. An element with tools stops with tool_use, one without ends
+/// the turn. Everything is allocated from `arena`.
+pub fn parseScript(arena: Allocator, json_text: []const u8) ![]m.Response {
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_text, .{});
+    if (root != .array) return error.BadScript;
+    const out = try arena.alloc(m.Response, root.array.items.len);
+    for (root.array.items, out, 0..) |item, *r, i| {
+        const o = m.getObj(item) orelse return error.BadScript;
+        var blocks: std.ArrayList(m.Block) = .empty;
+        if (m.getStr(o, "text")) |t| try blocks.append(arena, .{ .text = t });
+        var uses: usize = 0;
+        if (o.get("tools")) |tv| {
+            if (tv != .array) return error.BadScript;
+            for (tv.array.items, 0..) |tu, j| {
+                const to = m.getObj(tu) orelse return error.BadScript;
+                const name = m.getStr(to, "name") orelse return error.BadScript;
+                const input = to.get("input") orelse std.json.Value{ .object = .empty };
+                try blocks.append(arena, .{ .tool_use = .{
+                    .id = try std.fmt.allocPrint(arena, "s{d}_{d}", .{ i, j }),
+                    .name = name,
+                    .input_json = try std.json.Stringify.valueAlloc(arena, input, .{}),
+                } });
+                uses += 1;
+            }
+        }
+        r.* = .{ .blocks = try blocks.toOwnedSlice(arena), .stop_reason = if (uses > 0) .tool_use else .end_turn };
+    }
+    return out;
+}

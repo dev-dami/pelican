@@ -114,3 +114,15 @@ Regenerate the gif with `contrib/desktop/demo.sh [NAME]` (ffmpeg or ImageMagick)
   14pt DejaVu Sans Mono and is copied to `/workspace/.config/foot/`. No
   keybindings, Xwayland off. `focus_follows_mouse no` keeps the keyboard
   focus stable while the cursor is moved with absolute commands.
+
+## Agent loop end to end
+
+`flock run` can drive this desktop with a scripted mock model (no API key):
+
+    flock run --model mock --sandbox desk1 --desktop desk1 \
+        --script contrib/desktop/e2e-script.json "demo"
+
+The script opens foot, types `echo flock-e2e-ok > /workspace/e2e.txt`, presses
+Return, takes screenshots and reads the file back. `FLOCK_E2E=1 zig build
+test-flock` runs the same script as a test against `desk1`; `e2e.png` is its
+final frame.

@@ -291,3 +291,92 @@ test "neutral message json round trips" {
     const j2 = try model.messagesToJson(a, back);
     try std.testing.expectEqualStrings(j, j2);
 }
+
+test "computer-use tools reject coordinates off the 1280x800 screen" {
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            const script = [_]model.Response{
+                .{ .blocks = &.{.{ .tool_use = .{ .id = "c1", .name = "click", .input_json = "{\"x\":1280,\"y\":10}" } }}, .stop_reason = .tool_use },
+                .{ .blocks = &.{.{ .text = "done" }} },
+            };
+            var mk: mock.Mock = .{ .gpa = gpa, .script = &script };
+            defer mk.deinit();
+            var local: sandbox.Local = .{ .rt = rt };
+            const out = try loop.runAgent(rt, gpa, .{ .model = mk.model(), .sandbox = local.sandbox(), .tools = &tools.computer, .task = "x", .desktop_name = "nope" });
+            defer out.deinit(gpa);
+            try std.testing.expect(std.mem.indexOf(u8, mk.requests.items[1], "outside the 1280x800 screen") != null);
+        }
+    }.f);
+}
+
+test "mock script file parses" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const r = try mock.parseScript(arena.allocator(), "[{\"tools\":[{\"name\":\"shell\",\"input\":{\"command\":\"ls\"}}]},{\"text\":\"fin\"}]");
+    try std.testing.expectEqual(@as(usize, 2), r.len);
+    try std.testing.expectEqual(model.StopReason.tool_use, r[0].stop_reason);
+    try std.testing.expectEqualStrings("{\"command\":\"ls\"}", r[0].blocks[0].tool_use.input_json);
+    try std.testing.expectEqualStrings("fin", r[1].blocks[0].text);
+}
+
+/// Every `"image":"<b64>"` in a request's neutral JSON, decoded.
+fn decodeImages(arena: std.mem.Allocator, json: []const u8) ![][]u8 {
+    var list: std.ArrayList([]u8) = .empty;
+    const key = "\"image\":\"";
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, json, pos, key)) |i| {
+        const start = i + key.len;
+        const end = std.mem.indexOfScalarPos(u8, json, start, '"') orelse return error.BadJson;
+        const dec = std.base64.standard.Decoder;
+        const buf = try arena.alloc(u8, try dec.calcSizeForSlice(json[start..end]));
+        try dec.decode(buf, json[start..end]);
+        try list.append(arena, buf);
+        pos = end;
+    }
+    return list.items;
+}
+
+test "e2e: scripted agent drives a real foot terminal on desk1" {
+    const flag = try @import("util.zig").getenv(gpa, "FLOCK_E2E");
+    defer if (flag) |f| gpa.free(f);
+    if (flag == null or !std.mem.eql(u8, flag.?, "1")) return error.SkipZigTest;
+    try harness(struct {
+        fn f(rt: *Runtime) !void {
+            var arena_s = std.heap.ArenaAllocator.init(gpa);
+            defer arena_s.deinit();
+            const arena = arena_s.allocator();
+            const util = @import("util.zig");
+            const text = (try util.readFile(arena, "contrib/desktop/e2e-script.json", 1 << 20)).?;
+            const script = try mock.parseScript(arena, text);
+            var mk: mock.Mock = .{ .gpa = gpa, .script = script };
+            defer mk.deinit();
+            var pel: sandbox.PelicanCli = .{ .rt = rt, .instance = "desk1" };
+            // a clean slate: no file from an earlier run
+            _ = try pel.exec(arena, &.{ "rm", "-f", "/workspace/e2e.txt" }, null);
+            const tl = try std.mem.concat(arena, tools.Tool, &.{ &tools.builtin, &tools.computer });
+            const out = try loop.runAgent(rt, gpa, .{
+                .model = mk.model(),
+                .sandbox = pel.sandbox(),
+                .tools = tl,
+                .task = "open a terminal and write flock-e2e-ok to /workspace/e2e.txt",
+                .desktop_name = "desk1",
+            });
+            defer out.deinit(gpa);
+            try std.testing.expectEqualStrings("e2e ok: terminal wrote flock-e2e-ok", out.final_text);
+            try std.testing.expectEqual(@as(u32, @intCast(script.len)), out.steps);
+
+            const imgs = try decodeImages(arena, mk.requests.items[mk.requests.items.len - 1]);
+            try std.testing.expectEqual(@as(usize, 2), imgs.len);
+            for (imgs) |png| {
+                try std.testing.expect(png.len > 1000);
+                try std.testing.expectEqualSlices(u8, "\x89PNG\r\n\x1a\n", png[0..8]);
+            }
+            // keep the final frame for the README
+            try util.writeFileAtomic(gpa, "contrib/desktop/e2e.png", imgs[1]);
+
+            const r = try pel.exec(arena, &.{ "cat", "/workspace/e2e.txt" }, null);
+            try std.testing.expect(r.code == 0);
+            try std.testing.expectEqualStrings("flock-e2e-ok\n", r.stdout);
+        }
+    }.f);
+}
