@@ -36,7 +36,6 @@ IMAGE=${PELICAN_DESKTOP_IMAGE:-desktop}
 NETWORK=${PELICAN_DESKTOP_NETWORK:-desktop}
 RUNTIME=${PELICAN_DESKTOP_RUNTIME:-/tmp/xdg}
 VNC_PORT=${PELICAN_DESKTOP_VNC_PORT:-5900}
-VIEW_PORT=${PELICAN_DESKTOP_VIEW_PORT:-5900}
 DISPLAY_NAME=${PELICAN_DESKTOP_DISPLAY:-wayland-1}
 CONF=${PELICAN_DESKTOP_CONF:-$(dirname "$0")/sway.conf}
 FOOT_INI=${PELICAN_DESKTOP_FOOT_INI:-$(dirname "$0")/foot.ini}
@@ -68,12 +67,13 @@ Usage: flock-desktop <command> [args]
   key NAME KEY            press one key by name (wtype -k, e.g. Return, Tab)
   run NAME CMD...         launch CMD on the desktop (detached process)
   watch NAME              start wayvnc, a token forward and a loopback relay
+  bridge NAME             pipe stdin/stdout to the relay socket (SSH forced command)
   down NAME               destroy the instance and its workspace
 
 Environment: PELICAN (binary, default pelican), PELICAN_DESKTOP_IMAGE
 (desktop), PELICAN_DESKTOP_NETWORK (desktop), PELICAN_DESKTOP_PROFILE (none),
 PELICAN_DESKTOP_RUNTIME (/tmp/xdg), PELICAN_DESKTOP_VNC_PORT (5900),
-PELICAN_DESKTOP_VIEW_PORT (5900, host loopback port of the relay),
+PELICAN_DESKTOP_SOCK_DIR ($XDG_RUNTIME_DIR/flock or /tmp/flock-UID, holds the relay socket),
 PELICAN_DESKTOP_CONF (sway.conf next to this script), PELICAN_DESKTOP_FOOT_INI
 (foot.ini next to this script), PELICAN_DESKTOP_SWAYBAR (/usr/bin/swaybar),
 PELICAN_DESKTOP_STATUS_SH (status.sh next to this script).
@@ -308,19 +308,22 @@ cmd_run() {
 	say "started $proc on $name"
 }
 
-# The relay: a loopback-only listener on the host that prepends the forward's
+# The relay: a unix-socket listener (owner only, 0600, never TCP) that prepends the forward's
 # token to every new connection and pipes bytes both ways. A VNC client cannot
-# send a token line, and an SSH -L tunnel is not the owner's uid, so this is
-# the one hop that bridges them. Python 3 stdlib only (no socat on the box).
+# send a token line, and an SSH tunnel is not the owner's uid, so this is
+# the one hop that bridges them. Only the owner uid can open the socket. Python 3 stdlib only (no socat on the box).
 # The token comes in through FD_RELAY_TOKEN, never argv.
 RELAY_PY='
 import os, socket, sys, threading
-lport, taddr = int(sys.argv[1]), sys.argv[2]
+spath, taddr = sys.argv[1], sys.argv[2]
 th, tp = taddr.rsplit(":", 1)
 tok = os.environ.pop("FD_RELAY_TOKEN").encode() + b"\n"
-ls = socket.socket()
-ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-ls.bind(("127.0.0.1", lport))
+try: os.unlink(spath)
+except OSError: pass
+os.umask(0o177)
+ls = socket.socket(socket.AF_UNIX)
+ls.bind(spath)
+os.chmod(spath, 0o600)
 ls.listen(8)
 def pump(a, b):
     try:
@@ -348,6 +351,16 @@ while True:
     threading.Thread(target=serve, args=(c,), daemon=True).start()
 '
 
+# sock_dir: set $dir to our private runtime dir (0700, ours), creating it.
+sock_dir() {
+	uid=$(id -u)
+	dir=${PELICAN_DESKTOP_SOCK_DIR:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/flock}}
+	dir=${dir:-/tmp/flock-$uid}
+	(umask 077; mkdir -p "$dir") || die "cannot create $dir"
+	[ -O "$dir" ] && [ ! -L "$dir" ] || die "$dir is not ours"
+	chmod 700 "$dir"
+}
+
 cmd_watch() {
 	name=$1
 	need_inst "$name"
@@ -363,8 +376,10 @@ cmd_watch() {
 	addr=$(printf '%s\n' "$out" | sed -n 's/.* -> \([^ ]*\) (token).*/\1/p' | sed -n '1p')
 	token=$(printf '%s\n' "$out" | sed -n 's/^token: \([0-9a-f]\{64\}\)$/\1/p' | sed -n '1p')
 	[ -n "$addr" ] && [ -n "$token" ] || die "cannot read the forward address and token from pelican port"
-	# One relay per view port: replace ours if it is already running.
-	pidf=${TMPDIR:-/tmp}/flock-desktop-relay-$(id -u)-$VIEW_PORT.pid
+	# One relay per instance, on a unix socket only this uid can open.
+	sock_dir
+	sock=$dir/$name.vnc.sock
+	pidf=$dir/$name.relay.pid
 	if [ -f "$pidf" ]; then
 		old=$(cat "$pidf" 2>/dev/null || true)
 		if [ -n "$old" ] && tr '\0' ' ' <"/proc/$old/cmdline" 2>/dev/null | grep -q 'flock-desktop-relay'; then
@@ -373,19 +388,43 @@ cmd_watch() {
 		fi
 		rm -f "$pidf"
 	fi
-	FD_RELAY_TOKEN=$token setsid python3 -I -c "$RELAY_PY" "$VIEW_PORT" "$addr" flock-desktop-relay \
+	FD_RELAY_TOKEN=$token setsid python3 -I -c "$RELAY_PY" "$sock" "$addr" flock-desktop-relay \
 		</dev/null >/dev/null 2>&1 &
 	echo $! >"$pidf"
 	i=0
 	while [ $i -lt 20 ]; do
-		python3 -I -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' "$VIEW_PORT" 2>/dev/null && break
+		python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' "$sock" 2>/dev/null && break
 		i=$((i + 1))
 		sleep 0.25
 	done
-	[ $i -lt 20 ] || die "relay did not come up on 127.0.0.1:$VIEW_PORT (port busy?)"
-	say "relay up on 127.0.0.1:$VIEW_PORT -> $name (token held by the relay, not shown)"
-	printf 'VNC: connect a client to 127.0.0.1 port %s (loopback; from a laptop: ssh -L %s:127.0.0.1:%s USER@HOST)\n' \
-		"$VIEW_PORT" "$VIEW_PORT" "$VIEW_PORT"
+	[ $i -lt 20 ] || die "relay did not come up on $sock"
+	say "relay up on $sock -> $name (token held by the relay, not shown)"
+	printf 'VNC: unix socket %s (owner only); from a laptop: ssh -L 5900:%s USER@HOST, then a VNC client on localhost:5900\n' \
+		"$sock" "$sock"
+}
+
+# bridge: stdin/stdout <-> our relay socket, for a forced-command SSH login
+# (no port forwarding needed in sshd). Starts the relay only if it is down.
+cmd_bridge() {
+	name=$1
+	sock_dir
+	sock=$dir/$name.vnc.sock
+	python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' "$sock" 2>/dev/null || cmd_watch "$name" >&2
+	exec python3 -I -c '
+import os, socket, sys, threading
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+def up():
+    while True:
+        d = os.read(0, 65536)
+        if not d: break
+        s.sendall(d)
+    s.shutdown(socket.SHUT_WR)
+threading.Thread(target=up, daemon=True).start()
+while True:
+    d = s.recv(65536)
+    if not d: break
+    os.write(1, d)
+' "$sock"
 }
 
 cmd_down() {
@@ -410,6 +449,7 @@ click) [ $# -ge 3 ] && [ $# -le 4 ] || die "click takes a name, X, Y and an opti
 type) [ $# -eq 2 ] || die "type takes a name and one text argument"; cmd_type "$1" "$2" ;;
 key) [ $# -eq 2 ] || die "key takes a name and one key name"; cmd_key "$1" "$2" ;;
 run) [ $# -ge 2 ] || die "run takes a name and a command"; cmd_run "$@" ;;
+bridge) [ $# -eq 1 ] || die "bridge takes one name"; cmd_bridge "$1" ;;
 watch) [ $# -eq 1 ] || die "watch takes one name"; cmd_watch "$1" ;;
 down) [ $# -eq 1 ] || die "down takes one name"; cmd_down "$1" ;;
 -h | --help | help) usage ;;
