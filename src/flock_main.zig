@@ -36,10 +36,34 @@ fn write(fd: i32, s: []const u8) void {
     _ = linux.write(fd, s.ptr, s.len);
 }
 
+/// Write all of `s` to `fd`, finishing partial writes and retrying EINTR, and
+/// report a write that cannot finish instead of dropping the output.
+fn writeAll(fd: i32, s: []const u8) !void {
+    var off: usize = 0;
+    while (off < s.len) {
+        const r = linux.write(fd, s.ptr + off, s.len - off);
+        switch (linux.errno(r)) {
+            .SUCCESS => {
+                if (r == 0) return error.WriteFailed;
+                off += r;
+            },
+            .INTR => {},
+            else => return error.WriteFailed,
+        }
+    }
+}
+
 fn print(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
-    write(1, s);
+    writeAll(1, s) catch return;
+}
+
+/// A warning on stderr, before anything has run.
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    writeAll(2, s) catch return;
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
@@ -69,6 +93,9 @@ const RunOpts = struct {
     sandbox: ?[]const u8 = null,
     desktop: ?[]const u8 = null,
     script: ?[]const u8 = null,
+    /// Tool commands (chosen by the model) run on this host: an explicit opt-out
+    /// of the sandbox, with a warning and a system prompt that says so.
+    unsafe_host: bool = false,
     task: []const u8 = "",
 };
 
@@ -140,10 +167,21 @@ fn runInner(job: *RunJob) !void {
         .sandbox = sb,
         .tools = tool_list,
         .task = o.task,
-        .system = "You are an agent working in a sandbox. Use the tools, then answer concisely.",
+        // The system text has to match where the tools really run: an agent told
+        // it is sandboxed runs commands that are not.
+        .system = if (o.sandbox != null)
+            "You are an agent working in a sandbox. Use the tools, then answer concisely."
+        else
+            "You are an agent whose tools run DIRECTLY ON THE OPERATOR'S HOST, as their " ++
+                "user, with NO sandbox or isolation: every command you run is real and " ++
+                "unsandboxed. Prefer read-only commands, and answer concisely.",
         .desktop_name = o.desktop,
     });
-    print("{s}\nsteps={d} input_tokens={d} output_tokens={d}\n", .{ out.final_text, out.steps, out.usage.input, out.usage.output });
+    // The answer can be any length, so it does not share print()'s 1024-byte
+    // buffer with the counters; a failed write is an error, not a silent drop.
+    try writeAll(1, out.final_text);
+    try writeAll(1, "\n");
+    print("steps={d} input_tokens={d} output_tokens={d}\n", .{ out.steps, out.usage.input, out.usage.output });
 }
 
 fn run(gpa: std.mem.Allocator, argv: []const []const u8) !void {
@@ -151,7 +189,9 @@ fn run(gpa: std.mem.Allocator, argv: []const []const u8) !void {
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const a = argv[i];
-        if (std.mem.eql(u8, a, "--model") or std.mem.eql(u8, a, "--sandbox") or std.mem.eql(u8, a, "--desktop") or std.mem.eql(u8, a, "--script")) {
+        if (std.mem.eql(u8, a, "--unsafe-host")) {
+            o.unsafe_host = true;
+        } else if (std.mem.eql(u8, a, "--model") or std.mem.eql(u8, a, "--sandbox") or std.mem.eql(u8, a, "--desktop") or std.mem.eql(u8, a, "--script")) {
             i += 1;
             if (i >= argv.len) fail("{s} needs a value\n", .{a});
             if (std.mem.eql(u8, a, "--model")) o.model = argv[i] else if (std.mem.eql(u8, a, "--sandbox")) o.sandbox = argv[i] else if (std.mem.eql(u8, a, "--desktop")) o.desktop = argv[i] else o.script = argv[i];
@@ -159,7 +199,20 @@ fn run(gpa: std.mem.Allocator, argv: []const []const u8) !void {
             o.task = a;
         } else fail("unexpected argument {s}\n", .{a});
     }
-    if (o.task.len == 0) fail("usage: flock run --model mock|anthropic|deepseek [--sandbox NAME] [--desktop NAME] [--script FILE] TASK\n", .{});
+    if (o.task.len == 0) fail("usage: flock run --model mock|anthropic|deepseek (--sandbox NAME | --unsafe-host) [--desktop NAME] [--script FILE] TASK\n", .{});
+    // The builtin shell tool runs whatever the model asks for. Without a
+    // sandbox that is this host, as this user, so refuse unless the operator
+    // said out loud that they want it.
+    if (o.sandbox == null and !o.unsafe_host) fail(
+        "flock run: refusing to run model-chosen commands on this host.\n" ++
+            "  --sandbox NAME   run every tool command inside the Pelican instance NAME\n" ++
+            "  --unsafe-host    run them here, as you, with no isolation (the model is told)\n",
+        .{},
+    );
+    if (o.unsafe_host) warn(
+        "flock run: --unsafe-host: NOT SANDBOXED. Every command the model chooses runs on this host as you.\n",
+        .{},
+    );
     var rt = try rtp.Runtime.init(gpa, .{ .stack_size = 1024 * 1024 });
     defer rt.deinit();
     var job: RunJob = .{ .rt = &rt, .gpa = gpa, .opts = o };
@@ -242,13 +295,16 @@ fn factoryDemo(gpa: std.mem.Allocator) !void {
             try agent.factory.Line.startAll(.{ a, b, c });
             _ = try r.spawn(producer, .{ in, @as(u32, jobs) });
             const st = try r.spawn(sink, .{ out, res });
-            _ = try r.join(st);
+            if (try r.join(st)) |e| return e;
             try agent.factory.Line.waitAll(.{ a, b, c });
         }
     };
     const t0 = rtp.nowNs();
-    _ = try rt.spawn(Root.go, .{ &rt, &s1, &s2, &s3, c0, c3, &result });
+    const root = try rt.spawn(Root.go, .{ &rt, &s1, &s2, &s3, c0, c3, &result });
     try rt.run();
+    // run() returns cleanly only once every fiber is finished, so the root's
+    // result is available here: a failed start must not look like a demo.
+    if (try rt.join(root)) |e| return e;
     const el = rtp.nowNs() - t0;
     const per_s = @as(u64, result.n) * std.time.ns_per_s / @max(el, 1);
     print("jobs={d} stages=3 lanes=16 model_calls={d} jobs_per_s={d} elapsed_ms={d} rss_kb={d}\n", .{
