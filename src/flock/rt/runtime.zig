@@ -1,0 +1,582 @@
+//! Single-threaded fiber runtime: spawn, yield, sleep, park/wake, cancel,
+//! join, fd readiness. No worker threads. A fiber is a lazily committed
+//! mmap stack (an idle fiber costs one or two touched pages) plus a small
+//! recycled header; spawn arguments live at the top of the fiber's stack,
+//! so spawning does no heap allocation once the stack cache is warm.
+const std = @import("std");
+const linux = std.os.linux;
+const sw = @import("switch.zig");
+
+pub const Error = error{ Cancelled, Timeout, SystemResources, OutOfMemory };
+
+pub const Options = struct {
+    /// Reserved per fiber; only touched pages cost memory.
+    stack_size: usize = 256 * 1024,
+    /// PROT_NONE page under each stack so an overflow faults instead of
+    /// corrupting a neighbour. Costs one extra kernel mapping per fiber.
+    guard: bool = true,
+    /// Freed stacks kept for reuse before they are unmapped.
+    stack_cache: usize = 256,
+};
+
+pub const State = enum(u8) { free, ready, running, parked, done };
+pub const Wake = enum(u8) { none, signal, timer, io, cancel };
+
+pub const Fiber = struct {
+    sp: usize = 0,
+    stack: []align(std.heap.page_size_min) u8 = &.{},
+    next: ?*Fiber = null,
+    state: State = .free,
+    wake: Wake = .none,
+    cancelled: bool = false,
+    gen: u32 = 0,
+    park_seq: u32 = 0,
+    id: u64 = 0,
+    err: ?anyerror = null,
+    joiners: ?*JoinWaiter = null,
+    start: *const fn (*Fiber) void = undefined,
+    args: *anyopaque = undefined,
+    name: []const u8 = "",
+};
+
+/// A handle to a spawned fiber. Stays valid after the fiber ends: joining a
+/// finished task returns at once.
+pub const Task = struct {
+    f: *Fiber,
+    gen: u32,
+    id: u64,
+
+    pub fn alive(t: Task) bool {
+        return t.f.gen == t.gen and t.f.state != .done and t.f.state != .free;
+    }
+};
+
+const JoinWaiter = struct {
+    next: ?*JoinWaiter,
+    f: *Fiber,
+    seq: u32,
+    err: ?anyerror = null,
+    done: bool = false,
+};
+
+const Timer = struct { deadline: u64, f: *Fiber, seq: u32, gen: u32 };
+
+pub const PollItem = struct {
+    fd: i32,
+    events: u32,
+    revents: u32 = 0,
+    // internal
+    _f: *Fiber = undefined,
+    _seq: u32 = 0,
+    _dup: i32 = -1,
+};
+
+threadlocal var current_rt: ?*Runtime = null;
+
+/// The runtime driving the calling fiber.
+pub fn get() *Runtime {
+    return current_rt orelse @panic("flock: not inside a runtime");
+}
+
+pub fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+pub const Runtime = struct {
+    gpa: std.mem.Allocator,
+    opts: Options,
+    sched_sp: usize = 0,
+    current: ?*Fiber = null,
+    run_head: ?*Fiber = null,
+    run_tail: ?*Fiber = null,
+    run_len: usize = 0,
+    free_fibers: ?*Fiber = null,
+    all_fibers: std.ArrayList(*Fiber) = .empty,
+    stack_cache: std.ArrayList([]align(std.heap.page_size_min) u8) = .empty,
+    timers: std.ArrayList(Timer) = .empty,
+    epfd: i32,
+    io_waiting: usize = 0,
+    live: usize = 0,
+    next_id: u64 = 1,
+    rotor: u32 = 0,
+    // counters for `flock top` and benches
+    spawned_total: u64 = 0,
+    switches: u64 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, opts: Options) !Runtime {
+        const r = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+        if (linux.errno(r) != .SUCCESS) return error.SystemResources;
+        return .{ .gpa = gpa, .opts = opts, .epfd = @intCast(r) };
+    }
+
+    pub fn deinit(rt: *Runtime) void {
+        for (rt.stack_cache.items) |s| _ = linux.munmap(s.ptr, s.len);
+        rt.stack_cache.deinit(rt.gpa);
+        for (rt.all_fibers.items) |f| {
+            if (f.stack.len != 0) _ = linux.munmap(f.stack.ptr, f.stack.len);
+            rt.gpa.destroy(f);
+        }
+        rt.all_fibers.deinit(rt.gpa);
+        rt.timers.deinit(rt.gpa);
+        _ = linux.close(rt.epfd);
+    }
+
+    // ---------------------------------------------------------------- stacks
+
+    fn takeStack(rt: *Runtime) Error![]align(std.heap.page_size_min) u8 {
+        if (rt.stack_cache.pop()) |s| return s;
+        const page = std.heap.pageSize();
+        const size = std.mem.alignForward(usize, rt.opts.stack_size, page) + (if (rt.opts.guard) page else 0);
+        const r = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
+        if (linux.errno(r) != .SUCCESS) return error.OutOfMemory;
+        const p: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(r);
+        if (rt.opts.guard) _ = linux.mprotect(p, page, .{});
+        return p[0..size];
+    }
+
+    fn releaseStack(rt: *Runtime, s: []align(std.heap.page_size_min) u8) void {
+        if (rt.stack_cache.items.len < rt.opts.stack_cache) {
+            rt.stack_cache.append(rt.gpa, s) catch {
+                _ = linux.munmap(s.ptr, s.len);
+            };
+        } else _ = linux.munmap(s.ptr, s.len);
+    }
+
+    fn takeFiber(rt: *Runtime) Error!*Fiber {
+        if (rt.free_fibers) |f| {
+            rt.free_fibers = f.next;
+            return f;
+        }
+        const f = try rt.gpa.create(Fiber);
+        f.* = .{};
+        errdefer rt.gpa.destroy(f);
+        try rt.all_fibers.append(rt.gpa, f);
+        return f;
+    }
+
+    // ----------------------------------------------------------------- spawn
+
+    /// Start `func(args...)` as a new fiber. `func` may return an error
+    /// union; the error is kept for `join`.
+    pub fn spawn(rt: *Runtime, comptime func: anytype, args: anytype) Error!Task {
+        return rt.spawnNamed("", func, args);
+    }
+
+    pub fn spawnNamed(rt: *Runtime, name: []const u8, comptime func: anytype, args: anytype) Error!Task {
+        const Args = @TypeOf(args);
+        const Thunk = struct {
+            fn start(f: *Fiber) void {
+                const a: *Args = @ptrCast(@alignCast(f.args));
+                const R = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
+                switch (@typeInfo(R)) {
+                    .error_union => {
+                        if (@call(.auto, func, a.*)) |v| {
+                            _ = v;
+                        } else |e| f.err = e;
+                    },
+                    else => _ = @call(.auto, func, a.*),
+                }
+            }
+        };
+        const f = try rt.takeFiber();
+        errdefer {
+            f.next = rt.free_fibers;
+            rt.free_fibers = f;
+        }
+        const stack = try rt.takeStack();
+        const top = @intFromPtr(stack.ptr) + stack.len;
+        const arg_at = std.mem.alignBackward(usize, top - @sizeOf(Args), @max(@alignOf(Args), 16));
+        const a: *Args = @ptrFromInt(arg_at);
+        a.* = args;
+        const frame_top = std.mem.alignBackward(usize, arg_at, 16);
+
+        const gen = f.gen;
+        const seq = f.park_seq;
+        f.* = .{
+            .stack = stack,
+            .gen = gen,
+            .park_seq = seq,
+            .id = rt.next_id,
+            .start = Thunk.start,
+            .args = @ptrCast(a),
+            .name = name,
+            .sp = sw.initFrame(frame_top, &entry),
+            .state = .ready,
+        };
+        rt.next_id += 1;
+        rt.live += 1;
+        rt.spawned_total += 1;
+        rt.pushRun(f);
+        return .{ .f = f, .gen = f.gen, .id = f.id };
+    }
+
+    fn entry() callconv(.c) noreturn {
+        const rt = get();
+        const f = rt.current.?;
+        f.start(f);
+        rt.finish(f);
+    }
+
+    fn finish(rt: *Runtime, f: *Fiber) noreturn {
+        f.state = .done;
+        var j = f.joiners;
+        while (j) |w| {
+            j = w.next;
+            w.err = f.err;
+            w.done = true;
+            rt.wake(w.f, w.seq, .signal);
+        }
+        f.joiners = null;
+        sw.flock_swap(&f.sp, rt.sched_sp);
+        unreachable;
+    }
+
+    fn recycle(rt: *Runtime, f: *Fiber) void {
+        rt.releaseStack(f.stack);
+        const gen = f.gen +% 1;
+        const seq = f.park_seq +% 1;
+        f.* = .{ .gen = gen, .park_seq = seq, .state = .free, .next = rt.free_fibers };
+        rt.free_fibers = f;
+        rt.live -= 1;
+    }
+
+    // ------------------------------------------------------------- run queue
+
+    fn pushRun(rt: *Runtime, f: *Fiber) void {
+        f.next = null;
+        if (rt.run_tail) |t| t.next = f else rt.run_head = f;
+        rt.run_tail = f;
+        rt.run_len += 1;
+    }
+
+    fn popRun(rt: *Runtime) ?*Fiber {
+        const f = rt.run_head orelse return null;
+        rt.run_head = f.next;
+        if (rt.run_head == null) rt.run_tail = null;
+        f.next = null;
+        rt.run_len -= 1;
+        return f;
+    }
+
+    // ------------------------------------------------------------ scheduling
+
+    /// Run until every fiber has finished. Returns error.Deadlock when all
+    /// remaining fibers are parked with nothing left that could wake them.
+    pub fn run(rt: *Runtime) !void {
+        const prev = current_rt;
+        current_rt = rt;
+        defer current_rt = prev;
+        while (true) {
+            rt.fireTimers(nowNs());
+            var n = rt.run_len;
+            while (n > 0) : (n -= 1) {
+                const f = rt.popRun() orelse break;
+                rt.current = f;
+                f.state = .running;
+                rt.switches += 1;
+                sw.flock_swap(&rt.sched_sp, f.sp);
+                rt.current = null;
+                if (f.state == .done) rt.recycle(f);
+            }
+            if (rt.live == 0) return;
+            if (rt.run_len > 0) {
+                rt.pollIo(0);
+                continue;
+            }
+            const t = rt.nextTimeoutMs();
+            if (t < 0 and rt.io_waiting == 0) return error.Deadlock;
+            rt.pollIo(t);
+        }
+    }
+
+    /// The fiber now running. Panics on the scheduler stack.
+    pub fn self(rt: *Runtime) *Fiber {
+        return rt.current orelse @panic("flock: blocking call outside a fiber");
+    }
+
+    /// Give other ready fibers a turn.
+    pub fn yield(rt: *Runtime) void {
+        const f = rt.self();
+        f.state = .ready;
+        rt.pushRun(f);
+        sw.flock_swap(&f.sp, rt.sched_sp);
+    }
+
+    /// Sequence number a waker must quote to wake the current park.
+    pub fn parkSeq(rt: *Runtime) u32 {
+        return rt.self().park_seq;
+    }
+
+    /// Suspend the current fiber until `wake` is called with its park seq.
+    /// Returns why it woke.
+    pub fn park(rt: *Runtime) Wake {
+        const f = rt.self();
+        if (f.cancelled) return .cancel;
+        f.state = .parked;
+        f.wake = .none;
+        sw.flock_swap(&f.sp, rt.sched_sp);
+        return f.wake;
+    }
+
+    /// Wake `f` if it is still in the park identified by `seq`. Stale or
+    /// duplicate wakes are ignored, so timers and channels can race safely.
+    pub fn wake(rt: *Runtime, f: *Fiber, seq: u32, why: Wake) void {
+        if (f.state != .parked or f.park_seq != seq) return;
+        f.park_seq +%= 1;
+        f.wake = why;
+        f.state = .ready;
+        rt.pushRun(f);
+    }
+
+    /// True when `f` is still parked in the park `seq` (a waiter is live).
+    pub fn isParkedIn(f: *Fiber, seq: u32) bool {
+        return f.state == .parked and f.park_seq == seq;
+    }
+
+    pub fn checkCancel(rt: *Runtime) Error!void {
+        if (rt.self().cancelled) return error.Cancelled;
+    }
+
+    /// Ask a fiber to stop. Its current or next blocking call returns
+    /// error.Cancelled. Cooperative: a fiber in a busy loop must yield.
+    pub fn cancel(rt: *Runtime, t: Task) void {
+        if (!t.alive()) return;
+        t.f.cancelled = true;
+        rt.wake(t.f, t.f.park_seq, .cancel);
+    }
+
+    /// Wait for `t` to finish and return its error, if any.
+    pub fn join(rt: *Runtime, t: Task) Error!?anyerror {
+        if (!t.alive()) return null;
+        const f = rt.self();
+        var w: JoinWaiter = .{ .next = t.f.joiners, .f = f, .seq = f.park_seq };
+        t.f.joiners = &w;
+        while (!w.done) {
+            if (rt.park() == .cancel) {
+                unlinkJoiner(t.f, &w);
+                return error.Cancelled;
+            }
+            if (!w.done) w.seq = f.park_seq;
+        }
+        return w.err;
+    }
+
+    fn unlinkJoiner(target: *Fiber, w: *JoinWaiter) void {
+        var p: *?*JoinWaiter = &target.joiners;
+        while (p.*) |cur| : (p = &cur.next) {
+            if (cur == w) {
+                p.* = cur.next;
+                return;
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- timers
+
+    pub fn addTimer(rt: *Runtime, deadline: u64, f: *Fiber, seq: u32) Error!void {
+        if (rt.timers.items.len > 2 * rt.live + 64) rt.compactTimers();
+        try rt.timers.append(rt.gpa, .{ .deadline = deadline, .f = f, .seq = seq, .gen = f.gen });
+        var i = rt.timers.items.len - 1;
+        const h = rt.timers.items;
+        while (i > 0) {
+            const p = (i - 1) / 2;
+            if (h[p].deadline <= h[i].deadline) break;
+            std.mem.swap(Timer, &h[p], &h[i]);
+            i = p;
+        }
+    }
+
+    /// Drop timers whose fiber is gone or no longer in that park, then
+    /// rebuild the heap.
+    fn compactTimers(rt: *Runtime) void {
+        var w: usize = 0;
+        for (rt.timers.items) |t| {
+            if (t.f.gen == t.gen and isParkedIn(t.f, t.seq)) {
+                rt.timers.items[w] = t;
+                w += 1;
+            }
+        }
+        rt.timers.items.len = w;
+        const h = rt.timers.items;
+        var i: usize = w / 2;
+        while (i > 0) {
+            i -= 1;
+            var k = i;
+            while (true) {
+                const l = 2 * k + 1;
+                if (l >= h.len) break;
+                var m = l;
+                if (l + 1 < h.len and h[l + 1].deadline < h[l].deadline) m = l + 1;
+                if (h[k].deadline <= h[m].deadline) break;
+                std.mem.swap(Timer, &h[k], &h[m]);
+                k = m;
+            }
+        }
+    }
+
+    fn popTimer(rt: *Runtime) Timer {
+        const h = rt.timers.items;
+        const top = h[0];
+        const last = rt.timers.pop().?;
+        if (rt.timers.items.len > 0) {
+            const hh = rt.timers.items;
+            hh[0] = last;
+            var i: usize = 0;
+            while (true) {
+                const l = 2 * i + 1;
+                if (l >= hh.len) break;
+                var m = l;
+                if (l + 1 < hh.len and hh[l + 1].deadline < hh[l].deadline) m = l + 1;
+                if (hh[i].deadline <= hh[m].deadline) break;
+                std.mem.swap(Timer, &hh[i], &hh[m]);
+                i = m;
+            }
+        }
+        return top;
+    }
+
+    fn fireTimers(rt: *Runtime, now: u64) void {
+        while (rt.timers.items.len > 0 and rt.timers.items[0].deadline <= now) {
+            const t = rt.popTimer();
+            if (t.f.gen == t.gen) rt.wake(t.f, t.seq, .timer);
+        }
+    }
+
+    fn nextTimeoutMs(rt: *Runtime) i32 {
+        // Drop stale timers at the head so they do not cause idle wakeups.
+        while (rt.timers.items.len > 0) {
+            const t = rt.timers.items[0];
+            if (t.f.gen == t.gen and isParkedIn(t.f, t.seq)) break;
+            _ = rt.popTimer();
+        }
+        if (rt.timers.items.len == 0) return -1;
+        const now = nowNs();
+        const d = rt.timers.items[0].deadline;
+        if (d <= now) return 0;
+        const ms = (d - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+        return @intCast(@min(ms, std.math.maxInt(i32)));
+    }
+
+    /// Sleep the current fiber. Returns error.Cancelled if cancelled.
+    pub fn sleep(rt: *Runtime, ns: u64) Error!void {
+        const f = rt.self();
+        try rt.checkCancel();
+        const deadline = nowNs() +| ns;
+        while (true) {
+            try rt.addTimer(deadline, f, f.park_seq);
+            switch (rt.park()) {
+                .cancel => return error.Cancelled,
+                .timer => return,
+                else => if (nowNs() >= deadline) return,
+            }
+        }
+    }
+
+    // --------------------------------------------------------------------- io
+
+    /// Wait until any item is ready (revents set on each), or the timeout.
+    pub fn waitFds(rt: *Runtime, items: []PollItem, timeout_ns: ?u64) Error!void {
+        const f = rt.self();
+        try rt.checkCancel();
+        const seq = f.park_seq;
+        var added: usize = 0;
+        defer {
+            // Each waiter registers its own dup of the fd, so two fibers (or
+            // two items) on one fd never collide with EEXIST. Closing the
+            // dup removes the registration.
+            for (items[0..added]) |*it| {
+                _ = linux.epoll_ctl(rt.epfd, linux.EPOLL.CTL_DEL, it._dup, null);
+                _ = linux.close(it._dup);
+                it._dup = -1;
+            }
+            rt.io_waiting -= added;
+        }
+        for (items) |*it| it.revents = 0;
+        for (items) |*it| {
+            it._f = f;
+            it._seq = seq;
+            const d = linux.fcntl(it.fd, linux.F.DUPFD_CLOEXEC, 0);
+            if (linux.errno(d) != .SUCCESS) return error.SystemResources;
+            it._dup = @intCast(d);
+            var ev: linux.epoll_event = .{ .events = it.events | linux.EPOLL.ONESHOT, .data = .{ .ptr = @intFromPtr(it) } };
+            const r = linux.epoll_ctl(rt.epfd, linux.EPOLL.CTL_ADD, it._dup, &ev);
+            switch (linux.errno(r)) {
+                .SUCCESS => {},
+                // Regular files are always ready.
+                .PERM => {
+                    _ = linux.close(it._dup);
+                    it._dup = -1;
+                    it.revents = it.events;
+                    return;
+                },
+                else => {
+                    _ = linux.close(it._dup);
+                    it._dup = -1;
+                    return error.SystemResources;
+                },
+            }
+            added += 1;
+            rt.io_waiting += 1;
+        }
+        if (timeout_ns) |ns| try rt.addTimer(nowNs() +| ns, f, seq);
+        switch (rt.park()) {
+            .cancel => return error.Cancelled,
+            .timer => return error.Timeout,
+            else => {},
+        }
+    }
+
+    pub fn waitFd(rt: *Runtime, fd: i32, events: u32, timeout_ns: ?u64) Error!u32 {
+        var it = [1]PollItem{.{ .fd = fd, .events = events }};
+        try rt.waitFds(&it, timeout_ns);
+        return it[0].revents;
+    }
+
+    fn pollIo(rt: *Runtime, timeout_ms: i32) void {
+        var evs: [128]linux.epoll_event = undefined;
+        const r = linux.epoll_wait(rt.epfd, &evs, evs.len, timeout_ms);
+        if (linux.errno(r) != .SUCCESS) return; // EINTR: loop again
+        for (evs[0..r]) |ev| {
+            const it: *PollItem = @ptrFromInt(ev.data.ptr);
+            it.revents = ev.events;
+            rt.wake(it._f, it._seq, .io);
+        }
+    }
+};
+
+/// Structured concurrency: spawn into a group, then wait for all or cancel all.
+pub const Group = struct {
+    rt: *Runtime,
+    tasks: std.ArrayList(Task) = .empty,
+
+    pub fn init(rt: *Runtime) Group {
+        return .{ .rt = rt };
+    }
+
+    pub fn deinit(g: *Group) void {
+        g.tasks.deinit(g.rt.gpa);
+    }
+
+    pub fn spawn(g: *Group, comptime func: anytype, args: anytype) Error!void {
+        try g.tasks.ensureUnusedCapacity(g.rt.gpa, 1);
+        const t = try g.rt.spawn(func, args);
+        g.tasks.appendAssumeCapacity(t);
+    }
+
+    /// Join every task. Returns the first task error seen, if any.
+    pub fn wait(g: *Group) Error!?anyerror {
+        var first: ?anyerror = null;
+        for (g.tasks.items) |t| {
+            const e = try g.rt.join(t);
+            if (first == null) first = e;
+        }
+        g.tasks.clearRetainingCapacity();
+        return first;
+    }
+
+    pub fn cancelAll(g: *Group) void {
+        for (g.tasks.items) |t| g.rt.cancel(t);
+    }
+};

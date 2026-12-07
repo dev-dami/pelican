@@ -38,6 +38,25 @@ pub fn build(b: *std.Build) void {
     const unit = b.addTest(.{ .root_module = root_module, .filters = filters });
     b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(unit).step);
 
+    // flock: single-threaded fiber runtime (tests + demo). Independent of pelican.
+    const flock_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/flock/rt/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    const flock_tests = b.addTest(.{ .root_module = flock_test_mod, .filters = filters });
+    b.step("test-flock", "Run flock runtime tests").dependOn(&b.addRunArtifact(flock_tests).step);
+
+    const flock_exe = b.addExecutable(.{ .name = "flock", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/flock_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .strip = if (optimize == .Debug) null else true,
+    }) });
+    b.installArtifact(flock_exe);
+
     // End-to-end tests against the installed binary.
     const e2e = b.addSystemCommand(&.{ "bash", "tests/e2e/run.sh" });
     e2e.setEnvironmentVariable("PELICAN", b.getInstallPath(.bin, "pelican"));
