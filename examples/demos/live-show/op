@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""op: the ONLY tool the operator agent may run. Drives the `stage` desktop
+sandbox through flock-desktop, saves a frame after every action, logs it.
+
+  op shot [LABEL]        screenshot; LABEL marks a step frame for the judge
+  op click X Y           left click at X,Y (screen is 1280x800)
+  op move X Y            move the cursor
+  op type TEXT           type text into the focused element
+  op key KEY             press a key (Return, Escape, Left, Right, F5, ...)
+  op wait SECONDS        wait up to 5 s, then screenshot
+Every command prints the path of the new frame; Read it to see the screen.
+"""
+import json, os, re, shutil, subprocess, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from showlib import FRAMES, LIVE, REC, STAGE, emit, publish, save_state  # noqa: E402
+
+ROUND = int(os.environ.get("SHOW_ROUND", "0"))
+FD = "/usr/local/bin/flock-desktop"
+KEY_RE = re.compile(r"^[A-Za-z0-9_+\-]{1,24}$")
+
+
+def die(msg):
+    print("op: " + msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def fd(*args):
+    r = subprocess.run([FD, *args], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        die("flock-desktop failed: " + (r.stderr or r.stdout).strip()[-300:])
+
+
+def next_frame():
+    os.makedirs(FRAMES, exist_ok=True)
+    n = len([f for f in os.listdir(FRAMES) if f.endswith(".png")]) + 1
+    return os.path.join(FRAMES, f"r{ROUND}-{n:04d}.png"), n
+
+
+def capture(action, x=None, y=None, label=None):
+    path, n = next_frame()
+    fd("shot", STAGE, path)
+    shutil.copyfile(path, os.path.join(LIVE, "frame.tmp.png"))
+    os.replace(os.path.join(LIVE, "frame.tmp.png"), os.path.join(LIVE, "frame.png"))
+    publish("frame.png")
+    cur = {"x": x, "y": y} if x is not None else None
+    save_state(frame_n=n, cursor=cur, frame_label=label or action)
+    emit("operator", "action", action, round=ROUND, x=x, y=y, frame=os.path.basename(path), label=label)
+    if label:
+        steps = os.path.join(REC, f"round-{ROUND}-steps.json")
+        data = json.load(open(steps)) if os.path.exists(steps) else []
+        data.append({"label": label, "frame": path})
+        json.dump(data, open(steps, "w"), indent=1)
+    print(path)
+
+
+def xy(a):
+    try:
+        x, y = int(a[0]), int(a[1])
+    except (IndexError, ValueError):
+        die("need X Y integers")
+    if not (0 <= x < 1280 and 0 <= y < 800):
+        die("X Y must be inside 1280x800")
+    mn = int(os.environ.get("OP_MIN_X", "0"))
+    if x < mn:
+        die(f"X must be >= {mn}: the browser is the RIGHT half; the left half is off limits")
+    return x, y
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    cmd, a = argv[0], argv[1:]
+    if cmd == "shot":
+        capture("shot", label=" ".join(a)[:60] or None)
+    elif cmd in ("click", "move"):
+        x, y = xy(a)
+        # real virtual pointer via wayvnc (swaymsg clicks never reach Firefox content)
+        r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.realpath(__file__)), "vncptr.py"), cmd, str(x), str(y)],
+                           capture_output=True, text=True, timeout=20)
+        if r.returncode:
+            fd(cmd, STAGE, str(x), str(y))
+        time.sleep(0.8)
+        capture(f"{cmd} {x},{y}", x, y)
+    elif cmd == "type":
+        text = " ".join(a)
+        if not text or len(text) > 200:
+            die("type needs 1-200 chars")
+        fd("type", STAGE, text)
+        time.sleep(0.4)
+        capture(f"type {text!r}")
+    elif cmd == "key":
+        if len(a) != 1 or not KEY_RE.match(a[0]):
+            die("key needs one key name")
+        fd("key", STAGE, a[0])
+        time.sleep(0.8)
+        capture(f"key {a[0]}")
+    elif cmd == "wait":
+        try:
+            s = min(5.0, max(0.0, float(a[0])))
+        except (IndexError, ValueError):
+            die("wait SECONDS")
+        time.sleep(s)
+        capture(f"wait {s:g}s")
+    else:
+        die("unknown command; see op --help")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

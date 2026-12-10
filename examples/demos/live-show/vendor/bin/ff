@@ -1,0 +1,39 @@
+#!/bin/bash
+# Launch Firefox inside the stage sandbox (Wayland, software rendering, kiosk-ish)
+V=/workspace/vendor
+export LD_LIBRARY_PATH=$V/syslib
+export HOME=/tmp/ffhome MOZ_ENABLE_WAYLAND=1 MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_SANDBOX_LOGGING=0 MOZ_CRASHREPORTER_DISABLE=1 MOZ_WEBRENDER=0 LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
+mkdir -p $HOME/prof
+cat > $HOME/prof/user.js <<'P'
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
+user_pref("app.update.enabled", false);
+user_pref("browser.tabs.warnOnClose", false);
+user_pref("gfx.webrender.software", true);
+user_pref("layers.acceleration.disabled", true);
+user_pref("network.proxy.type", 0);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("termsofuse.bypassNotification", true);
+user_pref("termsofuse.acceptedVersion", 999);
+user_pref("termsofuse.acceptedDate", "1700000000000");
+user_pref("browser.preonboarding.enabled", false);
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("datareporting.policy.dataSubmissionPolicyAcceptedVersion", 999);
+user_pref("datareporting.policy.dataSubmissionPolicyNotifiedTime", "1700000000000");
+user_pref("browser.startup.firstrunSkipsHomepage", true);
+user_pref("startup.homepage_welcome_url", "");
+user_pref("browser.messaging-system.whatsNewPanel.enabled", false);
+# the yellow "security sandbox is disabled" bar (sandbox-content-disabled) has no pref: hide it via userChrome.css
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+user_pref("security.sandbox.warn_unprivileged_namespaces", false);
+P
+mkdir -p $HOME/prof/chrome
+cat > $HOME/prof/chrome/userChrome.css <<'C'
+/* pelican is the sandbox; Firefox's own content sandbox is off (MOZ_DISABLE_CONTENT_SANDBOX), so hide its warning bar */
+notification-message[value="sandbox-content-disabled"], notification-message[value="sandbox-unprivileged-namespaces"], notification[value="sandbox-content-disabled"] { display: none !important; }
+C
+exec $V/firefox/firefox --no-remote --profile $HOME/prof "$@"

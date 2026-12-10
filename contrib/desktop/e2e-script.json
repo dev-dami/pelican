@@ -1,0 +1,11 @@
+[
+  {"tools": [{"name": "screenshot"}]},
+  {"tools": [{"name": "open_app", "input": {"command": "foot"}}]},
+  {"tools": [{"name": "shell", "input": {"command": "sleep 3"}}]},
+  {"tools": [{"name": "type_text", "input": {"text": "echo flock-e2e-ok > /workspace/e2e.txt"}}]},
+  {"tools": [{"name": "key", "input": {"key": "Return"}}]},
+  {"tools": [{"name": "shell", "input": {"command": "sleep 2"}}]},
+  {"tools": [{"name": "screenshot"}]},
+  {"tools": [{"name": "shell", "input": {"command": "cat /workspace/e2e.txt"}}]},
+  {"text": "e2e ok: terminal wrote flock-e2e-ok"}
+]

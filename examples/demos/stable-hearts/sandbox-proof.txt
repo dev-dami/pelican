@@ -1,0 +1,20 @@
+## id
+uid=0(root) gid=0(root)
+## /proc/self/cgroup
+0::/
+## /proc/1/cgroup
+0::/
+## /proc/self/uid_map
+         0     231075          1
+## hostname
+pelican
+## ls /proc/net/dev
+/proc/net/dev
+## cat /proc/net/dev
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:  321918     328    0    0    0     0          0         0   321918     328    0    0    0     0       0          0
+## GET /api/horses
+status ok, horse count = 24
+## outbound 1.1.1.1:443 (3s timeout)
+RESULT: error ENETUNREACH
