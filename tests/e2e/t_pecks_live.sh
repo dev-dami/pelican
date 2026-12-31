@@ -532,14 +532,18 @@ if [[ $SELFTEST -eq 1 ]]; then
 fi
 
 # ---- the CLI contract of the two new verbs --------------------------------
-P peck live >/dev/null 2>&1; rc=$?
-check "peck live with no id is a usage error (exit 64)" test $rc -eq 64
-P peck live 'Bad_Id!' >/dev/null 2>&1; rc=$?
-check "peck live with an invalid id is a usage error (exit 64)" test $rc -eq 64
-P peck live "${id}${id}${id}${id}${id}${id}${id}${id}${id}" >/dev/null 2>&1; rc=$?
-check "peck live with an id over 32 characters is a usage error (exit 64)" test $rc -eq 64
-P peck allow "$id" >/dev/null 2>&1; rc=$?
-check "peck allow without a domain is a usage error (exit 64)" test $rc -eq 64
+# A usage error exits 64 and names its own usage line (an unknown command also
+# exits 64, so the line is what tells the two apart).
+usage_err() { # verb..., expected usage substring
+  local want="${!#}"; local -a argv=("${@:1:$#-1}"); local out rc
+  out="$(P "${argv[@]}" 2>&1)"; rc=$?
+  [[ $rc -eq 64 ]] && grep -qF -- "$want" <<<"$out"
+}
+check "peck live with no id is a usage error (exit 64, its own usage line)" usage_err peck live "peck live <id>"
+check "peck live with an invalid id is a usage error (exit 64)" usage_err peck live 'Bad_Id!' "peck live <id>"
+check "peck live with an id over 32 characters is a usage error (exit 64)" \
+  usage_err peck live "${id}${id}${id}${id}${id}${id}${id}${id}${id}" "peck live <id>"
+check "peck allow without a domain is a usage error (exit 64)" usage_err peck allow "$id" "peck allow <id>"
 out="$(P peck allow "$id" example.com 2>&1)"; rc=$?
 check "peck allow <id> <domain> succeeds (exit 0)" test $rc -eq 0 || diag "$out"
 
