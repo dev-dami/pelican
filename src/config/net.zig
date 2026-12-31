@@ -16,7 +16,7 @@
 //!   owners       = [1000]      uids that may select it at spawn (default: any
 //!                              authorized spawner)
 //!
-//! The name "default" is reserved: `network = "default"` (spawn or profile)
+//! The name "default" is reserved: `network = "default"` (spawn)
 //! means the default policy ([instance.network], else the legacy
 //! [security] keys) without any table.
 const std = @import("std");
