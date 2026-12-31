@@ -194,6 +194,22 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, instance: []const u8) ?[]const u8
     return park_mod.ensureLaunchable(m, a, instance, "peck live");
 }
 
+/// `peck.allow`'s argument: one DNS name (no wildcard, port, scheme or IP).
+pub fn validDomain(d: []const u8) bool {
+    if (d.len == 0 or d.len > 253) return false;
+    var it = std.mem.splitScalar(u8, d, '.');
+    var labels: usize = 0;
+    var last: []const u8 = "";
+    while (it.next()) |l| {
+        if (l.len == 0 or l.len > 63 or l[0] == '-' or l[l.len - 1] == '-') return false;
+        for (l) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-')) return false;
+        labels += 1;
+        last = l;
+    }
+    // A numeric last label would be an address.
+    return labels >= 2 and std.ascii.isAlphabetic(last[0]);
+}
+
 // ---- start ---------------------------------------------------------------------
 
 /// Why an `agent: true` start is malformed, or null. `argv` holds extra CLI
@@ -929,20 +945,4 @@ test "pecks interactive: argv and environment" {
     }
     try testing.expectEqual(@as(usize, 1), home);
     try testing.expectEqual(@as(usize, 1), proxy);
-}
-
-/// `peck.allow`'s argument: one DNS name (no wildcard, port, scheme or IP).
-pub fn validDomain(d: []const u8) bool {
-    if (d.len == 0 or d.len > 253) return false;
-    var it = std.mem.splitScalar(u8, d, '.');
-    var labels: usize = 0;
-    var last: []const u8 = "";
-    while (it.next()) |l| {
-        if (l.len == 0 or l.len > 63 or l[0] == '-' or l[l.len - 1] == '-') return false;
-        for (l) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-')) return false;
-        labels += 1;
-        last = l;
-    }
-    // A numeric last label would be an address.
-    return labels >= 2 and std.ascii.isAlphabetic(last[0]);
 }
