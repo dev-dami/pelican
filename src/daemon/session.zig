@@ -21,7 +21,7 @@ const Modules = modules.Modules;
 pub const default_name = "default";
 /// Sessions per instance at most (each is one small file; `list` reads all).
 pub const max_sessions: usize = 32;
-/// Largest session file `read` takes (d5-migrate checks its output against it).
+/// Largest session file `read` takes.
 pub const max_bytes = 64 * 1024;
 
 /// What a turn needs from a session (dx-harness reads `agent` as the
