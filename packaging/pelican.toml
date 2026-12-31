@@ -40,11 +40,8 @@ storage_max = "5GiB"        # workspace+upper per instance: prjquota if the data
 inodes_max = 1000000       # files+dirs per instance under the same quota; 0 = no limit
 pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
 swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
-profile = ""               # default [profiles.<name>] for spawn; "" = the values above
-lifecycle = ""             # default lifecycle policy for spawn; "" = persistent (v0.2)
 
 [scheduler]
-policy = "fair-share"
 memory_high_watermark = 0.85   # need 0 < low < high < 1
 memory_low_watermark = 0.65
 # Defaults below suit one VPS with about 20 active agents.
@@ -57,18 +54,6 @@ backfill_window = "1m"     # small requests may pass a blocked one this long
 head_timeout = "3m"        # then a blocked request preempts or fails; "0s" = never
 resume_backoff = "30s"     # an evicted instance waits this long to resume (doubles)
 calm_ticks = 3             # calm samples that waive the resume backoff
-# policy: "fair-share" (default) | "priority" (profile priority, highest first)
-# | "deadline" (turn deadline_ms, earliest first) | "bin-packing" (largest
-# that fits first) | "reserved" (the [scheduler.reserved.<name>] floors below)
-# | "external" (an operator process proposes orders and weights; Pelican
-# clamps them and falls back to fair-share on timeout or garbage).
-# [scheduler.external]
-# socket = "/run/pelican-sched.sock"   # JSON lines over a unix socket
-# timeout = "200ms"                     # 10ms..2s; then fair-share this tick
-# [scheduler.reserved.team-a]
-# owner = 1001                          # a uid, or profile = "<name>"
-# memory = "1GiB"                       # guaranteed, never lent to others
-# cpu_weight = 400                      # least split/CPU weight
 
 [hibernation]
 enabled = true
@@ -138,9 +123,6 @@ max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
 queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
 # Park ladder for instances with a live program (dev server, interactive session).
 park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
-reclaim_after = "0s"       # idle this long -> memory pushed to swap while frozen; "0s" = never
-                           # (needs host swap and instance.swap_max > 0)
-prefetch = true            # on wake, read swapped memory back before thaw (much faster wake)
 no_park = []               # instances never parked: names, or "prefix*"
 
 [metrics]
@@ -149,33 +131,6 @@ listen = ""                # "" = off; e.g. "127.0.0.1:9464"
 token_file = ""            # absolute path, 0600 file with a bearer token; "" = no auth
 per_instance = false       # instance/owner series; over HTTP only with token_file
 host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
-
-[storage]
-# Where checkpoint exports and offloaded workspaces go (not the live workspace). Read at daemon start.
-backend = "local"          # local (<data_dir>/store) | s3
-offload_after = "0s"       # evicted this long -> workspace archived to the backend, local copy freed; "0s" = never
-max_transfers = 4         # storage transfers at once, daemon-wide (offload, resume download, checkpoint export/import); one more is refused (busy)
-max_transfers_per_owner = 2 # the same per instance owner; admins are exempt
-# [storage.s3]
-# endpoint = "https://s3.eu-central-1.amazonaws.com"   # any S3-compatible endpoint (MinIO, R2, ...)
-# bucket = "pelican"
-# region = "eu-central-1"
-# prefix = "host-a/"
-# credentials = "s3-main"     # a [secrets.<name>] with kind = "aws-keys" ("<key id>:<secret key>")
-# credentials_file = ""       # or an AWS shared-credentials file (0600)
-# path_style = false          # true for MinIO-style https://endpoint/bucket/key
-# part_size = "64MiB"         # multipart upload above this size
-
-[isolation]
-# How instance processes are isolated. Read at daemon start; `pelican doctor` shows the backend and its caps.
-backend = "namespaces"     # namespaces (built-in rungs) | "extension:<name>" (docs/EXTENSIONS.md, capability isolation)
-
-[api]
-# Orchestration API: the v1 protocol over HTTP (docs/PROTOCOL.md "HTTP API"). Read at daemon start.
-listen = ""                # "" = off; "127.0.0.1:7070", "[::1]:7070" or "unix:/run/pelican/api.sock"
-                           # (loopback or unix only: put a TLS-terminating proxy in front)
-tokens_file = "/etc/pelican/api-tokens" # lines "<sha256 hex of token> <uid> [admin]"; 0600, daemon-owned; re-read on SIGHUP
-max_connections = 64      # API connections open at once
 
 [limits]
 # Protocol limits are operator ceilings: a client asks per connection (hello.limits)
@@ -191,22 +146,11 @@ max_upload = "4GiB"         # one streamed upload (upload.begin size)
 max_uploads = 8            # uploads open at once per connection
 upload_resume = "10m"      # an interrupted upload is kept this long for a resume
 turn_timeout = "10m"       # default turn timeout; a turn running longer is killed (its whole process tree)
-                           # (agents.turn_timeout is a deprecated alias: `pelican migrate --config` moves it here)
 max_turn_timeout = "6h"    # ceiling for a turn's --timeout
 on_disconnect = "cancel"   # "cancel" kills a dropped client's execs; "detach" keeps them (proc.attach)
 proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
 max_durable_procs = 32     # durable processes (exec --detach) per instance
 auto_wake = false          # true: a turn or exec on a hibernated instance resumes it first
-
-# Actions run a command in an instance when an event arrives. Example:
-# [actions.review]
-# on = "github.pull_request.opened"
-# instance = "review-agent"
-# command = ["agent", "review"]
-# hibernate_after = true
-# memory_max = "3GiB"      # optional, overrides instance.memory_max
-# cpu_weight = 200         # optional, overrides instance.cpu_weight
-# allow_unsafe_operands = false   # true: allow ${...} operands without a "--" before them
 
 # Harness adapters: any executable as an agent (`pelican spawn <n> --agent <name>`).
 # claude and codex are built in; [agents.claude] command = "..." is the same as
@@ -253,26 +197,8 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # hosts = ["github.com"]
 # grant = ["project:web"]
 
-# Resource profiles (`pelican spawn <n> --profile <name>`; [instance] profile is
-# the default). A key left out takes the [instance] value; every value is
-# clamped to the [instance] maxima (memory_max, storage_max, pids_max, swap_max),
-# raised to instance.memory_min, and cpu_max to host.cpu. Unknown keys are refused.
-# `config reload` applies a changed profile to running instances (memory, cpu,
-# pids, swap, storage and hibernate live; lifecycle and network at the next launch).
-# [profiles.small]
-# memory_min = "64MiB"       # guaranteed floor (the governor's memory_min)
-# memory_max = "512MiB"      # memory size; --memory may ask within min..max
-# storage_max = "2GiB"
-# cpu_weight = 50
-# cpu_max = 1.0              # cgroup cpu.max in CPUs; 0 = none
-# pids_max = 512
-# swap_max = "0"
-# hibernate = true           # false = never evicted or parked by the governor
-# lifecycle = "reactive"     # a [lifecycle.<name>] or a built-in mode name
-# network = "dev"            # a [networks.<name>] (below)
-
-# Networks (dx-net). Named policies for `spawn --network <name>` or a profile's
-# `network`; [instance.network] (same keys) replaces [security] network /
+# Networks (dx-net). Named policies for `spawn --network <name>`;
+# [instance.network] (same keys) replaces [security] network /
 # egress_allow as the default. Everything is a userspace relay into the
 # instance's own net namespace; the host namespace is never offered.
 # [networks.dev]
@@ -302,27 +228,4 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # relay_handshake_timeout_ms = 3000
 # relay_idle_timeout_s = 300
 # relay_dials_per_second = 20   # per instance namespace
-
-# Lifecycle policies (`pelican spawn <n> --lifecycle <name>`; else the profile's
-# lifecycle, else [instance] lifecycle; none = persistent, the v0.2 behaviour).
-# The mode names ephemeral, persistent, reactive, resident, scheduled and manual
-# are built-in policies; a table of the same name overrides one. Unknown keys
-# and unknown names are refused.
-#   ephemeral   destroyed when its program exits (or its first turn ends), at
-#               idle_timeout, or at max_lifetime (keep_workspace: hibernated)
-#   persistent  idle -> park -> hibernate after idle_timeout; pressure evicts
-#   reactive    never parked; hibernated after idle_timeout; a turn or exec
-#               resumes it (auto_resume, default true)
-#   resident    never parked, never evicted (counts in the non-evictable floor)
-#   scheduled   wakes on `schedule`, runs its program, hibernates when it exits
-#   manual      never hibernated by idle, never auto-resumed (`pelican resume`)
-# [lifecycle.nightly]
-# mode = "scheduled"
-# schedule = "0 3 * * *"     # 5-field cron (UTC) or "@every 10m"
-# idle_timeout = "5m"        # default hibernation.idle_timeout
-# auto_resume = true         # default: reactive true, manual false, else limits.auto_wake
-# eviction = "graceful"      # graceful (SIGTERM, wait grace, kill) | immediate
-# grace = "10s"
-# max_lifetime = "1h"        # ephemeral only
-# keep_workspace = false     # ephemeral only: hibernate instead of destroy
 

@@ -1794,8 +1794,8 @@ pub const default_template =
     \\# hosts = ["github.com"]
     \\# grant = ["project:web"]
     \\
-    \\# Networks (dx-net). Named policies for `spawn --network <name>` or a profile's
-    \\# `network`; [instance.network] (same keys) replaces [security] network /
+    \\# Networks (dx-net). Named policies for `spawn --network <name>`;
+    \\# [instance.network] (same keys) replaces [security] network /
     \\# egress_allow as the default. Everything is a userspace relay into the
     \\# instance's own net namespace; the host namespace is never offered.
     \\# [networks.dev]
@@ -1825,29 +1825,6 @@ pub const default_template =
     \\# relay_handshake_timeout_ms = 3000
     \\# relay_idle_timeout_s = 300
     \\# relay_dials_per_second = 20   # per instance namespace
-    \\
-    \\# Lifecycle policies (`pelican spawn <n> --lifecycle <name>`; else the profile's
-    \\# lifecycle, else [instance] lifecycle; none = persistent, the v0.2 behaviour).
-    \\# The mode names ephemeral, persistent, reactive, resident, scheduled and manual
-    \\# are built-in policies; a table of the same name overrides one. Unknown keys
-    \\# and unknown names are refused.
-    \\#   ephemeral   destroyed when its program exits (or its first turn ends), at
-    \\#               idle_timeout, or at max_lifetime (keep_workspace: hibernated)
-    \\#   persistent  idle -> park -> hibernate after idle_timeout; pressure evicts
-    \\#   reactive    never parked; hibernated after idle_timeout; a turn or exec
-    \\#               resumes it (auto_resume, default true)
-    \\#   resident    never parked, never evicted (counts in the non-evictable floor)
-    \\#   scheduled   wakes on `schedule`, runs its program, hibernates when it exits
-    \\#   manual      never hibernated by idle, never auto-resumed (`pelican resume`)
-    \\# [lifecycle.nightly]
-    \\# mode = "scheduled"
-    \\# schedule = "0 3 * * *"     # 5-field cron (UTC) or "@every 10m"
-    \\# idle_timeout = "5m"        # default hibernation.idle_timeout
-    \\# auto_resume = true         # default: reactive true, manual false, else limits.auto_wake
-    \\# eviction = "graceful"      # graceful (SIGTERM, wait grace, kill) | immediate
-    \\# grace = "10s"
-    \\# max_lifetime = "1h"        # ephemeral only
-    \\# keep_workspace = false     # ephemeral only: hibernate instead of destroy
     \\
 ;
 
