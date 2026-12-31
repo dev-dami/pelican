@@ -11,11 +11,9 @@ const Loop = loop_mod.Loop;
 const isolation = @import("../isolation/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const admit = @import("../governor/root.zig").admit;
-const admit_ext = @import("../governor/root.zig").external;
 const upload = @import("upload.zig");
 const durable_mod = @import("durable.zig");
 const metrics_mod = @import("metrics.zig");
-const api = @import("api.zig");
 const so_peerpidfd: u32 = 77; // SO_PEERPIDFD, Linux >= 6.5
 
 /// Every peer is identified by SO_PEERPIDFD (no pidfd = refused), so a
@@ -123,16 +121,6 @@ pub const Options = struct {
     metrics_scrapes_per_s: u32 = 20,
     /// Daemon restarts on this data dir (pelican_daemon_restarts_total).
     restarts: u64 = 0,
-    /// p6-api: the `[api] listen` socket (non-blocking), or -1; its bearer
-    /// tokens (the server owns the slice, gpa) and the file they came
-    /// from (re-read on SIGHUP / config.reload; "" = never). The server
-    /// copies the path at init and re-takes it from the live config on
-    /// every reload; it never keeps a pointer into the config arena.
-    api_fd: i32 = -1,
-    api_tokens: api.Tokens = .{},
-    api_tokens_file: []const u8 = "",
-    /// API connections open at once; more get 503 at accept.
-    api_max_conns: usize = 64,
 };
 
 /// Buffers above this are released once empty, so idle conns stay small.
@@ -141,7 +129,7 @@ const read_chunk: usize = 64 * 1024;
 /// stopExecs: pipe reads per exec when its leader already exited.
 const max_drain_chunks: u32 = 16;
 
-const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6, metrics_listen = 7, metrics_conn = 8, api_listen = 9, deferred = 10 };
+const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6, metrics_listen = 7, metrics_conn = 8 };
 
 /// One scrape on the `[metrics] listen` socket (c4-top): read the request
 /// head, answer once, close. Reachable by anyone who can connect, so
@@ -218,21 +206,7 @@ const Conn = struct {
     max_execs: u32 = 0,
     turn_timeout_ms: u64 = 0,
     on_disconnect: ?@import("../config/root.zig").OnDisconnect = null,
-    /// p6-api: an HTTP API connection (one request; the peer is the bearer
-    /// token's uid, not a socket credential). null = a unix-socket client.
-    http: ?*api.Http = null,
-    /// p6-api: the token carried the `admin` flag (as root / the daemon user).
-    admin_token: bool = false,
-    /// p6-api: SHA-256 of the token this connection authenticated with.
-    token_hash: [32]u8 = @splat(0),
 };
-
-/// The uid of an API connection before its token is checked: no owner,
-/// not an admin.
-const no_uid: u32 = std.math.maxInt(u32);
-
-/// p6-store: a request answered later (backend worker; deferred_take).
-const DeferredWait = struct { token: u64, conn_id: u32, req_id: u64 };
 
 const Waiter = struct {
     conn_id: u32,
@@ -269,7 +243,6 @@ const PendingEmit = struct {
     req_id: u64,
     seq: u64,
     delivered: u32,
-    actions: u32,
     /// Monotonic ms: answer `durable: false` if not durable by then.
     deadline: i64,
 };
@@ -448,30 +421,10 @@ pub const queue_update_ms: i64 = 1000;
 /// Position updates sent per pass at most; the rest go in later passes
 /// (round-robin over the queue, so every entry gets its turn).
 pub const max_queue_updates_per_pass: usize = 256;
-/// dx-sched: the largest `deadline_ms` a turn may carry.
-pub const max_deadline_ms: u64 = 7 * 24 * 3600 * 1000;
 pub const own_turn_why = "waiting for this instance's current turn (one turn at a time per instance)";
 const TurnQueue = admit.Queue(QueuedTurn);
 /// Prompt bytes held by queued turns at most (each prompt < 128 KiB).
 pub const max_queued_prompt_bytes: usize = 64 << 20;
-
-/// dx-sched: `status` scheduler line and `scheduler` object.
-fn schedStatus(a: std.mem.Allocator, o: *Obj, det: *std.json.Array, sc: be.Status.Scheduler) !void {
-    try det.append(.{ .string = try std.fmt.allocPrint(a, "scheduler: policy {s}; external {s} ({d} accepted, {d} refused){s}", .{ sc.policy, sc.external, sc.accepted, sc.refused, if (sc.external_active) "" else "; fair-share decides" }) });
-    var so = Obj.init(a);
-    try so.str(a, "policy", sc.policy);
-    try so.int(a, "reservations", sc.reservations);
-    var eo = Obj.init(a);
-    try eo.str(a, "status", sc.external);
-    try eo.boolean(a, "active", sc.external_active);
-    try eo.int(a, "accepted", sc.accepted);
-    try eo.int(a, "refused", sc.refused);
-    try eo.int(a, "dropped_ids", sc.dropped);
-    try eo.int(a, "clamped_weights", sc.clamped);
-    try eo.int(a, "last_ms", sc.last_ms);
-    try so.put(a, "external", eo.value());
-    try o.put(a, "scheduler", so.value());
-}
 
 pub const Server = struct {
     gpa: std.mem.Allocator,
@@ -481,11 +434,6 @@ pub const Server = struct {
     conns: std.AutoHashMapUnmanaged(u32, *Conn) = .empty,
     waiters: std.ArrayList(Waiter) = .empty,
     pending_emits: std.ArrayList(PendingEmit) = .empty,
-    /// p6-store: requests whose reply is deferred (the op runs on a backend
-    /// worker; `deferred_take` hands the reply). Their connection reads no
-    /// further request until it is answered.
-    deferreds: std.ArrayList(DeferredWait) = .empty,
-    next_token: u64 = 1,
     execs: std.ArrayList(*Exec) = .empty,
     /// dx-env: streamed `proc.attach` requests (pulled from the backend's
     /// output rings each step while any is open).
@@ -540,33 +488,17 @@ pub const Server = struct {
     /// ended and not re-attached yet).
     uploads: upload.Table = .{},
     durables: std.ArrayList(*Durable) = .empty,
-    /// p6-api: bearer tokens (gpa slice) and API connections open.
-    api_tokens: api.Tokens = .{},
-    api_open: usize = 0,
-    /// p6-api: owned copy (gpa) of the tokens-file path.
-    api_tokens_path: []u8 = &.{},
-
     pub fn init(gpa: std.mem.Allocator, backend: be.Backend, opts: Options) !Server {
         var l = try Loop.init();
         errdefer l.deinit();
         try l.add(opts.listen_fd, tagOf(.listen, 0), false);
         if (opts.signal_fd >= 0) try l.add(opts.signal_fd, tagOf(.signal, 0), false);
         if (opts.metrics_fd >= 0) try l.add(opts.metrics_fd, tagOf(.metrics_listen, 0), false);
-        if (opts.api_fd >= 0) try l.add(opts.api_fd, tagOf(.api_listen, 0), false);
-        if (backend.vt.deferred_fd) |f| {
-            const dfd = f(backend.ptr);
-            // A backend that defers replies must give a completion fd the
-            // loop watches; without one a deferred reply could never be
-            // sent (r215): start fails clearly.
-            if (dfd < 0) return error.CompletionEventFdUnavailable;
-            try l.add(dfd, tagOf(.deferred, 0), false);
-        }
         const now = loop_mod.nowMs();
         var m = metrics_mod.Collector.init(gpa);
         m.per_instance = opts.metrics_per_instance;
         m.restarts = opts.restarts;
-        var s: Server = .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms, .metrics = m, .mcache = .{ .arena = .init(gpa) }, .api_tokens = opts.api_tokens };
-        s.api_tokens_path = try gpa.dupe(u8, opts.api_tokens_file);
+        var s: Server = .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms, .metrics = m, .mcache = .{ .arena = .init(gpa) } };
         s.loadLastResults();
         return s;
     }
@@ -609,14 +541,11 @@ pub const Server = struct {
             self.destroyExec(e);
         }
         self.reaping.deinit(self.gpa);
-        self.deferreds.deinit(self.gpa);
         for (self.mconns.items) |m| self.freeMConn(m);
         self.mconns.deinit(self.gpa);
         self.metrics.deinit();
         self.mcache.arena.deinit();
         self.gpa.free(self.mhttp);
-        self.api_tokens.deinit(self.gpa);
-        self.gpa.free(self.api_tokens_path);
         self.loop.deinit();
     }
 
@@ -656,7 +585,7 @@ pub const Server = struct {
         for (self.waiters.items) |w| due = @min(due, w.deadline);
         var cit = self.conns.valueIterator();
         while (cit.next()) |c| {
-            if (c.*.partial_since != 0 and !self.deferredConn(c.*.id)) due = @min(due, c.*.partial_since + self.opts.body_timeout_ms);
+            if (c.*.partial_since != 0) due = @min(due, c.*.partial_since + self.opts.body_timeout_ms);
             due = @min(due, self.connDeadline(c.*));
         }
         if (self.reaping.items.len > 0) due = @min(due, now + 50);
@@ -684,9 +613,7 @@ pub const Server = struct {
             self.next_tick = loop_mod.nowMs() + self.opts.tick_ms;
             var ar = std.heap.ArenaAllocator.init(self.gpa);
             defer ar.deinit();
-            self.schedQueue(ar.allocator());
             self.backend.tick(ar.allocator());
-            for (self.backend.takeSchedTurns(ar.allocator())) |st| self.enqueueScheduled(ar.allocator(), st.name, st.prompt);
             self.drainBackend(ar.allocator());
             self.stopExecs(ar.allocator());
             self.expireUploads(ar.allocator(), loop_mod.nowMs());
@@ -723,8 +650,6 @@ pub const Server = struct {
             .listen => self.acceptAll(),
             .signal => self.onSignal(),
             .metrics_listen => self.acceptMetrics(),
-            .api_listen => self.acceptApi(),
-            .deferred => self.answerDeferred(),
             .metrics_conn => for (self.mconns.items, 0..) |m, i| if (m.id == id) {
                 self.onMConn(i, r);
                 break;
@@ -771,7 +696,6 @@ pub const Server = struct {
                         .ok => |note| self.log("SIGHUP: config reloaded{s}{s}", .{ if (note.len > 0) "; " else "", note }),
                         .fail => |f| self.log("SIGHUP: config reload failed ({s}): {s}", .{ f.code, f.message }),
                     }
-                    self.reloadApiTokens(ar.allocator(), null);
                 },
                 else => {},
             }
@@ -804,267 +728,6 @@ pub const Server = struct {
             self.admit(fd) catch {
                 _ = linux.close(fd);
             };
-        }
-    }
-
-    // ---- Orchestration API (card p6-api) ----
-
-    fn acceptApi(self: *Server) void {
-        var n: usize = 0;
-        while (n < self.opts.max_accepts_per_turn) : (n += 1) {
-            const r = linux.accept4(self.opts.api_fd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
-            switch (linux.errno(r)) {
-                .SUCCESS => {},
-                .INTR => continue,
-                .AGAIN => return,
-                else => |e| {
-                    self.log("api accept failed: {s}", .{@tagName(e)});
-                    return;
-                },
-            }
-            const fd: i32 = @intCast(r);
-            // The caps are checked before anything is allocated for it.
-            if (self.api_open >= self.opts.api_max_conns or self.conns.count() >= self.maxConns() or self.stopping) {
-                self.apiRawReject(fd, 503, protocol.code.busy, "too many API connections; retry later");
-                continue;
-            }
-            self.admitApi(fd) catch {
-                _ = linux.close(fd);
-            };
-        }
-    }
-
-    /// An answer written straight to a fresh socket, which is then closed.
-    fn apiRawReject(self: *Server, fd: i32, status: u16, code: []const u8, msg: []const u8) void {
-        defer _ = linux.close(fd);
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.gpa);
-        api.appendError(self.gpa, &out, status, code, msg) catch return;
-        _ = linux.sendto(fd, out.items.ptr, out.items.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
-    }
-
-    fn admitApi(self: *Server, fd: i32) !void {
-        if (self.opts.sndbuf) |sb| _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&sb), @sizeOf(u32));
-        const h = try self.gpa.create(api.Http);
-        errdefer self.gpa.destroy(h);
-        h.* = .{};
-        const c = try self.gpa.create(Conn);
-        errdefer self.gpa.destroy(c);
-        const now = loop_mod.nowMs();
-        // No uid until the token is checked: nothing runs before that.
-        c.* = .{ .id = self.newId(), .fd = fd, .uid = no_uid, .gid = no_uid, .opened_ms = now, .last_input_ms = now, .hello = true, .http = h };
-        try self.conns.put(self.gpa, c.id, c);
-        errdefer _ = self.conns.remove(c.id);
-        try self.loop.add(fd, tagOf(.conn, c.id), false);
-        self.api_open += 1;
-    }
-
-    /// The whole HTTP answer is this error; the connection closes after it.
-    fn httpFail(self: *Server, c: *Conn, status: u16, code: []const u8, msg: []const u8) void {
-        const h = c.http orelse return;
-        if (h.state != .done) {
-            api.appendError(self.gpa, &c.out, status, code, msg) catch {
-                c.closing = true;
-                return;
-            };
-            h.state = .done;
-        }
-        c.closing = true;
-        self.queued(c);
-    }
-
-    /// Request head -> auth -> route checks. True = go on to the body.
-    fn httpHead(self: *Server, c: *Conn, h: *api.Http, hd: api.Head) bool {
-        const rt = api.route(hd.path);
-        if (rt == .health) {
-            if (hd.method != .get) {
-                self.httpFail(c, 405, "method_not_allowed", "GET /v1/health");
-                return false;
-            }
-            api.appendResponse(self.gpa, &c.out, 200, "", "{\"result\":{\"version\":\"" ++ cli_version ++ "\"}}\n") catch {
-                c.closing = true;
-                return false;
-            };
-            h.state = .done;
-            c.closing = true;
-            self.queued(c);
-            return false;
-        }
-        const tok = if (hd.bearer) |b| self.api_tokens.find(b) else null;
-        if (tok == null) {
-            self.log("client {d}: API request refused: {s}", .{ c.id, if (hd.bearer == null) "no bearer token" else "unknown bearer token" });
-            self.httpFail(c, 401, "unauthorized", if (hd.bearer == null) "a bearer token is required (Authorization: Bearer <token>)" else "invalid bearer token");
-            return false;
-        }
-        const m = switch (rt) {
-            .method => |m| m,
-            .unknown_method => |n| {
-                var mb: [96]u8 = undefined;
-                self.httpFail(c, 404, protocol.code.unknown_method, std.fmt.bufPrint(&mb, "unknown method '{s}'", .{n}) catch "unknown method");
-                return false;
-            },
-            else => {
-                self.httpFail(c, 404, protocol.code.not_found, "no such endpoint: POST /v1/<method> or GET /v1/health");
-                return false;
-            },
-        };
-        if (hd.method != .post) {
-            self.httpFail(c, 405, "method_not_allowed", "methods are POST /v1/<method> with a JSON object body");
-            return false;
-        }
-        const len = hd.content_length orelse 0;
-        if (len > api.max_body) {
-            self.httpFail(c, 413, protocol.code.too_large, "request body larger than the protocol limit (1 MiB); send large data with upload.begin/upload.data");
-            return false;
-        }
-        if (self.tokenConns(c, tok.?.hash) >= api.perTokenCap(self.opts.api_max_conns)) {
-            self.log("client {d}: API request refused: token already holds {d} connection(s)", .{ c.id, api.perTokenCap(self.opts.api_max_conns) });
-            self.httpFail(c, 429, protocol.code.limit_reached, "this token already holds its share of the API connections (a quarter of api.max_connections); close one or wait");
-            return false;
-        }
-        c.uid = tok.?.uid;
-        c.gid = tok.?.gid;
-        c.admin_token = tok.?.admin;
-        c.token_hash = tok.?.hash;
-        h.method = m;
-        h.need = len;
-        h.state = .body;
-        c.inbuf.start += hd.head_len;
-        if (hd.expect_continue and c.inbuf.pending() < len) {
-            const line = "HTTP/1.1 100 Continue\r\n\r\n";
-            c.out.appendSlice(self.gpa, line) catch {
-                c.closing = true;
-                return false;
-            };
-            h.continued = true;
-            self.queued(c);
-        }
-        return true;
-    }
-
-    /// Open authenticated API connections (other than `except`) of the
-    /// token with this hash.
-    fn tokenConns(self: *Server, except: *const Conn, hash: [32]u8) usize {
-        var n: usize = 0;
-        var it = self.conns.valueIterator();
-        while (it.next()) |cp| {
-            const c = cp.*;
-            const h = c.http orelse continue;
-            if (c == except or c.closing or h.state == .head or h.state == .done) continue;
-            if (std.mem.eql(u8, &c.token_hash, &hash)) n += 1;
-        }
-        return n;
-    }
-
-    fn processHttp(self: *Server, c: *Conn) void {
-        const h = c.http.?;
-        while (!c.closing) {
-            switch (h.state) {
-                .dispatched, .done => {
-                    // One request per connection: more input is dropped.
-                    c.inbuf.start = c.inbuf.buf.items.len;
-                    return;
-                },
-                .head => switch (api.parseHead(c.inbuf.buf.items[c.inbuf.start..])) {
-                    .partial => return,
-                    .reject => |r| return self.httpFail(c, r.status, r.code, r.msg),
-                    .head => |hd| if (!self.httpHead(c, h, hd)) return,
-                },
-                .body => {
-                    const body = c.inbuf.takeRaw(h.need) orelse return;
-                    h.state = .dispatched;
-                    self.httpDispatch(c, h, body);
-                    return;
-                },
-            }
-        }
-    }
-
-    /// The body (a JSON object = `params`) becomes a v1 request that goes
-    /// through the same onRequest as a socket line.
-    fn httpDispatch(self: *Server, c: *Conn, h: *api.Http, body: []const u8) void {
-        var ar = std.heap.ArenaAllocator.init(self.gpa);
-        defer ar.deinit();
-        const a = ar.allocator();
-        var params: ?std.json.Value = null;
-        const text = std.mem.trim(u8, body, " \t\r\n");
-        if (text.len > 0) {
-            // Same nesting bound a socket line's params get (the wrapper
-            // adds the two levels the envelope takes); checked before any
-            // recursive parse.
-            const wrapped = std.fmt.allocPrint(a, "{{\"a\":{{\"b\":{s}}}}}", .{text}) catch return self.httpFail(c, 500, protocol.code.internal, "out of memory");
-            if (protocol.nestedTooDeep(a, wrapped))
-                return self.httpFail(c, 400, protocol.code.bad_params, std.fmt.comptimePrint("body is not valid JSON, or nests deeper than {d} levels", .{protocol.max_depth - 2}));
-            const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch |e| switch (e) {
-                error.OutOfMemory => return self.httpFail(c, 500, protocol.code.internal, "out of memory"),
-                else => return self.httpFail(c, 400, protocol.code.bad_request, "body is not valid JSON"),
-            };
-            if (v != .object and v != .null) return self.httpFail(c, 400, protocol.code.bad_params, "params must be a JSON object");
-            if (v == .object) params = v;
-        }
-        const rl = protocol.getField(params, "raw_len");
-        if (h.method == .upload_raw or (rl != null and rl.? != .null))
-            return self.httpFail(c, 400, protocol.code.bad_params, "raw bodies are a socket form; over HTTP send the bytes as base64 in params.data (write, upload.data)");
-        self.onRequest(c, a, .{ .id = 1, .method = h.method, .params = params });
-    }
-
-    /// SIGHUP / config.reload: re-take the tokens-file path from the live
-    /// config, then read the file again. Fail-closed: a failed read drops
-    /// every API token (logged) and every API connection, so a revocation
-    /// is never undone by an unreadable file; the next good reload restores
-    /// service. Connections whose token is gone, or whose uid, gid or admin
-    /// flag changed, are marked for close, never freed here: `current` is
-    /// the connection whose request is being handled (the handler still
-    /// answers it), and the reaper closes it after the response is out.
-    fn reloadApiTokens(self: *Server, a: std.mem.Allocator, current: ?*Conn) void {
-        if (self.opts.api_fd < 0) return;
-        if (self.backend.vt.api_tokens_file) |f| {
-            const np = f(self.backend.ptr, a);
-            if (np.len > 0 and !std.mem.eql(u8, np, self.api_tokens_path)) {
-                if (self.gpa.dupe(u8, np)) |d| {
-                    self.gpa.free(self.api_tokens_path);
-                    self.api_tokens_path = d;
-                } else |_| {
-                    // Never fall back to the old file: it may hold tokens
-                    // the new configuration revoked. Fail closed.
-                    self.log("api: out of memory taking the new tokens_file path; failing closed: all API tokens dropped until a reload succeeds", .{});
-                    var old = self.api_tokens;
-                    self.api_tokens = .{};
-                    old.deinit(self.gpa);
-                    self.dropStaleApiConns(&.{}, current);
-                    return;
-                }
-            }
-        }
-        if (self.api_tokens_path.len == 0) return;
-        var diag: api.Diag = .{};
-        const fresh = api.loadFile(self.gpa, self.api_tokens_path, &diag) catch |e| {
-            self.log("api: tokens not reloaded ({s}): {s}: {s}; failing closed: all API tokens dropped until a reload succeeds", .{ @errorName(e), self.api_tokens_path, diag.text() });
-            var old = self.api_tokens;
-            self.api_tokens = .{};
-            old.deinit(self.gpa);
-            self.dropStaleApiConns(&.{}, current);
-            return;
-        };
-        var old = self.api_tokens;
-        self.api_tokens = fresh;
-        old.deinit(self.gpa);
-        self.log("api: {d} token(s) reloaded from {s}", .{ fresh.list.len, self.api_tokens_path });
-        self.dropStaleApiConns(fresh.list, current);
-    }
-
-    fn dropStaleApiConns(self: *Server, list: []const api.Token, current: ?*Conn) void {
-        var it = self.conns.valueIterator();
-        while (it.next()) |cp| {
-            const c = cp.*;
-            const h = c.http orelse continue;
-            if (h.state == .head or h.state == .done or c.closing) continue;
-            if (api.identityHeld(list, c.token_hash, c.uid, c.gid, c.admin_token)) continue;
-            self.log("client {d}: its API token was revoked or changed; closing", .{c.id});
-            if (current == null or c != current.?)
-                self.sendError(c, 1, protocol.code.permission_denied, "the API token was revoked or changed; connection closed");
-            c.closing = true;
-            self.syncInterest(c);
         }
     }
 
@@ -1123,7 +786,7 @@ pub const Server = struct {
     }
 
     fn isAdmin(self: *const Server, c: *const Conn) bool {
-        return c.admin_token or self.opts.policy.isAdmin(c.uid);
+        return self.opts.policy.isAdmin(c.uid);
     }
 
     /// Admin-only request: answers permission_denied and returns false for others.
@@ -1154,10 +817,6 @@ pub const Server = struct {
     }
 
     fn freeConn(self: *Server, c: *Conn) void {
-        if (c.http) |h| {
-            self.gpa.destroy(h);
-            self.api_open -|= 1;
-        }
         self.loop.remove(c.fd);
         _ = linux.close(c.fd);
         c.inbuf.deinit(self.gpa);
@@ -1297,7 +956,6 @@ pub const Server = struct {
             tc.binding = "";
             c.status.turns = tc;
         }
-        c.status.scheduler = st.scheduler; // static strings only (dx-sched)
         c.status.gc = st.gc; // numbers only (c4-gc)
         const listed = switch (self.backend.list(a)) {
             .ok => |x| x,
@@ -1531,23 +1189,7 @@ pub const Server = struct {
             const victim = while (it.next()) |c| {
                 if (c.*.closing and c.*.out.items.len == 0) break c.*;
             } else return;
-            if (victim.http != null) apiLinger(victim.fd);
             self.drop(victim);
-        }
-    }
-
-    /// Before an API connection closes: signal the end of our answer and
-    /// discard what the peer already sent, so that closing with unread
-    /// input does not turn into a reset that destroys the response (a 413
-    /// for a body we never read).
-    fn apiLinger(fd: i32) void {
-        _ = linux.shutdown(fd, linux.SHUT.WR);
-        var sink: [16 * 1024]u8 = undefined;
-        var budget: usize = 4 << 20;
-        while (budget > 0) {
-            const r = linux.read(fd, &sink, sink.len);
-            if (linux.errno(r) != .SUCCESS or r == 0) return;
-            budget -|= r;
         }
     }
 
@@ -1569,9 +1211,6 @@ pub const Server = struct {
         while (it.next()) |cp| {
             const c = cp.*;
             if (c.partial_since == 0 or c.closing or now - c.partial_since < self.opts.body_timeout_ms) continue;
-            // A request buffered behind a deferred reply is not "partial":
-            // it waits its turn, not the client (r215).
-            if (self.deferredConn(c.id)) continue;
             const id: u64 = if (c.raw) |r| r.req_id else 0;
             self.log("client {d}: request not completed in {d} ms; closing", .{ c.id, self.opts.body_timeout_ms });
             self.sendError(c, id, protocol.code.timeout, "request line or raw body not completed in time; closing");
@@ -1584,13 +1223,6 @@ pub const Server = struct {
     /// When `c` must be closed for idling or a missing handshake.
     fn connDeadline(self: *Server, c: *const Conn) i64 {
         if (c.closing) return if (c.closing_ms == 0) loop_mod.nowMs() else c.closing_ms +| self.opts.close_timeout_ms;
-        if (c.http) |h| {
-            // The whole request within request_timeout_ms of the connect
-            // (slowloris); then, while it streams, no deadline of its own.
-            if (h.state == .head or h.state == .body) return c.opened_ms +| api.request_timeout_ms;
-            if (self.busyConn(c.id) or self.attachedConn(c.id)) return std.math.maxInt(i64);
-            return c.last_input_ms +| self.idleMs();
-        }
         if (!c.hello) return c.opened_ms +| self.opts.handshake_timeout_ms;
         // An attached terminal or process follower is a live session even
         // while nobody types and the process prints nothing (`pelican term`
@@ -1606,7 +1238,6 @@ pub const Server = struct {
 
     /// True while `conn_id` has an await or exec streaming.
     fn busyConn(self: *Server, conn_id: u32) bool {
-        if (self.deferredConn(conn_id)) return true;
         for (self.waiters.items) |w| if (w.conn_id == conn_id) return true;
         for (self.execs.items) |e| if (e.conn_id == conn_id) return true;
         // A turn waiting for an admission slot is in progress too.
@@ -1632,16 +1263,6 @@ pub const Server = struct {
             const c = cp.*;
             if (c.closing) continue;
             if (now < self.connDeadline(c)) continue;
-            if (c.http) |h| {
-                self.log("client {d}: API request timed out ({s}); closing", .{ c.id, @tagName(h.state) });
-                if (h.state == .head or h.state == .body)
-                    self.httpFail(c, 408, protocol.code.timeout, "request not completed in time; closing")
-                else
-                    self.sendError(c, 0, protocol.code.timeout, "connection idle too long; closing");
-                c.closing = true;
-                self.syncInterest(c);
-                continue;
-            }
             if (!c.hello) {
                 self.log("client {d}: no hello within {d} ms; closing", .{ c.id, self.opts.handshake_timeout_ms });
                 self.sendError(c, 0, protocol.code.timeout, "handshake not completed in time; closing");
@@ -1698,7 +1319,7 @@ pub const Server = struct {
                 c.inbuf.deinit(self.gpa);
                 c.inbuf = .{};
             }
-        } else if (c.partial_since == 0 and !self.deferredConn(c.id)) c.partial_since = loop_mod.nowMs();
+        } else if (c.partial_since == 0) c.partial_since = loop_mod.nowMs();
         if (eof) {
             // Keep the conn while it has streaming requests or output pending.
             c.closing = true;
@@ -1711,10 +1332,7 @@ pub const Server = struct {
     }
 
     fn processInput(self: *Server, c: *Conn) void {
-        if (c.http != null) return self.processHttp(c);
         while (!c.closing) {
-            // A deferred reply pending: the next request waits (order kept).
-            if (self.deferredConn(c.id)) return;
             if (c.raw) |raw| {
                 const body = c.inbuf.takeRaw(raw.len) orelse return;
                 c.raw = null;
@@ -1765,10 +1383,6 @@ pub const Server = struct {
     // ---- output ----
 
     fn queue(self: *Server, c: *Conn, msg: protocol.Message) void {
-        // An API connection's answer is complete once its final message
-        // went out; anything later (a stray event) is dropped.
-        if (c.http) |h| if (h.state == .done) return;
-        const mark = c.out.items.len;
         var aw: std.Io.Writer.Allocating = .fromArrayList(self.gpa, &c.out);
         protocol.encode(&aw.writer, msg) catch {
             c.out = aw.toArrayList();
@@ -1776,26 +1390,12 @@ pub const Server = struct {
             return;
         };
         c.out = aw.toArrayList();
-        self.httpFrame(c, mark);
         self.queued(c);
-    }
-
-    /// p6-api: turn the protocol line appended at `mark` into HTTP.
-    fn httpFrame(self: *Server, c: *Conn, mark: usize) void {
-        const h = c.http orelse return;
-        const final = api.frameTail(h, self.gpa, &c.out, mark) catch {
-            c.out.shrinkRetainingCapacity(mark);
-            c.closing = true;
-            return;
-        };
-        if (final) c.closing = true;
     }
 
     /// `line`: an encoded message whose id is 0 (`{"v":1,"id":0,...`),
     /// queued with `id` in its place.
     fn queueWithId(self: *Server, c: *Conn, line: []const u8, id: u64) void {
-        if (c.http) |h| if (h.state == .done) return;
-        const mark = c.out.items.len;
         const head = std.fmt.comptimePrint("{{\"v\":{d},\"id\":", .{protocol.version});
         std.debug.assert(std.mem.startsWith(u8, line, head ++ "0"));
         var num: [20]u8 = undefined;
@@ -1808,7 +1408,6 @@ pub const Server = struct {
         c.out.appendSliceAssumeCapacity(head);
         c.out.appendSliceAssumeCapacity(ids);
         c.out.appendSliceAssumeCapacity(tail);
-        self.httpFrame(c, mark);
         self.queued(c);
     }
 
@@ -1950,13 +1549,11 @@ pub const Server = struct {
                 if (std.mem.eql(u8, s, "create")) break :blk .create;
                 if (std.mem.eql(u8, s, "list")) break :blk .list;
                 if (std.mem.eql(u8, s, "rm")) break :blk .rm;
-                if (std.mem.eql(u8, s, "export")) break :blk .@"export";
-                if (std.mem.eql(u8, s, "import")) break :blk .import;
-                return self.sendError(c, req.id, protocol.code.bad_params, "params.op must be create, list, rm, export or import");
+                return self.sendError(c, req.id, protocol.code.bad_params, "params.op must be create, list or rm");
             },
         };
         const ck = protocol.getStr(p, "checkpoint");
-        if ((op == .restore or op == .rm or op == .@"export" or op == .import) and ck == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.checkpoint (checkpoint name) is required");
+        if ((op == .restore or op == .rm) and ck == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.checkpoint (checkpoint name) is required");
         const new_name = protocol.getStr(p, "new");
         if (op == .fork and new_name == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.new (the new instance's name) is required");
         // Restore stops the instance: its queued turns are dropped.
@@ -1964,66 +1561,10 @@ pub const Server = struct {
             self.turnq_sweep = true;
             self.turnq_dirty = true;
         };
-        const token: u64 = if (op == .@"export" or op == .import) self.newToken() else 0;
-        switch (f(self.backend.ptr, a, .{ .op = op, .name = name, .checkpoint = ck, .new_name = new_name, .caller = .{ .uid = c.uid, .gid = c.gid }, .token = token })) {
-            .fail => |e| if (be.isDeferred(e)) self.waitDeferred(c, req.id, token) else self.sendFail(c, req.id, e),
+        switch (f(self.backend.ptr, a, .{ .op = op, .name = name, .checkpoint = ck, .new_name = new_name, .caller = .{ .uid = c.uid, .gid = c.gid } })) {
+            .fail => |e| self.sendFail(c, req.id, e),
             .ok => |v| self.sendResult(c, req.id, v),
         }
-    }
-
-    // ---- p6-store: deferred replies ----
-
-    fn newToken(self: *Server) u64 {
-        const t = self.next_token;
-        self.next_token +%= 1;
-        if (self.next_token == 0) self.next_token = 1;
-        return t;
-    }
-
-    fn deferredConn(self: *const Server, conn_id: u32) bool {
-        for (self.deferreds.items) |d| if (d.conn_id == conn_id) return true;
-        return false;
-    }
-
-    /// The op runs on a backend worker: the reply goes out when it is done
-    /// (answerDeferred); the connection reads no further request meanwhile.
-    fn waitDeferred(self: *Server, c: *Conn, req_id: u64, token: u64) void {
-        self.deferreds.append(self.gpa, .{ .token = token, .conn_id = c.id, .req_id = req_id }) catch {
-            // The op still runs; this client gets an error, not its reply.
-            return self.sendError(c, req_id, protocol.code.internal, "out of memory (deferred reply); the operation goes on in the background");
-        };
-        // No partial-body timer while the reply is pending: whatever is
-        // buffered behind it waits for its turn (r215).
-        c.partial_since = 0;
-    }
-
-    /// The backend's deferred fd turned readable: send the finished replies
-    /// (to the connections still open), then serve the requests they held.
-    fn answerDeferred(self: *Server) void {
-        const f = self.backend.vt.deferred_take orelse return;
-        var ar = std.heap.ArenaAllocator.init(self.gpa);
-        defer ar.deinit();
-        const a = ar.allocator();
-        const done = f(self.backend.ptr, a);
-        for (done) |d| {
-            const i = for (self.deferreds.items, 0..) |w, k| {
-                if (w.token == d.token) break k;
-            } else continue;
-            const w = self.deferreds.swapRemove(i);
-            self.metricsDirty();
-            const c = self.conns.get(w.conn_id) orelse continue;
-            switch (d.result) {
-                .ok => |v| self.sendResult(c, w.req_id, v),
-                .fail => |e| self.sendFail(c, w.req_id, e),
-            }
-            if (!c.closing and c.http == null and c.inbuf.pending() > 0) {
-                self.processInput(c);
-                // What is still unparsed now starts its timer (a new
-                // deferred reply, if any, keeps it stopped).
-                if (c.inbuf.pending() == 0 and c.raw == null) c.partial_since = 0 else if (c.partial_since == 0 and !self.deferredConn(c.id)) c.partial_since = loop_mod.nowMs();
-            }
-        }
-        self.drainBackend(a);
     }
 
     fn requireName(self: *Server, c: *Conn, req: protocol.Request) ?[]const u8 {
@@ -2168,7 +1709,6 @@ pub const Server = struct {
                         try to.str(a, "gate", t.gate);
                         try o.put(a, "turns", to.value());
                     }
-                    if (s.scheduler) |sc| try schedStatus(a, &o, &det, sc);
                     if (s.gc) |g| {
                         var go = Obj.init(a);
                         try go.int(a, "last_ms", @as(u64, @intCast(@max(g.last_ms, 0))));
@@ -2213,7 +1753,6 @@ pub const Server = struct {
             .config_reload => if (self.requireAdmin(c, req.id, "config_reload")) switch (self.backend.reload(a)) {
                 .fail => |f| self.sendFail(c, req.id, f),
                 .ok => |note| {
-                    self.reloadApiTokens(a, c);
                     var o = Obj.init(a);
                     try o.boolean(a, "reloaded", true);
                     if (note.len > 0) try o.str(a, "note", note);
@@ -2231,9 +1770,7 @@ pub const Server = struct {
                     .memory_max = protocol.getU64(p, "memory_max"),
                     .cpu_weight = if (cw) |w| @intCast(w) else null,
                     .argv = argv,
-                    .profile = protocol.getStr(p, "profile"),
                     .network = protocol.getStr(p, "network"),
-                    .lifecycle = protocol.getStr(p, "lifecycle"),
                     .project = protocol.getStr(p, "project"),
                     .caller = .{ .uid = c.uid, .gid = c.gid },
                     .agent = if (protocol.getStr(p, "agent")) |k| .{
@@ -2273,16 +1810,6 @@ pub const Server = struct {
                 defer if (self.turnq.count() > 0) {
                     self.turnq_sweep = true;
                     self.turnq_dirty = true;
-                };
-                if (op == .@"resume") if (self.backend.vt.resume_async) |ra| {
-                    // p6-store: a download from the storage backend runs on a
-                    // worker; the reply waits for it (deferred).
-                    const token = self.newToken();
-                    switch (ra(self.backend.ptr, a, name, token)) {
-                        .fail => |f| if (be.isDeferred(f)) self.waitDeferred(c, req.id, token) else self.sendFail(c, req.id, f),
-                        .ok => |v| self.sendResult(c, req.id, v),
-                    }
-                    return;
                 };
                 switch (self.backend.lifecycle(a, name, op)) {
                     .fail => |f| self.sendFail(c, req.id, f),
@@ -2361,9 +1888,8 @@ pub const Server = struct {
                 if (std.mem.startsWith(u8, topic, "pelican.") or std.mem.startsWith(u8, topic, "instance.") or std.mem.startsWith(u8, topic, "host.storage"))
                     return self.sendError(c, req.id, protocol.code.permission_denied, "topics under pelican.*, instance.* and host.storage* are reserved for the daemon");
                 // Lifecycle events (`<id>.completed`, `<id>.failed`) come only
-                // from the daemon: a forged one would wake awaiters and fire
-                // actions. The backend also refuses any `<id>.*` of an
-                // existing instance.
+                // from the daemon: a forged one would wake awaiters. The
+                // backend also refuses any `<id>.*` of an existing instance.
                 if (protocol.isLifecycleTopic(topic))
                     return self.sendError(c, req.id, protocol.code.permission_denied, try std.fmt.allocPrint(a, "'{s}' is a lifecycle topic; only the daemon publishes <instance>.completed/.failed", .{topic}));
                 if (protocol.isDaemonTopic(topic))
@@ -2390,11 +1916,10 @@ pub const Server = struct {
                                 .req_id = req.id,
                                 .seq = seq,
                                 .delivered = @intCast(@min(delivered, std.math.maxInt(u32))),
-                                .actions = r.actions,
                                 .deadline = loop_mod.nowMs() + emit_durable_wait_ms,
                             });
                             self.answerEmits(false);
-                        } else self.sendEmit(c, req.id, seq, r.durable, delivered, r.actions);
+                        } else self.sendEmit(c, req.id, seq, r.durable, delivered);
                     },
                 }
             },
@@ -2719,12 +2244,7 @@ pub const Server = struct {
                     return;
                 };
                 self.turnq_timeout_ms = slots.queue_timeout_ms;
-                // dx-sched: start within this many ms (the `deadline` policy).
-                const deadline_ms: ?u64 = if (protocol.getU64(p, "deadline_ms")) |d| blk: {
-                    if (d > max_deadline_ms) return self.sendError(c, req.id, protocol.code.bad_params, try std.fmt.allocPrint(a, "deadline_ms {d} exceeds {d} (7 days)", .{ d, max_deadline_ms }));
-                    break :blk d;
-                } else null;
-                self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued, session, deadline_ms);
+                self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued, session);
             },
             .upload_begin => try self.uploadBegin(c, a, req),
             .port_forward, .port_close, .port_list => try self.portReq(c, a, req),
@@ -2847,8 +2367,7 @@ pub const Server = struct {
         const row = for (rows) |r| {
             if (std.mem.eql(u8, r.name, name)) break r;
         } else return true; // the request itself says not found
-        // dx-lifecycle: the instance's policy decides when the request does not.
-        if (!(asked orelse row.auto_resume orelse self.limits().l.auto_wake)) return true;
+        if (!(asked orelse self.limits().l.auto_wake)) return true;
         const st = row.state;
         if (!std.mem.eql(u8, st, "evicted") and !std.mem.eql(u8, st, "hibernated")) return true;
         switch (self.backend.lifecycle(a, name, .@"resume")) {
@@ -3248,7 +2767,7 @@ pub const Server = struct {
         }
     }
 
-    fn sendEmit(self: *Server, c: *Conn, id: u64, seq: u64, durable: bool, delivered: usize, acts: u32) void {
+    fn sendEmit(self: *Server, c: *Conn, id: u64, seq: u64, durable: bool, delivered: usize) void {
         var buf: [256]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
         const a = fba.allocator();
@@ -3256,7 +2775,6 @@ pub const Server = struct {
         o.int(a, "seq", seq) catch {};
         o.boolean(a, "durable", durable) catch {};
         o.int(a, "delivered", delivered) catch {};
-        o.int(a, "actions", acts) catch {};
         self.sendResult(c, id, o.value());
     }
 
@@ -3275,7 +2793,7 @@ pub const Server = struct {
                 i += 1;
                 continue;
             }
-            if (self.conns.get(pe.conn_id)) |c| self.sendEmit(c, pe.req_id, pe.seq, durable, pe.delivered, pe.actions);
+            if (self.conns.get(pe.conn_id)) |c| self.sendEmit(c, pe.req_id, pe.seq, durable, pe.delivered);
             _ = self.pending_emits.orderedRemove(i);
         }
     }
@@ -3495,7 +3013,7 @@ pub const Server = struct {
             .retried = true,
             .session = if (e.turn_session.len > 0) (self.gpa.dupe(u8, e.turn_session) catch &.{}) else &.{},
         };
-        _ = self.turnq.pushMeta(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q, self.backend.turnMeta(a, e.turn_name)) catch {
+        _ = self.turnq.push(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q) catch {
             self.gpa.free(nm);
             self.gpa.free(pr);
             return .{ .code = protocol.code.internal, .message = "out of memory" };
@@ -3618,9 +3136,8 @@ pub const Server = struct {
     /// Nothing starts here: the next loop pass dispatches (pumpTurns) and
     /// then announces what still waits (`<inst>.turn.queued`, and the
     /// `--detach` reply).
-    /// dx-sched: `deadline_ms` = start within this many ms (the `deadline`
-    /// policy; null = none). dx-env: `session` = the agent session.
-    fn enqueueTurn(self: *Server, c: *Conn, a: std.mem.Allocator, req_id: u64, name: []const u8, prompt: []const u8, timeout_s: ?u64, detach: bool, max_queued: u32, session: ?[]const u8, deadline_ms: ?u64) void {
+    /// dx-env: `session` = the agent session.
+    fn enqueueTurn(self: *Server, c: *Conn, a: std.mem.Allocator, req_id: u64, name: []const u8, prompt: []const u8, timeout_s: ?u64, detach: bool, max_queued: u32, session: ?[]const u8) void {
         const ck = self.backend.turnCheck(a, name) orelse be.TurnCheck{};
         if (ck.err) |f| return self.sendFail(c, req_id, f);
         const lq = self.limits().l;
@@ -3649,52 +3166,11 @@ pub const Server = struct {
             .owner = self.backend.owner(name),
             .session = if (session) |sn| (self.gpa.dupe(u8, sn) catch &.{}) else &.{},
         };
-        var meta = self.backend.turnMeta(a, name);
-        if (deadline_ms) |d| meta.deadline_ms = q.since_ms +| @as(i64, @intCast(d));
-        _ = self.turnq.pushMeta(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q, meta) catch {
+        _ = self.turnq.push(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q) catch {
             self.gpa.free(nm);
             self.gpa.free(pr);
             self.gpa.free(q.session);
             return self.sendError(c, req_id, protocol.code.internal, "out of memory");
-        };
-        self.turnq_bytes += pr.len;
-        self.turnq_dirty = true;
-    }
-
-    /// p6-fix: a lifecycle schedule tick's turn: queued like a `--detach`
-    /// turn with no client (events `<inst>.turn.*` go to its owner and to
-    /// `await`), owned by the instance's owner.
-    fn enqueueScheduled(self: *Server, a: std.mem.Allocator, name: []const u8, prompt: []const u8) void {
-        const ck = self.backend.turnCheck(a, name) orelse be.TurnCheck{};
-        if (ck.err) |f| return self.log("scheduled turn on {s}: skipped: {s}: {s}", .{ name, f.code, f.message });
-        const lq = self.limits().l;
-        if (prompt.len == 0 or prompt.len > lq.max_prompt_upload or self.turnq_bytes + self.uploads.prompt_bytes + prompt.len > lq.max_queued_prompts)
-            return self.log("scheduled turn on {s}: skipped: prompt does not fit the limits", .{name});
-        for (self.turnq.items.items) |e| if (std.mem.eql(u8, e.payload.name, name))
-            return self.log("scheduled turn on {s}: skipped: a turn is already queued", .{name});
-        const nm = self.gpa.dupe(u8, name) catch return;
-        const pr = self.gpa.dupe(u8, prompt) catch {
-            self.gpa.free(nm);
-            return;
-        };
-        const owner = self.backend.owner(name);
-        const q: QueuedTurn = .{
-            .conn_id = 0,
-            .req_id = 0,
-            .name = nm,
-            .prompt = pr,
-            .timeout_s = null,
-            .uid = owner orelse linux.geteuid(),
-            .gid = linux.getegid(),
-            .since_ms = loop_mod.nowMs(),
-            .created_ms = ck.created_ms,
-            .owner = owner,
-        };
-        const meta = self.backend.turnMeta(a, name);
-        _ = self.turnq.pushMeta(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q, meta) catch {
-            self.gpa.free(nm);
-            self.gpa.free(pr);
-            return;
         };
         self.turnq_bytes += pr.len;
         self.turnq_dirty = true;
@@ -3778,23 +3254,6 @@ pub const Server = struct {
         }
     }
 
-    /// dx-sched: hand the queued turns (bounded, no prompts) to the
-    /// backend before its tick, for an external proposer's snapshot.
-    fn schedQueue(self: *Server, a: std.mem.Allocator) void {
-        const n = @min(self.turnq.count(), 1024);
-        const v = a.alloc(admit_ext.QueuedTurn, n) catch return;
-        const now = loop_mod.nowMs();
-        for (self.turnq.items.items[0..n], v) |*e, *o| o.* = .{
-            .id = e.ticket,
-            .instance = e.inst,
-            .waited_ms = @intCast(@max(0, now - e.arrived_ms)),
-            .priority = e.meta.priority,
-            .memory = e.meta.memory,
-            .deadline_in_ms = if (e.meta.deadline_ms) |d| d - now else null,
-        };
-        self.backend.schedQueue(v);
-    }
-
     /// Heads tried per pump step when the first does not fit.
     const max_head_scan = 16;
 
@@ -3809,7 +3268,7 @@ pub const Server = struct {
         outer: while (self.turnq.count() > 0 and guard < 4096) : (guard += 1) {
             _ = ar.reset(.retain_capacity);
             const a = ar.allocator();
-            const hs = self.turnq.headsOrdered(a, self, turnBusy, max_head_scan, self.backend.turnOrder(), loop_mod.nowMs()) catch break;
+            const hs = self.turnq.heads(a, self, turnBusy, max_head_scan) catch break;
             // A head refused for its kind's memory keeps its round-robin
             // place: dispatching a later head past it leaves the cursor.
             var skipped = false;
@@ -3907,7 +3366,7 @@ pub const Server = struct {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
         const a = ar.allocator();
-        const ranks = self.turnq.ranksOrdered(a, self.backend.turnOrder(), loop_mod.nowMs()) catch return;
+        const ranks = self.turnq.ranks(a) catch return;
         var why: ?be.TurnSlots = null;
         // New entries first (each owes its first event / detach reply).
         if (fresh) for (self.turnq.items.items, 0..) |*e, i| {
@@ -4744,20 +4203,8 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
         }
     }
     try o.boolean(a, "has_program", r.has_program);
-    if (r.profile.len > 0) try o.str(a, "profile", r.profile);
-    if (r.lifecycle.len > 0) {
-        try o.str(a, "lifecycle", r.lifecycle);
-        try o.str(a, "lifecycle_mode", r.lifecycle_mode);
-        if (r.next_transition.len > 0) try o.str(a, "next_transition", r.next_transition);
-        if (r.next_transition_ms > 0) try o.int(a, "next_transition_ms", r.next_transition_ms);
-    }
     if (r.iid.len > 0) try o.str(a, "instance_id", r.iid);
     if (r.project.len > 0) try o.str(a, "project", r.project);
-    if (r.offload.len > 0) {
-        try o.str(a, "offload", r.offload);
-        try o.int(a, "offload_bytes", r.offload_bytes);
-        if (r.offload_backend.len > 0) try o.str(a, "offload_backend", r.offload_backend);
-    }
     if (r.park.len > 0) {
         try o.str(a, "park", r.park);
         try o.int(a, "swap_bytes", r.swap_bytes);
