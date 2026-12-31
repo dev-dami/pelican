@@ -931,7 +931,7 @@ resolves off loopback, the pre-auth cap, bounded stop). `tests/e2e/t_a2creds_gat
 and codex turns through the gateway: the mock sees the real key, the
 instance env only the placeholder; A's token is refused at B's gateway; a
 resume rotates it; after destroy it is refused; no real key in the data dir
-or log; status/events show the usage; the daily budget refuses. 
+or log; status/events show the usage; the daily budget refuses.
 
 ## 11a. Instances as environments (card dx-env, ADR 0002 §1)
 
