@@ -1,0 +1,55 @@
+# Pecks: the design we are building
+
+**The one thing:** run Claude Code on your repo, in a peck on your own VPS, from your laptop.
+A *peck* is a sandbox for one repo. Use the word "peck" in new commands, messages, docs and code.
+The existing daemon calls it an instance; do not mass-rename old code yet.
+
+Anything not needed for the one thing is being removed. Don't add options, modes or settings.
+
+## What people type
+
+```sh
+pelican login you@vps      # once, on the laptop
+pelican run ["prompt"]     # in a git repo: copy it over, open the real Claude Code screen in its peck
+pelican diff               # what Claude changed
+pelican apply              # bring it back as git branch pelican/<peck>
+pelican list | rm | allow <domain>
+pelican setup              # on the server
+```
+
+With no login saved, the same commands work directly on the server.
+
+## Two halves
+
+**Laptop:** one POSIX sh script, `src/client/pecks.sh`. It needs only `git` and `ssh`, and must work with macOS's
+/bin/sh and BSD tools. The binary embeds the same file and runs it for these commands on the server, so there is one
+implementation. `pelican client` prints it, which is how a laptop installs it.
+
+**Server verbs** the script calls, locally or over ssh. They are plumbing: not shown in `pelican --help`.
+
+| Command | Does | Owner |
+|---|---|---|
+| `pelican peck open <id>` | create the peck if missing, wake it if asleep. Prints one JSON line: `{"id","new","state"}` | path |
+| `pelican peck put <id>` | git bundle on stdin becomes the peck's `/workspace`, checked out on branch `pelican` | path |
+| `pelican peck get <id>` | commits Claude's leftover changes inside the peck, writes a git bundle to stdout | path |
+| `pelican peck list [--json]`, `pelican peck rm <id>` | | path |
+| `pelican peck live <id> [-- "prompt"]` | the live Claude screen on this terminal; starts Claude, or reconnects if it is running | engine |
+| `pelican peck allow <id> <domain>` | let this peck reach one domain, without losing its files or conversation | engine |
+
+`<id>` is `[a-z0-9-]{1,32}`: the folder name plus a short hash of machine and path.
+
+**Wire contract:** `proc.start` accepts `"agent": true` with `"name": "claude"`, a `pty`, and `argv` holding only extra
+CLI arguments (it may be empty). The daemon picks the binary, environment, gateway and home files itself.
+
+## Rules that must hold
+
+1. The real key never enters a peck: not its env, files, args or output. Claude gets a placeholder and the gateway.
+2. A peck can do nothing outside itself except ask the daemon. Network is off by default.
+3. The host never runs git, or any program, on files a peck wrote. Git runs inside the peck. On the laptop a returned
+   bundle is fetched with `transfer.fsckObjects=true` into `refs/pelican/<id>`; nothing is checked out and no hook runs.
+4. The user's repo and working tree are never changed, except that `apply` creates a branch.
+5. `run` sends uncommitted and untracked work too, but never git-ignored files.
+6. Closing the terminal or losing ssh must not stop Claude. `run` reconnects.
+7. No KVM, no VMs, no LVM, no special disk setup.
+8. Never weaken an isolation, seccomp, Landlock, uid or path check to make something pass.
+
