@@ -123,10 +123,10 @@ test "segments that are not bare keys are written quoted" {
     const a = ar.allocator();
     var d: toml.Diag = .{};
     const empty = try toml.parse(a, "", &d);
-    const out = try setValue(a, "", empty, "actions.fix]\"\\ x.on", "1");
-    try t.expectEqualStrings("[actions.\"fix]\\\"\\\\ x\"]\non = 1\n", out);
+    const out = try setValue(a, "", empty, "providers.fix]\"\\ x.upstream", "1");
+    try t.expectEqualStrings("[providers.\"fix]\\\"\\\\ x\"]\nupstream = 1\n", out);
     const back = try toml.parse(a, out, &d);
-    try t.expectEqual(@as(i64, 1), back.find("actions.fix]\"\\ x.on").?.value.int);
+    try t.expectEqual(@as(i64, 1), back.find("providers.fix]\"\\ x.upstream").?.value.int);
 }
 
 test "multi-line array value is replaced whole" {
@@ -134,10 +134,10 @@ test "multi-line array value is replaced whole" {
     defer ar.deinit();
     const a = ar.allocator();
     var d: toml.Diag = .{};
-    const text = "[actions.t]\ncommand = [\n  \"make\",\n  \"test\",\n] # run\non = \"x\"\n";
+    const text = "[providers.t]\nextra_calls = [\n  \"POST /a\",\n  \"POST /b\",\n] # run\npreset = \"local\"\n";
     const doc = try toml.parse(a, text, &d);
-    const out = try setValue(a, text, doc, "actions.t.command", "[\"true\"]");
-    try t.expectEqualStrings("[actions.t]\ncommand = [\"true\"] # run\non = \"x\"\n", out);
+    const out = try setValue(a, text, doc, "providers.t.extra_calls", "[\"POST /c\"]");
+    try t.expectEqualStrings("[providers.t]\nextra_calls = [\"POST /c\"] # run\npreset = \"local\"\n", out);
 }
 
 test "a table made only by a sub-table header gets its own [header]" {
