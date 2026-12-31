@@ -193,7 +193,7 @@ pub fn validateKey(raw: []const u8) KeyError![]const u8 {
 /// interrupted one. Bytes stay in `buf`; nothing is copied to the arena.
 pub fn readKey(arena: std.mem.Allocator, ctx: *Ctx, buf: []u8, key_file: ?[]const u8) anyerror!?[]const u8 {
     _ = arena;
-    const raw = if (key_file) |path| (try readKeyFile(ctx, path, buf)) else (try promptKey(ctx, buf)) orelse return null;
+    const raw = (if (key_file) |path| try readKeyFile(ctx, path, buf) else try promptKey(ctx, buf)) orelse return null;
     return validateKey(raw) catch |e| {
         switch (e) {
             error.Empty => try ctx.err.print("pelican setup: the key is empty\n", .{}),
@@ -252,8 +252,9 @@ fn readKeyFile(ctx: *Ctx, path: []const u8, buf: []u8) anyerror!?[]const u8 {
 }
 
 /// Read one hidden line from the terminal. Signals that would kill us are
-/// blocked for the duration, so the `defer`s restoring the terminal (and
-/// then the signal mask) always run before a pending signal is delivered.
+/// blocked for the duration and watched through a signalfd, so Ctrl-C ends the
+/// prompt at once. The `defer`s restore the terminal and then the signal mask,
+/// and only then is the still-pending signal delivered.
 fn promptKey(ctx: *Ctx, buf: []u8) anyerror!?[]const u8 {
     var saved: linux.termios = undefined;
     if (linux.errno(linux.tcgetattr(0, &saved)) != .SUCCESS) {
@@ -262,7 +263,7 @@ fn promptKey(ctx: *Ctx, buf: []u8) anyerror!?[]const u8 {
     }
     var old_set: linux.sigset_t = undefined;
     var block = linux.sigemptyset();
-    for ([_]u6{ .INT, .TERM, .HUP }) |s| linux.sigaddset(&block, s);
+    for ([_]linux.SIG{ .INT, .QUIT, .TERM, .HUP }) |s| linux.sigaddset(&block, s);
     if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &block, &old_set)) != .SUCCESS) {
         try ctx.err.print("pelican setup: cannot block signals while reading the key\n", .{});
         return null;
@@ -270,6 +271,13 @@ fn promptKey(ctx: *Ctx, buf: []u8) anyerror!?[]const u8 {
     // Restores the mask last: a pending signal is delivered after the
     // terminal is back to its old state.
     defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old_set, null);
+    const sr = linux.signalfd(-1, &block, linux.SFD.CLOEXEC);
+    if (linux.errno(sr) != .SUCCESS) {
+        try ctx.err.print("pelican setup: cannot watch for signals while reading the key\n", .{});
+        return null;
+    }
+    const sfd: i32 = @intCast(sr);
+    defer _ = linux.close(sfd);
     {
         var t = saved;
         t.lflag.ECHO = false;
@@ -279,15 +287,29 @@ fn promptKey(ctx: *Ctx, buf: []u8) anyerror!?[]const u8 {
             return null;
         }
     }
-    defer _ = linux.tcsetattr(0, .NOW, &saved);
+    // FLUSH: a half-typed key must not be left for the shell to read.
+    defer _ = linux.tcsetattr(0, .FLUSH, &saved);
 
     try ctx.err.print("pelican setup: paste the Claude API key (input hidden): ", .{});
+    try ctx.err.flush();
     var n: usize = 0;
     var too_long = false;
     while (true) {
         if (n == buf.len) {
             too_long = true;
             break;
+        }
+        var fds = [_]linux.pollfd{
+            .{ .fd = 0, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = sfd, .events = linux.POLL.IN, .revents = 0 },
+        };
+        const pr = linux.poll(&fds, fds.len, -1);
+        if (linux.errno(pr) == .INTR) continue;
+        if (linux.errno(pr) != .SUCCESS or fds[1].revents != 0) {
+            // Left pending on purpose: restoring the mask delivers it.
+            try ctx.err.print("\npelican setup: interrupted; no key taken\n", .{});
+            try ctx.err.flush();
+            return null;
         }
         const rr = linux.read(0, buf[n..].ptr, buf.len - n);
         switch (linux.errno(rr)) {
