@@ -140,12 +140,6 @@ fn readAt(m: *Modules, a: std.mem.Allocator, rel: [:0]const u8) ?[]u8 {
     return buf[0..n];
 }
 
-/// d5-migrate's check of a converted v0.2 agent.json: `read` takes it
-/// whole (not past the cap) and decodes it as session `default`.
-pub fn acceptsMigrated(a: std.mem.Allocator, bytes: []const u8) bool {
-    return bytes.len <= max_bytes and decode(a, default_name, bytes) != null;
-}
-
 /// Session `name` of instance `inst`; null = no such session. `default`
 /// falls back to a v0.2 `agent.json`.
 pub fn read(m: *Modules, a: std.mem.Allocator, inst: []const u8, name: []const u8) ?turn.Meta {
