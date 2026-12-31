@@ -248,6 +248,12 @@ snapshot() {
 	printf '%s\n' "$objects" >"$bare/objects/info/alternates" || die 'cannot create the snapshot store'
 
 	parent=$(g rev-parse -q --verify 'HEAD^{commit}') || parent=
+	# Skip marks (sparse checkouts, or set by hand) are copied to the temporary
+	# index, so those files keep their committed version and are not deletions.
+	g ls-files -t >"$tmp/tagged" || die 'cannot list the repository files'
+	sed -n 's/^S //p' "$tmp/tagged" >"$tmp/skipped" || die 'cannot list the repository files'
+	sparse=
+	[ "$(g config --bool core.sparseCheckout)" != true ] || sparse=--sparse
 	(
 		GIT_INDEX_FILE=$tmp/index
 		GIT_OBJECT_DIRECTORY=$bare/objects
@@ -257,11 +263,9 @@ snapshot() {
 		else
 			g read-tree --empty || exit 1
 		fi
-		# A sparse checkout keeps files off disk; they are not deletions.
-		if [ "$(g config --bool core.sparseCheckout)" = true ]; then
-			g sparse-checkout reapply >/dev/null 2>&1 || exit 3
-		fi
-		g add -A -- . || exit 1
+		g update-index --skip-worktree --stdin <"$tmp/skipped" || exit 1
+		# shellcheck disable=SC2086
+		g add $sparse -A -- . || exit 1
 		g ls-files --stage >"$tmp/staged" || exit 1
 		if LC_ALL=C grep -q '^160000 ' "$tmp/staged"; then
 			exit 2
@@ -279,7 +283,6 @@ snapshot() {
 	case $? in
 	0) ;;
 	2) die 'submodules and nested git repositories are not supported yet' ;;
-	3) die 'this sparse checkout cannot be copied; run: git sparse-checkout disable' ;;
 	*) die 'could not snapshot the repository' ;;
 	esac
 	IFS= read -r snap <"$tmp/snap" || die 'could not snapshot the repository'
