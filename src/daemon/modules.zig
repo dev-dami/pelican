@@ -27,6 +27,7 @@ const loop_mod = @import("loop.zig");
 const fsx = @import("fsx.zig");
 const turn_mod = @import("turn.zig");
 const proc_mod = @import("proc.zig");
+const interactive = @import("interactive.zig");
 const session_mod = @import("session.zig");
 const admission = @import("admission.zig");
 const storage = @import("storage.zig");
@@ -636,6 +637,8 @@ pub const Modules = struct {
     }
 
     pub fn deinit(self: *Modules) void {
+        // First: live Claude gateways stop and save while everything is open.
+        interactive.shutdownAll(self);
         net_mod.deinit(self);
         self.reasons.deinit();
         if (self.dispatcher) |*d| d.deinit(self.gpa);
@@ -3510,6 +3513,8 @@ pub const Modules = struct {
         v.session_open = sessionOpenVt;
         v.session_list = sessionListVt;
         v.session_close = sessionCloseVt;
+        v.proc_agent_live = procAgentLiveVt;
+        if (@hasDecl(net_mod, "allowPeck")) v.peck_allow = peckAllowVt;
         v.gc = gcVt;
         v.limits = limitsVt;
         v.upload_fs = uploadFsVt;
@@ -3539,7 +3544,7 @@ pub const Modules = struct {
         const rname = if (std.mem.eql(u8, spec.restart, "on-failure")) "on_failure" else if (std.mem.eql(u8, spec.restart, "on-resume")) "on_resume" else spec.restart;
         const restart = std.meta.stringToEnum(proc_mod.Restart, rname) orelse
             return be.fail([]const u8, protocol.code.bad_params, "restart must be never, on-failure, on-resume or always");
-        return switch (proc_mod.start(self, a, caller, instance_name, .{ .name = spec.name, .argv = spec.argv, .env = spec.env, .cwd = spec.cwd, .restart = restart, .pty = if (spec.pty) |t| .{ .rows = t.rows, .cols = t.cols } else null })) {
+        return switch (proc_mod.start(self, a, caller, instance_name, .{ .name = spec.name, .argv = spec.argv, .env = spec.env, .cwd = spec.cwd, .restart = restart, .pty = if (spec.pty) |t| .{ .rows = t.rows, .cols = t.cols } else null, .agent = spec.agent })) {
             .fail => |f| .{ .fail = f },
             .ok => |r| .{ .ok = r.proc },
         };
@@ -3563,10 +3568,12 @@ pub const Modules = struct {
     }
 
     fn procResizeVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, rows: u16, cols: u16) be.Outcome(void) {
+        if (std.mem.eql(u8, proc_name, interactive.proc_name)) if (interactive.wake(me(p), a, instance_name)) |why| return be.fail(void, protocol.code.invalid_state, why);
         return proc_mod.resize(me(p), a, instance_name, proc_name, rows, cols);
     }
 
     fn procInputVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, data: []const u8, eof: bool) be.Outcome(usize) {
+        if (std.mem.eql(u8, proc_name, interactive.proc_name)) if (interactive.wake(me(p), a, instance_name)) |why| return be.fail(usize, protocol.code.invalid_state, why);
         return proc_mod.input(me(p), a, instance_name, proc_name, data, eof);
     }
 
@@ -3578,7 +3585,22 @@ pub const Modules = struct {
     }
 
     fn procAttachedVt(p: *anyopaque, instance_name: []const u8, proc_name: []const u8, serial: u64, up: bool) void {
-        proc_mod.attachDelta(me(p), instance_name, proc_name, serial, up);
+        const self = me(p);
+        if (up and std.mem.eql(u8, proc_name, interactive.proc_name)) {
+            var ar = std.heap.ArenaAllocator.init(self.gpa);
+            defer ar.deinit();
+            if (interactive.wake(self, ar.allocator(), instance_name)) |why| self.say("peck live {s}: {s}", .{ instance_name, why });
+        }
+        proc_mod.attachDelta(self, instance_name, proc_name, serial, up);
+    }
+
+    fn procAgentLiveVt(p: *anyopaque, instance_name: []const u8) bool {
+        return interactive.isLive(me(p), instance_name);
+    }
+
+    fn peckAllowVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, domain: []const u8) be.Outcome(void) {
+        if (@hasDecl(net_mod, "allowPeck")) return net_mod.allowPeck(me(p), a, instance_name, domain);
+        unreachable; // wired only when net.zig has it
     }
 
     fn sessionOpenVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, spec: be.SessionOpen) be.Outcome(void) {
@@ -3619,6 +3641,8 @@ pub const Modules = struct {
         _ = self.st.get(instance_name) catch |e| return be.lookupError(V, a, instance_name, e);
         if (self.turns.map.get(instance_name)) |t| if (std.mem.eql(u8, t.sess, sn))
             return be.fail(V, protocol.code.busy, "a turn is running in this session; wait for it or cancel it first");
+        if (interactive.liveSession(self, instance_name)) |ls| if (std.mem.eql(u8, ls, sn))
+            return be.fail(V, protocol.code.busy, "Claude is live in this session; end it first");
         // c4-gc: keep the harness id so the transcript is known as a closed session's.
         const closed_id: ?[]const u8 = if (session_mod.read(self, a, instance_name, sn)) |sm| sm.session else null;
         const removed = session_mod.remove(self, instance_name, sn) catch |e|
@@ -3762,7 +3786,11 @@ pub const Modules = struct {
 
     fn turnCheckVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
         if (me(p).brokenRefusal(a, name)) |e| return .{ .err = e };
-        return admission.check(me(p), a, name);
+        var out = admission.check(me(p), a, name);
+        // A live Claude: no turn is started or left queued behind it.
+        if (interactive.isLive(me(p), name))
+            out.err = .{ .code = protocol.code.busy, .message = interactive.busy_msg };
+        return out;
     }
 
     fn ownerOf(p: *anyopaque, name: []const u8) ?u32 {
