@@ -17,6 +17,7 @@ pub const governor = @import("governor/root.zig");
 pub const protocol = @import("protocol/root.zig");
 pub const daemon = @import("daemon/root.zig");
 pub const client = @import("client/root.zig");
+pub const peck = @import("client/peck.zig");
 pub const extensions = @import("extensions/root.zig");
 pub const images = @import("images/root.zig");
 pub const agents = @import("agents/root.zig");
@@ -28,6 +29,9 @@ pub const Route = struct {
     /// One or two command words, e.g. "spawn" or "config get".
     name: []const u8,
     run: CmdFn,
+    /// The arguments are passed on untouched: no `--help` interception, so a
+    /// prompt that is literally `--help` (or starts with `-`) survives.
+    passthrough: bool = false,
 };
 
 /// A client-side primitive: the CLI command sends `method` to the daemon.
@@ -42,6 +46,27 @@ fn viaClient(comptime method: protocol.Method) CmdFn {
 /// `config set` writes the file, then reloads a running daemon.
 fn configSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     return config.cmdSetWith(ctx, args, client.reloadAfterSet);
+}
+
+/// A public peck command: the embedded script runs with `verb` as `$1` and
+/// the rest of argv untouched.
+fn scriptVerb(comptime verb: []const u8) CmdFn {
+    return struct {
+        fn run(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
+            return peck.runScript(ctx, verb, args);
+        }
+    }.run;
+}
+
+/// `list --json` is the binary's legacy instance JSON; bare `list` is the
+/// script's list of pecks.
+fn listCmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
+    for (args) |x| {
+        if (std.mem.eql(u8, x, "--")) break;
+        if (std.mem.eql(u8, x, "--json") or std.mem.eql(u8, x, "--json=true"))
+            return client.cmd(ctx, .list, args);
+    }
+    return peck.runScript(ctx, "list", args);
 }
 
 pub const routes = [_]Route{
@@ -62,7 +87,17 @@ pub const routes = [_]Route{
     .{ .name = "hibernate", .run = viaClient(.hibernate) },
     .{ .name = "resume", .run = viaClient(.@"resume") },
     .{ .name = "destroy", .run = viaClient(.destroy) },
-    .{ .name = "list", .run = viaClient(.list) },
+    .{ .name = "list", .run = listCmd },
+    .{ .name = "rm", .run = scriptVerb("rm") },
+    .{ .name = "run", .run = scriptVerb("run"), .passthrough = true },
+    .{ .name = "diff", .run = scriptVerb("diff") },
+    .{ .name = "apply", .run = scriptVerb("apply") },
+    .{ .name = "allow", .run = scriptVerb("allow") },
+    .{ .name = "login", .run = scriptVerb("login") },
+    .{ .name = "logout", .run = scriptVerb("logout") },
+    .{ .name = "peck", .run = peck.cmd },
+    .{ .name = "client", .run = peck.cmdClient },
+    .{ .name = "setup", .run = @import("setup.zig").cmd },
     .{ .name = "status", .run = viaClient(.status) },
     .{ .name = "proc start", .run = viaClient(.proc_start) },
     .{ .name = "proc ls", .run = viaClient(.proc_list) },
@@ -121,7 +156,7 @@ pub fn dispatch(ctx: *Ctx, argv: []const []const u8) u8 {
         cli.writeUsage(ctx.err) catch {};
         return exit.usage;
     };
-    if (cli.wantsHelp(m.rest)) {
+    if (!m.route.passthrough and cli.wantsHelp(m.rest)) {
         _ = cli.writeCommandHelp(ctx.out, m.route.name) catch {};
         return exit.ok;
     }
@@ -204,6 +239,30 @@ test "spawn without a name is a usage error; --help, -h and --version answer" {
     out.end = 0;
     try std.testing.expectEqual(exit.ok, dispatch(&ctx, &.{ "spawn", "--help" }));
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "spawn") != null);
+}
+
+test "peck card: the peck, client, setup and script routes exist" {
+    const v = @import("client/peck.zig");
+    try std.testing.expect(v.validId("web"));
+    try std.testing.expect(!v.validId("-web"));
+    for ([_][]const []const u8{
+        &.{ "peck", "open", "web" },
+        &.{"client"},
+        &.{"setup"},
+        &.{"run"},
+        &.{"diff"},
+        &.{"apply"},
+        &.{"login"},
+        &.{"logout"},
+        &.{"rm"},
+        &.{"allow"},
+        &.{"list"},
+    }) |argv| try std.testing.expect(match(argv) != null);
+    // A two-word engine route still wins over the single `peck` route.
+    try std.testing.expectEqualStrings("peck", match(&.{ "peck", "live", "web" }).?.route.name);
+    // `run` passes its arguments through: a prompt that is `--help` is a prompt.
+    try std.testing.expect(match(&.{ "run", "--help" }).?.route.passthrough);
+    try std.testing.expect(!match(&.{ "diff", "--help" }).?.route.passthrough);
 }
 
 test {
