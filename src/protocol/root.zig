@@ -87,6 +87,8 @@ pub const Method = enum {
     port_forward,
     port_close,
     port_list,
+    /// Let a peck reach one more domain.
+    peck_allow,
 
     /// Dotted wire names (`config.reload`, `proc.start`, `upload.begin`, ...).
     const dotted = [_]struct { m: Method, w: []const u8 }{
@@ -108,6 +110,7 @@ pub const Method = enum {
         .{ .m = .port_forward, .w = "port.forward" },
         .{ .m = .port_close, .w = "port.close" },
         .{ .m = .port_list, .w = "port.list" },
+        .{ .m = .peck_allow, .w = "peck.allow" },
     };
 
     pub fn wireName(m: Method) []const u8 {
@@ -652,6 +655,9 @@ const param_rules = [_]ParamRule{
     .{ .method = .proc_start, .key = "env", .kind = .str_array },
     .{ .method = .proc_start, .key = "cwd", .kind = .string },
     .{ .method = .proc_start, .key = "restart", .kind = .string },
+    .{ .method = .proc_start, .key = "agent", .kind = .boolean },
+    .{ .method = .peck_allow, .key = "instance", .kind = .string },
+    .{ .method = .peck_allow, .key = "domain", .kind = .string },
     .{ .method = .proc_list, .key = "instance", .kind = .string },
     .{ .method = .proc_attach, .key = "instance", .kind = .string },
     .{ .method = .proc_attach, .key = "proc", .kind = .string },

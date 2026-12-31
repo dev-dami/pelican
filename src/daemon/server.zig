@@ -14,6 +14,7 @@ const admit = @import("../governor/root.zig").admit;
 const admit_ext = @import("../governor/root.zig").external;
 const upload = @import("upload.zig");
 const durable_mod = @import("durable.zig");
+const interactive = @import("interactive.zig");
 const metrics_mod = @import("metrics.zig");
 const api = @import("api.zig");
 const so_peerpidfd: u32 = 77; // SO_PEERPIDFD, Linux >= 6.5
@@ -2427,6 +2428,10 @@ pub const Server = struct {
                 if (!detach and self.countFor(c.id).execs >= self.maxExecs(c))
                     return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs on this connection (max {d}; ask up to limits.max_execs_per_connection = {d} in hello.limits.max_execs)", .{ self.maxExecs(c), self.execCeiling() }));
                 if (pname) |n| if (!validProcName(n)) return self.sendError(c, req.id, protocol.code.bad_params, "params.proc must be 1..64 chars of [A-Za-z0-9._-], not starting with '-' or '.'");
+                // proc.attach takes a durable exec first: it may not take a
+                // live Claude's name.
+                if (pname) |n| if (std.mem.eql(u8, n, interactive.proc_name)) if (self.backend.vt.proc_agent_live) |live| if (live(self.backend.ptr, name))
+                    return self.sendError(c, req.id, protocol.code.exists, "the name 'claude' is taken by the live Claude of this instance");
                 if (detach or pname != null) if (try self.durableRefusal(a, name, pname)) |why| return self.sendError(c, req.id, why.code, why.message);
                 if (!try self.wakeFor(c, a, req.id, name, protocol.getBool(p, "wake"))) return;
                 switch (self.backend.exec(a, .{ .uid = c.uid, .gid = c.gid }, name, argv)) {
@@ -2463,8 +2468,19 @@ pub const Server = struct {
                 const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
                 if (!self.requireOwner(c, req.id, name)) return;
                 const pname = protocol.getStr(p, "name") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.name (the process name) is required");
-                const argv = (try protocol.getStrArray(a, p, "argv")) orelse &.{};
-                if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
+                const agent = protocol.getBool(p, "agent") orelse false;
+                const argv_param = try protocol.getStrArray(a, p, "argv");
+                const argv = argv_param orelse &.{};
+                if (agent) {
+                    // Extra CLI arguments only, so empty is fine; absent is not.
+                    if (argv_param == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv is required (it may be empty)");
+                    const pv = protocol.getField(p, "pty") orelse return self.sendError(c, req.id, protocol.code.bad_params, "an agent process needs params.pty {rows, cols}");
+                    if (protocol.getU64(pv, "rows") == null or protocol.getU64(pv, "cols") == null)
+                        return self.sendError(c, req.id, protocol.code.bad_params, "pty rows and cols must be 1..1000");
+                    // A running durable exec of that name is another process.
+                    if (self.findDurable(name, pname)) |i| if (self.durables.items[i].exec != null)
+                        return self.sendError(c, req.id, protocol.code.busy, interactive.busy_msg);
+                } else if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
                 const env = (try protocol.getStrArray(a, p, "env")) orelse &.{};
                 var pty: @FieldType(be.ProcStart, "pty") = null;
                 if (protocol.getField(p, "pty")) |pv| {
@@ -2474,15 +2490,28 @@ pub const Server = struct {
                     if (rows == 0 or cols == 0 or rows > 1000 or cols > 1000) return self.sendError(c, req.id, protocol.code.bad_params, "pty rows and cols must be 1..1000");
                     pty = .{ .rows = @intCast(rows), .cols = @intCast(cols) };
                 }
-                switch (f(self.backend.ptr, a, .{ .uid = c.uid, .gid = c.gid }, name, .{ .name = pname, .argv = argv, .env = env, .cwd = protocol.getStr(p, "cwd"), .restart = protocol.getStr(p, "restart") orelse "never", .pty = pty })) {
+                switch (f(self.backend.ptr, a, .{ .uid = c.uid, .gid = c.gid }, name, .{ .name = pname, .argv = argv, .env = env, .cwd = protocol.getStr(p, "cwd"), .restart = protocol.getStr(p, "restart") orelse "never", .pty = pty, .agent = agent })) {
                     .fail => |e| self.sendFail(c, req.id, e),
                     .ok => |pn| {
+                        // An ended durable exec of that name would hide it.
+                        if (agent) if (self.findDurable(name, pn)) |i| self.freeDurable(self.durables.orderedRemove(i));
                         var o = Obj.init(a);
                         try o.str(a, "instance", name);
                         try o.str(a, "proc", pn);
                         try o.str(a, "state", "running");
                         self.sendResult(c, req.id, o.value());
                     },
+                }
+            },
+            .peck_allow => {
+                const f = self.backend.vt.peck_allow orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support peck.allow");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const domain = protocol.getStr(p, "domain") orelse "";
+                if (!interactive.validDomain(domain)) return self.sendError(c, req.id, protocol.code.bad_params, "expected one DNS domain");
+                switch (f(self.backend.ptr, a, name, domain)) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => self.sendResult(c, req.id, Obj.init(a).value()),
                 }
             },
             .proc_list => {

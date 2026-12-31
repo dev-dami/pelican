@@ -26,6 +26,7 @@ const fsx = @import("fsx.zig");
 const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
 const turn_mod = @import("turn.zig");
+const interactive = @import("interactive.zig");
 const Modules = modules.Modules;
 
 /// Per-process output ring (ADR `limits.proc_ring` default).
@@ -50,6 +51,9 @@ pub const ProcSpec = struct {
     restart: Restart = .never,
     durable: bool = false,
     log: bool = false,
+    /// Interactive Claude (interactive.zig): `argv` holds extra CLI
+    /// arguments only and may be empty.
+    agent: bool = false,
     limits: struct { memory_max: ?u64 = null, pids_max: ?u32 = null, cpu_weight: ?u32 = null } = .{},
 };
 
@@ -162,6 +166,8 @@ pub const Entry = struct {
     /// No cgroup leaf (cg_fd < 0): the instance's pid namespace, so the
     /// process's session is swept when it exits (nsSessionSweep).
     pidns_ino: u64 = 0,
+    /// A live Claude: its gateway and accounting.
+    live: ?*interactive.Live = null,
 
     fn closeFds(e: *Entry) void {
         for ([_]*i32{ &e.stdin_fd, &e.out_fd, &e.err_fd, &e.log_fd, &e.log_wfd }) |fd| {
@@ -175,6 +181,7 @@ pub const Entry = struct {
         fsx.closeFd(e.pidfd);
         fsx.closeFd(e.cg_fd);
         e.ring.deinit(gpa);
+        if (e.live) |l| l.destroy(gpa);
         e.arena.deinit();
     }
 
@@ -242,7 +249,7 @@ fn instOf(m: *Modules, name: []const u8) ?*Inst {
     return m.env_procs.map.get(name);
 }
 
-fn find(m: *Modules, inst: []const u8, proc: []const u8) ?*Entry {
+pub fn find(m: *Modules, inst: []const u8, proc: []const u8) ?*Entry {
     const i = instOf(m, inst) orelse return null;
     for (i.list.items) |e| if (std.mem.eql(u8, e.name, proc)) return e;
     return null;
@@ -545,7 +552,14 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
         e.cg_fd = try cgroup.openLeaf(g.fd, leaf);
     };
     var diag: isolation.Diag = .{};
-    const env = try std.mem.concat(a, []const u8, &.{ m.holderEnv(a, inst), e.env, if (e.kind == .terminal) &[_][]const u8{"TERM=xterm-256color"} else &.{} });
+    // A live Claude sets its own HOME, TERM and proxy: each name once.
+    const env = if (e.live != null)
+        try interactive.mergeEnv(a, m.holderEnv(a, inst), e.env)
+    else
+        try std.mem.concat(a, []const u8, &.{ m.holderEnv(a, inst), e.env, if (e.kind == .terminal) &[_][]const u8{"TERM=xterm-256color"} else &.{} });
+    var rlimits = m.fsizeRlimitFor(a, inst);
+    // No core dump of a live Claude (as for a turn).
+    if (e.live != null) rlimits = try std.mem.concat(a, isolation.Rlimit, &.{ rlimits orelse &.{}, &.{.{ .resource = .CORE, .soft = 0, .hard = 0 }} });
     // A terminal: a pty pair (host /dev/ptmx, slave by TIOCGPTPEER), the
     // slave the child's stdio and controlling tty. A service: stdin a
     // pipe, stdout+stderr its output file.
@@ -566,7 +580,7 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
         .stderr = io[2],
         .ctty = slave >= 0,
         .diag = &diag,
-        .rlimits = m.fsizeRlimitFor(a, inst),
+        .rlimits = rlimits,
         .cgroup_fd = if (e.cg_fd >= 0) e.cg_fd else null,
     }) catch |err| {
         if (diag.len > 0) m.setLaunchDiag("proc {s}: {s}", .{ e.name, diag.message() });
@@ -595,6 +609,7 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
 pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, instance: []const u8, spec: ProcSpec) be.Outcome(ProcRef) {
     const R = ProcRef;
     _ = caller;
+    if (spec.agent) return interactive.start(m, a, instance, spec);
     if (!validName(spec.name)) return be.fail(R, protocol.code.bad_params, "proc name must be 1..32 chars of [a-z0-9-] (not main, init, or starting with x-, t-, a-, -)");
     if (spec.argv.len == 0) return be.fail(R, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
     if (spec.pty) |pt| if (pt.rows == 0 or pt.cols == 0 or pt.rows > 1000 or pt.cols > 1000)
@@ -604,6 +619,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, instance: []c
         return be.fail(R, protocol.code.bad_params, "each env entry must be K=V");
     const cwd = cwdFor(a, spec.cwd) orelse return be.fail(R, protocol.code.bad_params, "cwd must be a relative path under the workspace (no '..')");
     if (m.envRefusal(a, instance, "proc.start")) |f| return .{ .fail = f };
+    return insert(m, a, instance, spec, cwd, null);
+}
+
+/// Add an already checked process to `instance`'s table and launch it.
+/// `live` (a live Claude) passes to the entry only on success.
+pub fn insert(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: ProcSpec, cwd: []const u8, live: ?*interactive.Live) be.Outcome(ProcRef) {
+    const R = ProcRef;
     const gop = m.env_procs.map.getOrPut(m.gpa, instance) catch return be.fail(R, protocol.code.internal, "out of memory");
     if (!gop.found_existing) {
         gop.key_ptr.* = m.gpa.dupe(u8, instance) catch {
@@ -623,6 +645,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, instance: []c
     for (inst.list.items, 0..) |e, i| if (std.mem.eql(u8, e.name, spec.name)) {
         if (!e.exited or e.restart_at != 0) return be.fail(R, protocol.code.exists, std.fmt.allocPrint(a, "process '{s}' is already running in '{s}'; stop it first (pelican proc kill)", .{ spec.name, instance }) catch "process already running");
         removeFiles(m, instance, e.name);
+        if (e.live) |l| l.finalize(m);
         e.free(m.gpa);
         m.gpa.destroy(e);
         _ = inst.list.orderedRemove(i);
@@ -633,6 +656,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, instance: []c
         var dropped = false;
         for (inst.list.items, 0..) |e, i| if (e.exited and e.restart_at == 0) {
             removeFiles(m, instance, e.name);
+            if (e.live) |l| l.finalize(m);
             e.free(m.gpa);
             m.gpa.destroy(e);
             _ = inst.list.orderedRemove(i);
@@ -673,7 +697,9 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, instance: []c
     e.argv = dup.all(ea, spec.argv) catch return oom(m, e);
     e.env = dup.all(ea, spec.env) catch return oom(m, e);
     e.cwd = ea.dupe(u8, cwd) catch return oom(m, e);
+    e.live = live;
     launch(m, a, instance, e) catch |err| {
+        e.live = null;
         removeFiles(m, instance, e.name);
         e.free(m.gpa);
         m.gpa.destroy(e);
@@ -683,6 +709,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, instance: []c
     inst.list.append(m.gpa, e) catch {
         _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
         if (e.cg_fd >= 0) cgroup.killGroupFd(e.cg_fd) catch {};
+        e.live = null;
         e.free(m.gpa);
         m.gpa.destroy(e);
         return be.fail(R, protocol.code.internal, "out of memory; process killed");
@@ -859,7 +886,7 @@ fn drain(m: *Modules, e: *Entry, fdp: *i32) void {
 }
 
 /// Drain one process's pipes and collect its exit.
-fn pumpEntry(m: *Modules, e: *Entry) void {
+pub fn pumpEntry(m: *Modules, e: *Entry) void {
     drain(m, e, &e.out_fd);
     drain(m, e, &e.err_fd);
     drainLog(m, e);
@@ -899,6 +926,7 @@ fn pumpEntry(m: *Modules, e: *Entry) void {
     e.stdin_fd = -1;
     // Its tree goes with it (a service's stray children never outlive it).
     if (e.cg_fd >= 0) cgroup.killGroupFd(e.cg_fd) catch {};
+    if (e.live) |l| l.finalize(m);
     const failed = e.signal != null or (e.exit_code orelse 1) != 0;
     if (!e.stopped and !e.adopted and (e.restart == .always or (e.restart == .on_failure and failed)))
         e.restart_at = loop_mod.nowMs() + restart_delay_ms;
@@ -948,7 +976,7 @@ fn adoptedAnchorSweep(m: *Modules) void {
     }
 }
 
-fn instFor(m: *Modules, instance: []const u8) ?*Inst {
+pub fn instFor(m: *Modules, instance: []const u8) ?*Inst {
     const gop = m.env_procs.map.getOrPut(m.gpa, instance) catch return null;
     if (gop.found_existing) return gop.value_ptr.*;
     gop.key_ptr.* = m.gpa.dupe(u8, instance) catch {
@@ -1085,6 +1113,7 @@ pub fn stopInstance(m: *Modules, instance: []const u8) void {
             if (!e.adopted) _ = linux.waitid(.PIDFD, e.pidfd, &info, linux.W.EXITED, null);
         }
         removeFiles(m, instance, e.name);
+        if (e.live) |l| l.finalize(m);
         e.free(m.gpa);
         m.gpa.destroy(e);
     }

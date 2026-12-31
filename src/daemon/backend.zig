@@ -218,6 +218,8 @@ pub const ProcStart = struct {
     restart: []const u8 = "never",
     /// A terminal (feature `pty`): its window size.
     pty: ?struct { rows: u16, cols: u16 } = null,
+    /// Interactive Claude: `argv` holds extra CLI arguments only.
+    agent: bool = false,
 };
 
 /// dx-env: a slice of a process's output ring (`proc.attach`).
@@ -694,6 +696,10 @@ pub const Backend = struct {
         session_open: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, spec: SessionOpen) Outcome(void) = null,
         session_list: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8) Outcome([]const SessionRow) = null,
         session_close: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, session: []const u8) Outcome(void) = null,
+        /// Whether `instance` has a live Claude (proc name `claude`).
+        proc_agent_live: ?*const fn (ptr: *anyopaque, instance: []const u8) bool = null,
+        /// `peck.allow`: let `instance` reach one more domain.
+        peck_allow: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, domain: []const u8) Outcome(void) = null,
         /// c4-gc: sweep agent session transcripts now (feature `gc`).
         gc: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: GcRequest) Outcome(GcResult) = null,
         /// dx-limits: the live `[limits]` and the effective default turn
