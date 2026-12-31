@@ -387,7 +387,6 @@ const Harness = struct {
             th.join();
         }
         h.srv.deinit();
-        if (h.fake.d_efd >= 0) _ = linux.close(h.fake.d_efd);
         _ = linux.close(h.bound.listen_fd);
         _ = linux.close(h.lock_fd);
         _ = linux.close(h.dfd);
