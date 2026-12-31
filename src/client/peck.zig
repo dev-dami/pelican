@@ -218,6 +218,10 @@ fn requireFull(ctx: *Ctx, st: Status) Failure!void {
 fn ensureHostImage(ctx: *Ctx, st: Status) anyerror!void {
     if (st.data_dir.len == 0) return die(ctx, "the daemon did not report its data dir, so the {s} image cannot be checked", .{host_image});
     const a = ctx.arena;
+    // The client script runs us with umask 077. An image made that way is
+    // closed to the peck's own uid, and every command in the peck fails.
+    const mask = linux.syscall1(.umask, 0o022);
+    defer _ = linux.syscall1(.umask, mask);
     _ = images.open(a, ctx.io, st.data_dir, host_image) catch |e| switch (e) {
         error.NotFound => {
             _ = images.create(a, ctx.io, st.data_dir, host_image) catch |e2| switch (e2) {
@@ -249,6 +253,14 @@ fn wake(ctx: *Ctx, c: *Client, name: []const u8, state: []const u8) anyerror![]c
 // ---- verbs ----
 
 pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
+    return runVerb(ctx, args) catch |e| switch (e) {
+        // `die` has already said why on stderr.
+        error.PeckFailed => exit.failure,
+        else => e,
+    };
+}
+
+fn runVerb(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     if (args.len == 0) return usage(ctx);
     const verb = args[0];
     const rest = args[1..];
@@ -611,10 +623,14 @@ pub fn runScript(ctx: *Ctx, verb: []const u8, args: []const []const u8) anyerror
     try argv.append(a, bin);
     try argv.append(a, verb);
     for (args) |x| try argv.append(a, x);
-    var child = std.process.spawn(ctx.io, .{ .argv = argv.items }) catch |e|
-        return die(ctx, "{s}: cannot start /bin/sh: {s}", .{ verb, @errorName(e) });
-    const term = child.wait(ctx.io) catch |e|
-        return die(ctx, "{s}: waiting for the script: {s}", .{ verb, @errorName(e) });
+    var child = std.process.spawn(ctx.io, .{ .argv = argv.items }) catch |e| {
+        try ctx.err.print("pelican: {s}: cannot start /bin/sh: {s}\n", .{ verb, @errorName(e) });
+        return exit.failure;
+    };
+    const term = child.wait(ctx.io) catch |e| {
+        try ctx.err.print("pelican: {s}: waiting for the script: {s}\n", .{ verb, @errorName(e) });
+        return exit.failure;
+    };
     return termCode(term);
 }
 
@@ -684,8 +700,6 @@ const put_script = git_env ++
     \\  echo '  attributesFile = /workspace/.git/peck-nohooks/empty-attributes'
     \\  echo '[gc]'
     \\  echo '  auto = 0'
-    \\  echo '[protocol]'
-    \\  echo '  allow = never'
     \\} > "$F"
     \\git init -q --template= /workspace
     \\cp "$F" /workspace/.git/config
@@ -711,10 +725,14 @@ const get_script = git_env ++
     \\G=/workspace/.git
     \\N="$G/peck-nohooks"
     \\B="$G/peck-out.bundle"
+    \\# Fresh each time: the peck may have filled it with hooks.
+    \\rm -rf "$N"
     \\mkdir -p "$N"
     \\: > "$N/empty-attributes"
     \\rm -f "$B"
     \\if [ -f "$G/config" ]; then cp "$G/config" "$G/peck-config.bak"; fi
+    \\# Claude's own config goes back however this ends.
+    \\trap 'if [ -f "$G/peck-config.bak" ]; then mv "$G/peck-config.bak" "$G/config"; fi' EXIT
     \\{
     \\  echo '[core]'
     \\  echo '  repositoryformatversion = 0'
@@ -734,10 +752,10 @@ const get_script = git_env ++
     \\if ! git diff --cached --quiet -- ; then
     \\  git commit -q -m 'pelican: snapshot of work in the peck' || { echo "get: could not commit the snapshot"; exit 10; }
     \\fi
-    \\git branch -f pelican HEAD >/dev/null 2>&1 || { echo "get: could not point pelican at the work"; exit 11; }
+    \\# Not `branch -f`: git refuses that for the checked-out branch.
+    \\git update-ref refs/heads/pelican HEAD >/dev/null 2>&1 || { echo "get: could not point pelican at the work"; exit 11; }
     \\git bundle create "$B" refs/heads/pelican >/dev/null 2>&1 || { echo "get: could not write the bundle"; exit 12; }
     \\chmod 0644 "$B"
-    \\if [ -f "$G/peck-config.bak" ]; then mv "$G/peck-config.bak" "$G/config"; fi
     \\exit 0
     \\
 ;

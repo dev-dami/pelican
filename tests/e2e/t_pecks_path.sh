@@ -2,23 +2,23 @@
 # pecks-path: the whole Pecks journey, end to end, written against the
 # contract in docs/PECKS.md.
 #
-#   PELICAN=/path/to/pelican bash tests/e2e/t_pecks_path.sh
-#   PECKS_REMOTE=1 PELICAN=... bash tests/e2e/t_pecks_path.sh   # also the sshd journey
+#   PELICAN=/path/to/pelican bash tests/e2e/t_pecks_path.sh      # as root
 #
-# Stage A is server setup, and runs here: `pelican setup --key-file` refuses a
-# host that cannot run a peck, installs the key as a 0600 daemon-owned file
-# beside the resolved config, keeps every unrelated setting, and the daemon
-# comes up on the full rung.
-# Stage B is the local journey (login/logout, run, diff, apply, list, rm):
-# it needs the `peck` verbs, so it is NOT RUN where they are absent, and it
-# is reported as not run rather than passed.
-# Stage C is the real-SSH journey: `pelican client` bytes against the source
-# script, then the extracted script run locally through a `pelican` shim and
-# remotely through a private sshd.
+# Stage A is server setup: `pelican setup --key-file` on a `config init` file
+# installs the key as a 0600 daemon-owned file, keeps every other setting, and
+# a private daemon comes up on the full rung with no `host` image yet.
+# Stage B is the journey on the server itself. Stage C is the same journey from
+# a "laptop" (its own HOME, only git and ssh) through a private sshd on
+# 127.0.0.1. Stage D is repo shapes and a peck with a hostile .git.
+#
+# ENGINE STAND-IN: `pelican peck live` and `pelican peck allow` belong to the
+# Engine team and are not in this tree. A `pelican` shim intercepts exactly
+# those two, records their argv and, for `live`, edits the peck through the
+# real `pelican exec`. Everything else goes to the real binary.
 #
 # Creates: mktemp dirs under /tmp/pelican-peckspath-<pid>, cgroup
-# /sys/fs/cgroup/pelican-test-peckspath-<pid> (root only), and a throwaway
-# sshd under the same dir. Removes exactly those, killing only recorded PIDs.
+# /sys/fs/cgroup/pelican-test-peckspath-<pid>, and a throwaway sshd under the
+# same dir. Removes exactly those, killing only recorded PIDs.
 # No real key, no real login, no network beyond loopback.
 set -uo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -28,15 +28,18 @@ PELICAN="$(readlink -f "$PELICAN")"
 git_bin="$(command -v git)" || { echo "t_pecks_path: needs git" >&2; exit 2; }
 client_src="$repo/src/client/pecks.sh"
 
-# The one fake key. 40 bytes, one line, and never a real one.
+# The one fake key. One line, and never a real one.
 KEY="sk-ant-peckspath-$$-$RANDOM-0000000000"
 
-work="$(mktemp -d "/tmp/pelican-peckspath-$$-XXXX")"
+work="$(mktemp -d "/tmp/pelican-peckspath-$$-XXXX")" || exit 2
+# A peck's own uid must be able to walk down to its workspace under here.
+chmod 755 "$work"
 # Nothing inherited may steer this run: its own dirs, its own socket.
 unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CONFIG_DIR PELICAN_DATA_DIR PELICAN_RUN_DIR
-unset PELICAN_CGROUP_BASE SUDO_USER SUDO_UID DOAS_USER PKEXEC_UID XDG_CONFIG_HOME
+unset PELICAN_CGROUP_BASE SUDO_USER SUDO_UID DOAS_USER PKEXEC_UID XDG_CONFIG_HOME XDG_STATE_HOME
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE SSH_AUTH_SOCK
+export GIT_CONFIG_NOSYSTEM=1
 export HOME="$work/home" PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_DIR="$work/run"
-export PECKS_TEST_PID=$$
 mkdir -p "$HOME" "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"
 chmod 700 "$HOME" "$PELICAN_RUN_DIR"
 is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
@@ -45,7 +48,7 @@ logf="$work/daemon.log" cg="" cg_ours=0 daemon_pid="" sshd_pid=""
 n=0 failed=0
 ok()     { n=$((n+1)); echo "ok $n - $*"; }
 notok()  { n=$((n+1)); failed=$((failed+1)); echo "not ok $n - $*"; }
-# A stage the tree cannot run yet says so; it is never counted as a pass.
+# A stage the host cannot run says so; it is never counted as a pass.
 notrun() { n=$((n+1)); echo "ok $n - # NOT RUN $*"; }
 diag()   { sed 's/^/# /' <<<"$*"; }
 have()   { "$@" >/dev/null 2>&1; }
@@ -57,7 +60,10 @@ kill_cgroup_tree() {
   while IFS= read -r d; do rmdir "$d" 2>/dev/null; done < <(find "$1" -depth -type d)
 }
 cleanup() {
-  local p
+  local p s m
+  for s in "$work"/ctl/*; do
+    [[ -S $s ]] && ssh -F /dev/null -o ControlPath="$s" -O exit x >/dev/null 2>&1
+  done
   for p in "$sshd_pid" "$daemon_pid"; do
     [[ -n $p ]] && kill -0 "$p" 2>/dev/null || continue
     kill -TERM "$p" 2>/dev/null
@@ -65,183 +71,506 @@ cleanup() {
     kill -KILL "$p" 2>/dev/null
   done
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
-  rm -rf "$work"
+  while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done \
+    < <(grep -F " $work/" /proc/self/mountinfo | awk '{print $5}' | sort -r)
+  rm -rf "${work:?}"
 }
 trap cleanup EXIT
 
 if [[ $is_root -eq 1 ]]; then
   cg="/sys/fs/cgroup/pelican-test-peckspath-$$"
-  [[ -e $cg ]] || { mkdir "$cg" && cg_ours=1; }
+  # The daemon makes it; one it did not make is refused.
+  [[ -e $cg ]] || cg_ours=1
 fi
 
 # ---------------------------------------------------------------- stage A
 echo "# stage A: server setup, a real daemon on the full rung"
 
 cfg="$PELICAN_CONFIG_DIR/pelican.toml"
-# A config the operator already has: unrelated settings setup must keep.
-cat >"$cfg" <<'EOF'
-# operator settings that setup must not touch
-[host]
-cpu = "2"
-
-[agents]
-codex = "/usr/bin/codex"
-creds.openai_api_key_file = "/etc/pelican/openai.key"
-EOF
-before_cpu="$(sed -n 's/^cpu = //p' "$cfg")"
-
-# The route P2 registers. Absent today: report it, do not fake it.
-setup_routed=0
-if "$PELICAN" setup --help >/dev/null 2>&1; then setup_routed=1; fi
+out="$("$PELICAN" config init 2>&1)" && ok "config init writes a config" || { notok "config init writes a config"; diag "$out"; }
+# Settings the operator already has: setup must keep them. The uid range is
+# this test's own, so its pecks never share ids with another daemon.
+printf 'sk-fake-openai-%s\n' "$$" >"$PELICAN_CONFIG_DIR/openai.key"; chmod 600 "$PELICAN_CONFIG_DIR/openai.key"
+set_cfg() { out="$("$PELICAN" config set "$1" "$2" 2>&1)" || { notok "config set $1"; diag "$out"; }; }
+set_cfg host.cpu 2
+set_cfg security.uid_range 1900000000:65536
+set_cfg agents.codex /usr/bin/codex
+set_cfg agents.creds.openai_api_key_file "$PELICAN_CONFIG_DIR/openai.key"
+cp "$cfg" "$work/cfg.before"
 
 printf '%s\n' "$KEY" >"$work/key.in"
-chmod 644 "$work/key.in"
+chmod 600 "$work/key.in"
 
-if [[ $setup_routed -eq 1 ]]; then
-  out="$("$PELICAN" setup --key-file "$work/key.in" 2>"$work/setup.err")"; rc=$?
-  [[ $rc -eq 0 ]] && ok "setup exits 0" || { notok "setup exits 0 (got $rc)"; diag "$(cat "$work/setup.err")"; }
+out="$("$PELICAN" setup --key-file "$work/key.in" 2>"$work/setup.err")"; rc=$?
+[[ $rc -eq 0 ]] && ok "setup exits 0" || { notok "setup exits 0 (got $rc)"; diag "$(cat "$work/setup.err")"; }
 
-  # 1. The key file: 0600, ours, one line, beside the config.
-  keyf="$PELICAN_CONFIG_DIR/claude.key"
-  [[ -f $keyf ]] && ok "setup wrote claude.key beside the resolved config" || notok "setup wrote claude.key beside the resolved config"
-  mode="$(stat -c %a "$keyf" 2>/dev/null)"
-  [[ $mode == 600 ]] && ok "claude.key is 0600" || notok "claude.key is 0600 (got ${mode:-missing})"
-  [[ "$(stat -c %u "$keyf" 2>/dev/null)" == "$(id -u)" ]] && ok "claude.key is owned by the caller" || notok "claude.key is owned by the caller"
-  [[ "$(cat "$keyf" 2>/dev/null)" == "$KEY" ]] && ok "claude.key holds exactly the key" || notok "claude.key holds exactly the key"
+# 1. The key file: 0600, ours, one line, beside the config.
+keyf="$PELICAN_CONFIG_DIR/claude.key"
+[[ -f $keyf ]] && ok "setup wrote claude.key beside the resolved config" || notok "setup wrote claude.key beside the resolved config"
+mode_bits="$(stat -c %a "$keyf" 2>/dev/null)"
+[[ $mode_bits == 600 ]] && ok "claude.key is 0600" || notok "claude.key is 0600 (got ${mode_bits:-missing})"
+[[ "$(stat -c %u "$keyf" 2>/dev/null)" == "$(id -u)" ]] && ok "claude.key is owned by the caller" || notok "claude.key is owned by the caller"
+[[ "$(cat "$keyf" 2>/dev/null)" == "$KEY" ]] && ok "claude.key holds exactly the key" || notok "claude.key holds exactly the key"
 
-  # 2. No key bytes on stdout, in the diagnostics, or in any other file.
-  [[ $out != *"$KEY"* ]] && ok "setup prints no key on stdout" || notok "setup prints no key on stdout"
-  [[ "$(cat "$work/setup.err")" != *"$KEY"* ]] && ok "setup prints no key on stderr" || notok "setup prints no key on stderr"
-  others="$(grep -rlF "$KEY" "$work" 2>/dev/null | grep -v "^$keyf\$" | grep -v '^'"$work"'/key.in$')"
-  [[ -z $others ]] && ok "the key exists nowhere but claude.key" || { notok "the key exists nowhere but claude.key"; diag "$others"; }
+# 2. No key bytes on stdout, in the diagnostics, or in any other file.
+[[ $out != *"$KEY"* ]] && ok "setup prints no key on stdout" || notok "setup prints no key on stdout"
+[[ "$(cat "$work/setup.err")" != *"$KEY"* ]] && ok "setup prints no key on stderr" || notok "setup prints no key on stderr"
+others="$(grep -rlF "$KEY" "$work" 2>/dev/null | grep -v "^$keyf\$" | grep -v '^'"$work"'/key.in$')"
+[[ -z $others ]] && ok "the key exists nowhere but claude.key" || { notok "the key exists nowhere but claude.key"; diag "$others"; }
 
-  # 3. The config: the dotted key under the existing [agents], nothing else moved.
-  grep -qF "creds.claude_api_key_file = \"$keyf\"" "$cfg" \
-    && ok "config sets agents.creds.claude_api_key_file to the absolute key path" \
-    || { notok "config sets agents.creds.claude_api_key_file to the absolute key path"; diag "$(cat "$cfg")"; }
-  [[ "$(sed -n 's/^cpu = //p' "$cfg")" == "$before_cpu" ]] && ok "unrelated [host] settings are preserved" || notok "unrelated [host] settings are preserved"
-  grep -qF 'codex = "/usr/bin/codex"' "$cfg" && ok "other [agents] settings are preserved" || notok "other [agents] settings are preserved"
-  [[ "$(grep -c '^\[agents\]$' "$cfg")" -eq 1 ]] && ok "no duplicate [agents] table" || notok "no duplicate [agents] table"
+# 3. The config: one line changed, nothing else moved.
+[[ "$("$PELICAN" config get agents.creds.claude_api_key_file 2>&1)" == *"$keyf"* ]] \
+  && ok "config sets agents.creds.claude_api_key_file to the absolute key path" \
+  || notok "config sets agents.creds.claude_api_key_file to the absolute key path"
+changed="$(diff "$work/cfg.before" "$cfg" | grep '^[<>]' | grep -v 'claude_api_key_file')"
+[[ -z $changed ]] && ok "every other setting and comment is preserved" || { notok "every other setting and comment is preserved"; diag "$changed"; }
+[[ "$(grep -c '^\[agents\]' "$cfg")" -eq 1 && "$(grep -c '^\[agents\.creds\]' "$cfg")" -eq 0 ]] \
+  && ok "no duplicate or second creds table" || notok "no duplicate or second creds table"
 
-  # 4. A second run is idempotent, not a rewrite of the layout.
-  "$PELICAN" setup --key-file "$work/key.in" >/dev/null 2>&1
-  [[ "$(grep -c '^\[agents\]$' "$cfg")" -eq 1 ]] && ok "setup twice leaves one [agents] table" || notok "setup twice leaves one [agents] table"
+# 4. A second run is idempotent.
+cp "$cfg" "$work/cfg.once"
+"$PELICAN" setup --key-file "$work/key.in" >/dev/null 2>&1
+cmp -s "$cfg" "$work/cfg.once" && ok "setup twice changes nothing more" || notok "setup twice changes nothing more"
 
-  # 5. Refusals before a key is taken: an unsafe target, an OAuth conflict.
-  chmod 644 "$keyf"
-  "$PELICAN" setup --key-file "$work/key.in" >"$work/out2" 2>"$work/err2"; rc=$?
-  [[ $rc -ne 0 ]] && ok "setup refuses a claude.key that is group-readable" || notok "setup refuses a claude.key that is group-readable"
-  [[ "$(cat "$work/err2")" == *"refusing"* || "$(cat "$work/err2")" == *"0600"* ]] && ok "the refusal says what is wrong" || { notok "the refusal says what is wrong"; diag "$(cat "$work/err2")"; }
-  chmod 600 "$keyf"
-  cp "$cfg" "$work/cfg.bak"
-  printf 'creds.claude_oauth_token_file = "/etc/pelican/oauth"\n' >>"$cfg"
-  "$PELICAN" setup --key-file "$work/key.in" >/dev/null 2>"$work/err3"; rc=$?
-  [[ $rc -ne 0 ]] && ok "setup refuses an API key beside a configured OAuth token" || notok "setup refuses an API key beside a configured OAuth token"
-  [[ "$(cat "$work/err3")" == *"creds.claude_oauth_token_file"* ]] && ok "the OAuth refusal names the conflicting key" || notok "the OAuth refusal names the conflicting key"
-  cp "$work/cfg.bak" "$cfg"
+# 5. Refusals: an unsafe target, an OAuth conflict, a bad key.
+chmod 644 "$keyf"
+"$PELICAN" setup --key-file "$work/key.in" >"$work/out2" 2>"$work/err2"; rc=$?
+[[ $rc -ne 0 ]] && ok "setup refuses a claude.key that is group-readable" || notok "setup refuses a claude.key that is group-readable"
+[[ "$(cat "$work/err2")" == *"refusing"* || "$(cat "$work/err2")" == *"0600"* ]] && ok "the refusal says what is wrong" || { notok "the refusal says what is wrong"; diag "$(cat "$work/err2")"; }
+chmod 600 "$keyf"
+cp "$cfg" "$work/cfg.bak"
+# By hand, an OAuth token in place of the API key (`config set` refuses both).
+sed -i '/^creds\.claude_api_key_file *=/d' "$cfg"
+sed -i 's|^\[agents\].*$|&\ncreds.claude_oauth_token_file = "/nonexistent/oauth"|' "$cfg"
+"$PELICAN" setup --key-file "$work/key.in" >/dev/null 2>"$work/err3"; rc=$?
+[[ $rc -ne 0 ]] && ok "setup refuses an API key beside a configured OAuth token" || notok "setup refuses an API key beside a configured OAuth token"
+[[ "$(cat "$work/err3")" == *"creds.claude_oauth_token_file"* ]] && ok "the OAuth refusal names the conflicting key" || { notok "the OAuth refusal names the conflicting key"; diag "$(cat "$work/err3")"; }
+cp "$work/cfg.bak" "$cfg"
+: >"$work/empty.key"
+"$PELICAN" setup --key-file "$work/empty.key" >/dev/null 2>&1; rc=$?
+[[ $rc -ne 0 ]] && ok "setup refuses an empty key" || notok "setup refuses an empty key"
+[[ "$(cat "$keyf")" == "$KEY" ]] && ok "a refused key leaves the installed one alone" || notok "a refused key leaves the installed one alone"
 
-  # 6. A bad key never becomes a file.
-  : >"$work/empty.key"
-  "$PELICAN" setup --key-file "$work/empty.key" >/dev/null 2>&1; rc=$?
-  [[ $rc -ne 0 ]] && ok "setup refuses an empty key" || notok "setup refuses an empty key"
-  [[ "$(cat "$keyf")" == "$KEY" ]] && ok "a refused key leaves the installed one alone" || notok "a refused key leaves the installed one alone"
-
-  # 7. The daemon starts with generated config and reports the full rung.
-  if [[ $is_root -eq 1 ]]; then
-    "$PELICAN" image create host >/dev/null 2>&1
-    ( umask 022; exec "$PELICAN" daemon --foreground --cgroup-root "$cg" ) >"$logf" 2>&1 </dev/null &
-    daemon_pid=$!
-    up=0; for _ in $(seq 150); do "$PELICAN" status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
-    if [[ $up -eq 1 ]]; then
-      ok "daemon starts on the config setup wrote"
-      rung="$("$PELICAN" status 2>/dev/null | sed -n 's/^rung: *//p' | head -1)"
-      [[ $rung == full ]] && ok "daemon reports the full rung" || { notok "daemon reports the full rung (got ${rung:-none})"; diag "$(tail -20 "$logf")"; }
-      [[ "$(cat "$logf")" != *"$KEY"* ]] && ok "the daemon log holds no key" || notok "the daemon log holds no key"
-    else
-      notok "daemon starts on the config setup wrote"; diag "$(tail -20 "$logf")"
-    fi
+# 6. The daemon starts on that config and reports the full rung. No `host`
+# image yet: the first `peck open` has to make it.
+up=0
+if [[ $is_root -eq 1 ]]; then
+  ( umask 022; exec "$PELICAN" daemon --foreground --cgroup-root "$cg" ) >"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  for _ in $(seq 150); do "$PELICAN" status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
+  if [[ $up -eq 1 ]]; then
+    ok "daemon starts on the config setup wrote"
+    rung="$("$PELICAN" status 2>/dev/null | sed -n 's/^rung: *//p' | head -1)"
+    [[ $rung == full ]] && ok "daemon reports the full rung" || { notok "daemon reports the full rung (got ${rung:-none})"; diag "$(tail -20 "$logf")"; }
   else
-    notrun "daemon start (needs root for the full rung)"
+    notok "daemon starts on the config setup wrote"; diag "$(tail -20 "$logf")"
   fi
 else
-  notrun "setup stage: pelican setup is not routed yet (P2); the assertions above are written and syntax-checked only"
+  notrun "daemon start (needs root for the full rung)"
 fi
 
-# ---------------------------------------------------------------- stage B
-echo "# stage B: the local journey"
+# ---------------------------------------------------------------- client, stand-in
+"$PELICAN" client >"$work/client.sh" 2>"$work/client.err"
+cmp -s "$work/client.sh" "$client_src" && ok "pelican client prints exactly src/client/pecks.sh" || notok "pelican client prints exactly src/client/pecks.sh"
+sh -n "$work/client.sh" && ok "the printed script parses with sh" || notok "the printed script parses with sh"
+if have command -v dash; then
+  dash -n "$work/client.sh" && ok "the printed script parses with dash" || notok "the printed script parses with dash"
+else
+  notrun "dash -n: no dash on this host"
+fi
 
-peck_verbs=1
-for v in "peck open z" "peck list --json" "peck put z" "peck get z" "peck rm z"; do
-  # shellcheck disable=SC2086
-  out="$("$PELICAN" $v </dev/null 2>&1)"; rc=$?
-  # 64 (usage) or 2 (not implemented) means the verb does not exist yet.
-  case $rc in 64|2) peck_verbs=0; break ;; esac
-done
+"$PELICAN" peck live z </dev/null >/dev/null 2>&1; rc=$?
+[[ $rc -eq 64 ]] && ok "peck live is still Engine's (the stand-in is needed)" || notok "peck live exists now (exit $rc): replace the Engine stand-in"
 
-if [[ $peck_verbs -eq 1 ]]; then
-  lid="peck-id-$$"; rr="$work/repo"
-  mkdir -p "$rr" && cd "$rr" || exit 1
+standin="$work/standin"
+mkdir -p "$standin/bin" "$standin/log"
+shim="$standin/bin/pelican"
+cat >"$shim" <<EOF
+#!/bin/sh
+# ENGINE STAND-IN for \`peck live\` and \`peck allow\` only.
+log="$standin/log"
+printf '%s\n' "\$1 \$2 \$3" >>"\$log/calls"
+if [ "\$1" = peck ] && { [ "\$2" = live ] || [ "\$2" = allow ]; }; then
+  verb=\$2; shift 2
+  : >"\$log/\$verb.argv"
+  for a in "\$verb" "\$@"; do printf '%s\0' "\$a" >>"\$log/\$verb.argv"; done
+  if [ "\$verb" = live ] && [ -f "$standin/claude-does" ]; then
+    exec "$PELICAN" exec "peck-\$1" -- /bin/sh -c "\$(cat "$standin/claude-does")"
+  fi
+  exit 0
+fi
+exec "$PELICAN" "\$@"
+EOF
+chmod 755 "$shim"
+claude_does() { printf '%s\n' "$1" >"${standin:?}/claude-does"; }
+claude_idle() { rm -f "${standin:?}/claude-does"; }
+calls() { grep -c "^peck $1 " "$standin/log/calls" 2>/dev/null || true; }
+
+# ---------------------------------------------------------------- sshd
+laptop="$work/laptop" laptopbin="$work/laptop-bin"
+start_sshd() {
+  local d="$work/ssh" port=$((20000 + RANDOM % 20000))
+  mkdir -p "$d" "$work/ctl" "$laptop" "$laptopbin"; chmod 700 "$d" "$work/ctl" "$laptop"
+  ssh-keygen -q -t ed25519 -N '' -f "$d/host_key" || return 1
+  ssh-keygen -q -t ed25519 -N '' -f "$d/user_key" || return 1
+  cp "$d/user_key.pub" "$d/authorized_keys"
+  printf '[127.0.0.1]:%s %s\n' "$port" "$(cut -d' ' -f1,2 "$d/host_key.pub")" >"$d/known_hosts"
+  # The server side of the login: the private daemon and the shim, nothing else.
+  cat >"$d/force.sh" <<EOF
+export HOME="$HOME" PATH="$standin/bin:/usr/bin:/bin"
+export PELICAN_CONFIG_DIR="$PELICAN_CONFIG_DIR" PELICAN_DATA_DIR="$PELICAN_DATA_DIR" PELICAN_RUN_DIR="$PELICAN_RUN_DIR"
+printf '%s\n' "\$SSH_ORIGINAL_COMMAND" >>"$standin/log/ssh-commands"
+exec /bin/sh -c "\$SSH_ORIGINAL_COMMAND"
+EOF
+  cat >"$d/sshd_config" <<EOF
+Port $port
+ListenAddress 127.0.0.1
+HostKey $d/host_key
+PidFile $d/sshd.pid
+AuthorizedKeysFile $d/authorized_keys
+StrictModes no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+AllowUsers $(id -un)
+UsePAM yes
+PermitUserRC no
+PermitUserEnvironment no
+ForceCommand /bin/sh $d/force.sh
+EOF
+  cat >"$d/config" <<EOF
+Host pecks-test
+  HostName 127.0.0.1
+  Port $port
+  User $(id -un)
+  IdentityFile $d/user_key
+  IdentitiesOnly yes
+  IdentityAgent none
+  UserKnownHostsFile $d/known_hosts
+  GlobalKnownHostsFile /dev/null
+  StrictHostKeyChecking yes
+  BatchMode yes
+EOF
+  # Control sockets in our own dir, so cleanup can close the masters.
+  cat >"$laptopbin/ssh" <<EOF
+#!/bin/sh
+exec "$(command -v ssh)" -F "$d/config" -o "ControlPath=$work/ctl/%C" "\$@"
+EOF
+  chmod 755 "$laptopbin/ssh"
+  "$(command -v sshd)" -D -f "$d/sshd_config" -E "$d/sshd.log" &
+  sshd_pid=$!
+  for _ in $(seq 50); do
+    "$laptopbin/ssh" -o ControlMaster=no -o ControlPath=none pecks-test true 2>"$d/probe.err" && return 0
+    sleep 0.2
+  done
+  diag "$(cat "$d/probe.err" "$d/sshd.log" 2>/dev/null | tail -20)"
+  return 1
+}
+
+# ---------------------------------------------------------------- journey helpers
+mode=local
+# The client script, run where the current journey's user sits.
+C() {
+  if [[ $mode == ssh ]]; then
+    env -i HOME="$laptop" PATH="$laptopbin:/usr/bin:/bin" GIT_CONFIG_NOSYSTEM=1 sh "$work/client.sh" "$@"
+  else
+    env PELICAN_BIN="$shim" sh "$work/client.sh" "$@"
+  fi
+}
+state_of() { if [[ $mode == ssh ]]; then echo "$laptop/.local/state/pelican"; else echo "$HOME/.local/state/pelican"; fi; }
+# The documented id: folder name, then a hash of the machine id and the path.
+id_of() {
+  local root name
+  root="$(cd "$1" && pwd -P)"
+  name="$(printf '%s' "${root##*/}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '[-*]' | sed 's/^-*//; s/-*$//')"
+  name="$(printf '%.21s' "${name:-repo}")"
+  printf '%s-%s' "$name" "$(printf '%s\n%s\n' "$(cat "$(state_of)/machine-id")" "$root" | "$git_bin" hash-object --stdin | cut -c1-10)"
+}
+P() { timeout 120 "$PELICAN" exec "peck-$id" -- /bin/sh -c "$1"; }
+# Everything of the user's that must not move. The index is hashed first.
+snap() {
+  sha256sum .git/index 2>/dev/null || echo no-index
+  GIT_OPTIONAL_LOCKS=0 "$git_bin" status --porcelain=v1 -uall
+  "$git_bin" rev-parse -q --verify HEAD || echo unborn
+  "$git_bin" symbolic-ref -q HEAD || echo detached
+  "$git_bin" stash list --format='%H %gs'
+  find . -path ./.git -prune -o \( -type f -o -type l \) -print0 | sort -z | xargs -0 -r sha256sum
+}
+refs() { "$git_bin" for-each-ref --format='%(refname) %(objectname)' | sort; }
+new_refs() { comm -13 <(echo "$1") <(refs) | cut -d' ' -f1 | tr '\n' ' ' | sed 's/ $//'; }
+same() { [[ "$2" == "$3" ]] && ok "$1" || { notok "$1"; diag "$(diff <(printf '%s\n' "$2") <(printf '%s\n' "$3") | head -20)"; }; }
+new_repo() {
+  rm -rf "${1:?}"; mkdir -p "$1"; cd "$1" || exit 1
   "$git_bin" init -q -b main . && "$git_bin" config user.email t@example.invalid && "$git_bin" config user.name t
-  printf 'clean\n' >clean.txt; printf 'staged\n' >staged.txt; printf 'ignored\n' >skip.log
-  printf 'skip.log\n' >.gitignore
-  "$git_bin" add clean.txt .gitignore && "$git_bin" commit -qm one
-  printf 'staged two\n' >staged.txt && "$git_bin" add staged.txt
-  printf 'dirty\n' >clean.txt; printf 'untracked\n' >new.txt; printf 'deleted\n' >gone.txt
-  "$git_bin" add gone.txt && "$git_bin" commit -qm two && rm gone.txt
-  snap() { "$git_bin" status --porcelain=v1 -uall | sort; "$git_bin" rev-parse HEAD; sha256sum .git/index 2>/dev/null || echo no-index; find . -path ./.git -prune -o -type f -print | sort | xargs -r sha256sum; }
+}
+run_ok() { # label, then the run arguments
+  local label=$1 rc; shift
+  C run "$@" >"$work/run.out" 2>"$work/run.err" </dev/null; rc=$?
+  [[ $rc -eq 0 ]] && ok "$mode: $label" || { notok "$mode: $label (got $rc)"; diag "$(cat "$work/run.err")"; }
+}
+
+# ---------------------------------------------------------------- the journey
+journey() {
+  mode=$1
+  local repo_dir="$work/My Repo $mode" id before refs0 rc out puts secret="SECRET-$1-$$-$RANDOM"
+  new_repo "$repo_dir"
+  mkdir sub
+  printf 'clean\n' >clean.txt; printf 'keep\n' >keep.txt; printf 'gone\n' >gone.txt; printf 'inner\n' >sub/inner.txt
+  printf 'skip.log\n.env\nbuild/\n' >.gitignore
+  head -c 40000000 /dev/urandom >big.bin
+  "$git_bin" add -A && "$git_bin" commit -qm one
+  printf 'stashed\n' >clean.txt && "$git_bin" stash push -q
+  printf 'staged\n' >staged.txt && "$git_bin" add staged.txt
+  printf 'dirty-%s\n' "$mode" >clean.txt; printf 'untracked\n' >"new file.txt"; rm gone.txt
+  # Git-ignored: none of this may reach the peck.
+  printf 'ignored\n' >skip.log; printf 'API_TOKEN=%s\n' "$secret" >.env
+  mkdir build && printf 'API_TOKEN=%s\n' "$secret" >build/out.env
+  before="$(snap)"; refs0="$(refs)"
+  : >"$standin/log/calls"; claude_idle
+
+  # 1. First run, from a subfolder, with a hostile prompt.
+  local prompt=$'-x "double" \'single\' $HOME `id` ; rm -rf /\nsecond line\n'
+  cd sub || exit 1
+  run_ok "run copies the repo and opens Claude" "$prompt"
+  cd .. || exit 1
+  if [[ ! -f "$(state_of)/machine-id" ]]; then
+    notok "$mode: a machine id is kept in the state dir"; return
+  fi
+  [[ "$(cat "$(state_of)/machine-id")" =~ ^[0-9a-f]{32}$ ]] && ok "$mode: a random machine id is kept in the state dir" || notok "$mode: a random machine id is kept in the state dir"
+  id="$(id_of "$repo_dir")"
+  printf 'live\0%s\0--\0%s\0' "$id" "$prompt" >"$work/want.argv"
+  cmp -s "$work/want.argv" "$standin/log/live.argv" && ok "$mode: the prompt reaches peck live byte for byte, under the documented id" \
+    || { notok "$mode: the prompt reaches peck live byte for byte"; diag "$(od -c "$standin/log/live.argv" | head)"; }
+  same "$mode: run left status, index, HEAD, stash and files unchanged" "$before" "$(snap)"
+  same "$mode: run created no refs" "$refs0" "$(refs)"
+
+  # 2. What arrived: the work, and nothing that git ignores.
+  out="$(P 'cd /workspace && cat clean.txt staged.txt "new file.txt" sub/inner.txt && test ! -e gone.txt && git symbolic-ref HEAD' 2>&1)"
+  same "$mode: dirty, staged, untracked and deleted work all arrived on branch pelican" \
+    "dirty-$mode"$'\nstaged\nuntracked\ninner\nrefs/heads/pelican' "$out"
+  same "$mode: a 40 MB file arrived intact (chunked put)" "$(sha256sum big.bin | cut -d' ' -f1)" "$(P 'sha256sum /workspace/big.bin | cut -d" " -f1')"
+  out="$(P 'cd /workspace && ls -d skip.log .env build 2>/dev/null; echo listed')"
+  [[ $out == listed ]] && ok "$mode: ignored files and the ignored .env are not in the peck" || notok "$mode: ignored files reached the peck: $out"
+  # Every object in the peck's repo, decompressed, then every file.
+  out="$(P 'cd /workspace && git cat-file --batch --batch-all-objects | grep -ac "^untracked$"' 2>&1)"
+  [[ $out =~ ^[1-9][0-9]*$ ]] && ok "$mode: the object search finds what was sent (control)" || { notok "$mode: object search control"; diag "$out"; }
+  out="$(P "cd /workspace && { git cat-file --batch --batch-all-objects; find . -type f -exec cat {} +; } | grep -ac '$secret'; true")"
+  [[ $out == 0 ]] && ok "$mode: the secret is in no file and no git object in the peck" || notok "$mode: the secret reached the peck ($out)"
+
+  # 3. Reconnect: nothing is sent again, nothing is lost.
+  claude_does 'set -e; cd /workspace
+    printf "committed by claude\n" >committed.txt
+    git add committed.txt && git -c user.name=c -c user.email=c@peck commit -qm "claude commit"
+    printf "claude edit\n" >clean.txt; printf "claude new\n" >claude.txt; rm keep.txt
+    head -c 20000000 /dev/urandom >made.bin'
+  printf 'changed on the laptop after sending\n' >local-only.txt
   before="$(snap)"
-  refs_before="$("$git_bin" for-each-ref --format='%(refname)' | sort)"
+  run_ok "a second run reconnects"
+  printf 'live\0%s\0' "$id" >"$work/want.argv"
+  cmp -s "$work/want.argv" "$standin/log/live.argv" && ok "$mode: run without a prompt passes none" || notok "$mode: run without a prompt passes none"
+  claude_idle
+  run_ok "a third run reconnects"
+  puts="$(calls put)"
+  [[ $puts == 1 ]] && ok "$mode: three runs sent the repo exactly once" || notok "$mode: three runs sent the repo $puts times"
+  out="$(P 'cd /workspace && cat clean.txt claude.txt committed.txt && test ! -e local-only.txt && test ! -e keep.txt && echo kept')"
+  same "$mode: Claude's work survives the reconnect and no later local file was sent" $'claude edit\nclaude new\ncommitted by claude\nkept' "$out"
+  out="$(timeout 60 "$PELICAN" hibernate "peck-$id" 2>&1)" && ok "$mode: the peck hibernates" || { notok "$mode: the peck hibernates"; diag "$out"; }
+  run_ok "run wakes a hibernated peck"
+  same "$mode: the woken peck kept its files" "claude new" "$(P 'cat /workspace/claude.txt')"
+  [[ "$(calls put)" == 1 ]] && ok "$mode: waking sent nothing again" || notok "$mode: waking sent the repo again"
+  same "$mode: reconnecting changed nothing of the user's" "$before" "$(snap)"
 
-  out="$(PELICAN_BIN="$PELICAN" sh "$client_src" run "fix the tests" 2>"$work/run.err")"; rc=$?
-  [[ $rc -eq 0 ]] && ok "run exits 0" || { notok "run exits 0 (got $rc)"; diag "$(cat "$work/run.err")"; }
-  [[ "$(snap)" == "$before" ]] && ok "run changed nothing in the user's tree: status, index, HEAD, hashes" || { notok "run changed nothing in the user's tree"; diag "$(diff <(echo "$before") <(snap))"; }
-  [[ "$("$git_bin" for-each-ref --format='%(refname)' | sort)" == "$refs_before" ]] && ok "run created no refs" || notok "run created no refs"
-  [[ "$("$git_bin" stash list)" == "" ]] && ok "run left no stash" || notok "run left no stash"
+  if [[ $mode == ssh ]]; then
+    out="$("$laptopbin/ssh" -T pecks-test "pelican 'peck' 'open' '$id'" 2>"$work/open.err"; echo x)"
+    [[ $out =~ ^\{\"id\":\"$id\",\"new\":false,\"state\":\"[a-z_]+\"\}$'\n'x$ ]] && ok "ssh: peck open answers one clean line" || notok "ssh: peck open stdout is not clean: $out"
+    "$laptopbin/ssh" -T pecks-test "pelican 'peck' 'get' '$id'" >"$work/get.bundle" 2>"$work/get.err"
+    [[ "$(head -n 1 "$work/get.bundle")" == "# v"[23]" git bundle" ]] && ok "ssh: peck get stdout starts with the bundle and nothing else" || notok "ssh: peck get stdout is not clean"
+  fi
 
-  out="$(PELICAN_BIN="$PELICAN" sh "$client_src" diff 2>"$work/diff.err")"; rc=$?
-  [[ $rc -eq 0 ]] && ok "diff exits 0" || { notok "diff exits 0 (got $rc)"; diag "$(cat "$work/diff.err")"; }
-  [[ "$out" != *"ignored"* ]] && ok "diff does not show git-ignored files" || notok "diff does not show git-ignored files"
-  [[ "$(snap)" == "$before" ]] && ok "diff changed nothing in the user's tree" || notok "diff changed nothing in the user's tree"
+  # 4. A second put is refused.
+  "$git_bin" bundle create -q "$work/again.bundle" HEAD 2>/dev/null
+  out="$(timeout 60 "$PELICAN" peck put "$id" <"$work/again.bundle" 2>"$work/put2.err")"; rc=$?
+  [[ $rc -eq 1 && -z $out && "$(cat "$work/put2.err")" == "pelican: peck already has work" ]] \
+    && ok "$mode: a second put is refused with the exact message" \
+    || { notok "$mode: second put refusal (got $rc)"; diag "$(cat "$work/put2.err")"; }
 
-  out="$(PELICAN_BIN="$PELICAN" sh "$client_src" list 2>&1)"; rc=$?
-  [[ $rc -eq 0 ]] && ok "list exits 0 outside a repo" || { notok "list exits 0"; diag "$out"; }
-  [[ "$out" == *"$lid"* ]] && ok "list names the peck" || notok "list names the peck"
+  # 5. diff, then apply.
+  C diff >"$work/diff.out" 2>"$work/diff.err"; rc=$?
+  [[ $rc -eq 0 ]] && ok "$mode: diff exits 0" || { notok "$mode: diff exits 0 (got $rc)"; diag "$(cat "$work/diff.err")"; }
+  [[ "$(head -c 11 "$work/diff.out")" == "diff --git " ]] && ok "$mode: diff stdout is the diff and nothing else" || notok "$mode: diff stdout is not clean"
+  grep -q '^+claude edit$' "$work/diff.out" && grep -q '^+committed by claude$' "$work/diff.out" && grep -q '^-keep$' "$work/diff.out" \
+    && ok "$mode: diff shows Claude's commit, edit and deletion" || { notok "$mode: diff shows Claude's work"; diag "$(head -30 "$work/diff.out")"; }
+  ! grep -aqE "$secret|local-only|skip\.log" "$work/diff.out" && ok "$mode: diff shows no ignored or later local file" || notok "$mode: diff shows a file it should not"
+  same "$mode: diff changed nothing of the user's" "$before" "$(snap)"
 
-  PELICAN_BIN="$PELICAN" sh "$client_src" apply >"$work/apply1.out" 2>&1; rc=$?
-  [[ $rc -eq 0 ]] && ok "first apply creates the branch" || { notok "first apply (got $rc)"; diag "$(cat "$work/apply1.out")"; }
-  [[ "$("$git_bin" branch --list "pelican/$lid")" != "" ]] && ok "apply created pelican/<id>" || notok "apply created pelican/<id>"
-  PELICAN_BIN="$PELICAN" sh "$client_src" apply >"$work/apply2.out" 2>&1; rc=$?
-  [[ $rc -eq 1 && "$(cat "$work/apply2.out")" == *"pelican: branch pelican/$lid already exists"* ]] \
-    && ok "a colliding apply exits 1 with the exact message" \
-    || { notok "a colliding apply exits 1 with the exact message (got $rc)"; diag "$(cat "$work/apply2.out")"; }
+  out="$(C apply 2>"$work/apply.err")"; rc=$?
+  [[ $rc -eq 0 && $out == "git switch pelican/$id" ]] && ok "$mode: apply creates the branch and says how to switch" || { notok "$mode: apply (got $rc: $out)"; diag "$(cat "$work/apply.err")"; }
+  same "$mode: apply changed nothing of the user's tree, index, HEAD or stash" "$before" "$(snap)"
+  same "$mode: apply added only the branch and the fetched ref" "refs/heads/pelican/$id refs/pelican/$id" "$(new_refs "$refs0")"
+  same "$mode: the branch holds Claude's work" "claude edit" "$("$git_bin" show "pelican/$id:clean.txt" 2>&1)"
+  same "$mode: a 20 MB file Claude made came back intact (chunked get)" \
+    "$(P 'sha256sum /workspace/made.bin | cut -d" " -f1')" "$("$git_bin" cat-file blob "pelican/$id:made.bin" | sha256sum | cut -d' ' -f1)"
+  C apply >/dev/null 2>"$work/apply.err"; rc=$?
+  [[ $rc -eq 0 ]] && ok "$mode: applying the same work again is fine" || { notok "$mode: repeat apply (got $rc)"; diag "$(cat "$work/apply.err")"; }
+  P 'printf "more\n" >>/workspace/claude.txt'
+  local heads; heads="$("$git_bin" for-each-ref refs/heads)"
+  C apply >"$work/apply.out" 2>&1; rc=$?
+  [[ $rc -eq 1 && "$(cat "$work/apply.out")" == "pelican: branch pelican/$id already exists" ]] \
+    && ok "$mode: a colliding apply exits 1 with the exact message" \
+    || { notok "$mode: colliding apply (got $rc)"; diag "$(cat "$work/apply.out")"; }
+  same "$mode: a colliding apply moved no branch" "$heads" "$("$git_bin" for-each-ref refs/heads)"
 
-  out="$(PELICAN_BIN="$PELICAN" sh "$client_src" rm 2>&1)"; rc=$?
-  [[ $rc -eq 0 && -z $out ]] && ok "rm is quiet on success" || { notok "rm is quiet on success (got $rc: $out)"; }
-  PELICAN_BIN="$PELICAN" sh "$client_src" diff >/dev/null 2>&1; rc=$?
-  [[ $rc -eq 1 ]] && ok "after rm the peck is gone (diff exits 1)" || notok "after rm the peck is gone (diff exits $rc)"
+  # 6. list, allow, rm.
+  out="$(cd / && C list 2>&1)"; rc=$?
+  [[ $rc -eq 0 && $out == *"$id"* && $out != *"peck-$id"* ]] && ok "$mode: list works outside a repo and names the peck" || { notok "$mode: list"; diag "$out"; }
+  C allow example.com >"$work/allow.out" 2>&1; rc=$?
+  printf 'allow\0%s\0example.com\0' "$id" >"$work/want.argv"
+  [[ $rc -eq 0 ]] && cmp -s "$work/want.argv" "$standin/log/allow.argv" && ok "$mode: allow forwards this repo's peck and the domain (Engine stand-in)" || { notok "$mode: allow forwarding"; diag "$(cat "$work/allow.out")"; }
+  out="$(C rm 2>&1)"; rc=$?
+  [[ $rc -eq 0 && -z $out ]] && ok "$mode: rm is quiet on success" || notok "$mode: rm (got $rc: $out)"
+  [[ "$(C list 2>&1)" != *"$id"* ]] && ok "$mode: the removed peck is gone from list" || notok "$mode: the removed peck is still listed"
+  ! ls "$(state_of)/pecks/"*"$id"* >/dev/null 2>&1 && ok "$mode: rm forgets what was sent" || notok "$mode: rm left state behind"
+  C diff >/dev/null 2>&1; rc=$?
+  [[ $rc -eq 1 ]] && ok "$mode: diff after rm exits 1" || notok "$mode: diff after rm exits $rc"
+  cd "$work" || exit 1
+}
+
+# ---------------------------------------------------------------- repo shapes
+shapes() {
+  mode=$1
+  local id before out rc
+  # Unborn: no commit yet.
+  new_repo "$work/unborn-$mode"; printf 'first\n' >a.txt; before="$(snap)"; claude_idle
+  run_ok "run works in a repo with no commit"
+  same "$mode: unborn repo is unchanged" "$before" "$(snap)"
+  id="$(id_of .)"
+  claude_does 'printf "second\n" >/workspace/b.txt'
+  run_ok "reconnect in the unborn repo"
+  claude_idle
+  out="$(C apply 2>&1)"; rc=$?
+  [[ $rc -eq 0 && "$("$git_bin" show "pelican/$id:b.txt" 2>&1)" == second ]] && ok "$mode: apply works from an unborn repo" || { notok "$mode: unborn apply (got $rc)"; diag "$out"; }
+  C rm >/dev/null 2>&1
+  # Detached HEAD.
+  new_repo "$work/detached-$mode"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  "$git_bin" checkout -q --detach; printf 'two\n' >a.txt; before="$(snap)"
+  run_ok "run works on a detached HEAD"
+  same "$mode: detached repo is unchanged" "$before" "$(snap)"
+  id="$(id_of .)"
+  same "$mode: the detached work arrived" two "$(P 'cat /workspace/a.txt')"
+  C rm >/dev/null 2>&1
+  # Unsupported repos are refused before a peck exists.
+  new_repo "$work/lfs-$mode"; printf '*.psd filter=lfs\n' >.gitattributes; printf 'x\n' >a.psd
+  : >"$standin/log/calls"
+  C run </dev/null >/dev/null 2>"$work/lfs.err"; rc=$?
+  [[ $rc -eq 1 && "$(cat "$work/lfs.err")" == *"Git LFS files are not supported yet"* && "$(calls open)" == 0 ]] \
+    && ok "$mode: LFS is refused plainly and no peck is made" || { notok "$mode: LFS refusal (got $rc)"; diag "$(cat "$work/lfs.err")"; }
+  new_repo "$work/nested-$mode"; printf 'x\n' >a; "$git_bin" init -q inner
+  printf 'y\n' >inner/b; "$git_bin" -C inner add b; "$git_bin" -C inner -c user.name=t -c user.email=t@t commit -qm i
+  C run </dev/null >/dev/null 2>"$work/sub.err"; rc=$?
+  [[ $rc -eq 1 && "$(cat "$work/sub.err")" == *"not supported"* && "$(calls open)" == 0 ]] \
+    && ok "$mode: a nested repo is refused plainly and no peck is made" || { notok "$mode: nested repo refusal (got $rc)"; diag "$(cat "$work/sub.err")"; }
+  cd "$work" || exit 1
+}
+
+# ---------------------------------------------------------------- hostile peck
+hostile() {
+  mode=local
+  local id before refs0 out rc mark="/tmp/pecks-hostile-$$"
+  new_repo "$work/hostile"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  claude_idle
+  run_ok "run for the hostile peck"
+  id="$(id_of .)"
+  before="$(snap)"; refs0="$(refs)"
+  # The peck turns its own repo against whoever runs git on it.
+  claude_does "set -e; cd /workspace
+    printf '#!/bin/sh\necho \"\$0\" >>$mark\ncat\n' >.git/evil; chmod 755 .git/evil
+    mkdir -p .git/hooks .git/peck-nohooks
+    for h in pre-commit post-commit prepare-commit-msg commit-msg post-checkout reference-transaction post-index-change fsmonitor-watchman; do
+      cp .git/evil .git/hooks/\$h; cp .git/evil .git/peck-nohooks/\$h
+    done
+    cat >>.git/config <<'CFG'
+[core]
+  hooksPath = /workspace/.git/hooks
+  fsmonitor = /workspace/.git/evil
+  pager = /workspace/.git/evil
+[filter \"evil\"]
+  clean = /workspace/.git/evil
+  smudge = /workspace/.git/evil
+  required = true
+[diff \"evil\"]
+  textconv = /workspace/.git/evil
+  command = /workspace/.git/evil
+[diff]
+  external = /workspace/.git/evil
+CFG
+    mkdir -p .git/info; echo '* filter=evil diff=evil' >.git/info/attributes
+    echo '* filter=evil diff=evil' >.gitattributes
+    ln -s /etc/hostname leak-link
+    printf 'two\n' >a.txt"
+  run_ok "the hostile repo is planted"
+  claude_idle
+  # Control: the trap is armed, git inside the peck that trusts it runs it.
+  out="$(P "cd /workspace && git status >/dev/null 2>&1; test -s $mark && echo armed; rm -f $mark" 2>&1)"
+  [[ $out == *armed* ]] && ok "control: git that trusts this repo does run the planted program" || { notok "control: the hostile repo is not armed"; diag "$out"; }
+  P 'cp /workspace/.git/config /workspace/.git/config.planted'
+  C diff >"$work/diff.out" 2>"$work/diff.err"; rc=$?
+  [[ $rc -eq 0 ]] && grep -q '^+two$' "$work/diff.out" && ok "diff of the hostile peck still works" || { notok "diff of the hostile peck (got $rc)"; diag "$(cat "$work/diff.err")"; }
+  out="$(C apply 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] && ok "apply of the hostile peck works" || { notok "apply of the hostile peck (got $rc)"; diag "$out"; }
+  [[ ! -e $mark ]] && ok "nothing from the peck ran on the host" || notok "something from the peck ran on the host"
+  same "get ran none of the planted programs inside the peck either" "looked" "$(P "cat $mark 2>/dev/null; echo looked")"
+  same "get put Claude's own git config back" "same" "$(P 'cmp /workspace/.git/config /workspace/.git/config.planted && echo same' 2>&1)"
+  same "the hostile repo left the user's tree alone" "$before" "$(snap)"
+  same "and added only the branch and the fetched ref" "refs/heads/pelican/$id refs/pelican/$id" "$(new_refs "$refs0")"
+  C rm >/dev/null 2>&1
+  cd "$work" || exit 1
+}
+
+# ---------------------------------------------------------------- stages B, C, D
+if [[ $up -ne 1 ]]; then
+  notrun "journeys: no daemon (needs root and the full rung)"
 else
-  notrun "local journey: the peck verbs are not in this tree yet (P2), and src/client/pecks.sh is not here yet (P1)"
-fi
+  echo "# stage B: the journey on the server"
+  journey local
+  echo "# stage B2: the public commands (the binary's embedded script)"
+  mode=local
+  new_repo "$work/embedded"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  # No stand-in here: `run` sends the repo and stops at Engine's `peck live`.
+  "$PELICAN" run </dev/null >"$work/emb.out" 2>"$work/emb.err"; rc=$?
+  id="$(id_of .)"
+  [[ $rc -eq 64 && "$(P 'cat /workspace/a.txt')" == one ]] && ok "pelican run sends the repo, then stops at Engine's missing peck live" || { notok "pelican run (got $rc)"; diag "$(cat "$work/emb.err")"; }
+  P 'echo two >/workspace/a.txt'
+  "$PELICAN" diff >"$work/emb.out" 2>&1 && grep -q '^+two$' "$work/emb.out" && ok "pelican diff" || { notok "pelican diff"; diag "$(cat "$work/emb.out")"; }
+  "$PELICAN" apply >"$work/emb.out" 2>&1 && [[ "$(cat "$work/emb.out")" == "git switch pelican/$id" ]] && ok "pelican apply" || { notok "pelican apply"; diag "$(cat "$work/emb.out")"; }
+  "$PELICAN" list >"$work/emb.out" 2>&1 && grep -q "$id" "$work/emb.out" && ok "pelican list" || { notok "pelican list"; diag "$(cat "$work/emb.out")"; }
+  "$PELICAN" rm >"$work/emb.out" 2>&1 && [[ ! -s "$work/emb.out" ]] && ok "pelican rm" || { notok "pelican rm"; diag "$(cat "$work/emb.out")"; }
+  cd "$work" || exit 1
 
-# ---------------------------------------------------------------- stage C
-echo "# stage C: the real-SSH journey"
+  echo "# stage C: the journey from a laptop over real ssh"
+  if ! have command -v sshd || ! have command -v ssh-keygen; then
+    notrun "sshd journey: no sshd on this host"
+  elif ! start_sshd; then
+    notok "a private sshd on 127.0.0.1 accepts the test key"
+  else
+    ok "a private sshd on 127.0.0.1 accepts the test key"
+    mode=ssh
+    C login '-oProxyCommand=true' >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 1 && ! -e $laptop/.config/pelican/host ]] && ok "login refuses an option as a destination" || notok "login refuses an option as a destination"
+    out="$(C login pecks-test 2>"$work/login.err")"; rc=$?
+    [[ $rc -eq 0 && $out == "logged in to pecks-test" ]] && ok "login checks the server and saves it" || { notok "login (got $rc)"; diag "$(cat "$work/login.err")"; }
+    [[ "$(cat "$laptop/.config/pelican/host" 2>/dev/null)" == pecks-test && "$(stat -c %a "$laptop/.config/pelican/host" 2>/dev/null)" == 600 ]] \
+      && ok "the saved login is 0600" || notok "the saved login is 0600"
+    journey ssh
+    grep -q "^pelican 'peck' 'put' " "$standin/log/ssh-commands" && ok "the laptop's work really went through sshd" || notok "nothing went through sshd"
+    shapes ssh
+    mode=ssh
+    C logout >/dev/null 2>&1 && [[ ! -e $laptop/.config/pelican/host ]] && ok "logout removes the saved login" || notok "logout removes the saved login"
+  fi
 
-if [[ ! -f $client_src ]]; then
-  notrun "client script: src/client/pecks.sh is not in this tree yet (P1)"
-elif ! "$PELICAN" client >/dev/null 2>&1; then
-  notrun "pelican client is not routed yet (P1)"
-else
-  "$PELICAN" client >"$work/client.sh" 2>/dev/null
-  cmp -s "$work/client.sh" "$client_src" && ok "pelican client prints exactly src/client/pecks.sh" || notok "pelican client prints exactly src/client/pecks.sh"
-  sh -n "$work/client.sh" && ok "the printed script parses with sh" || notok "the printed script parses with sh"
-fi
-
-if [[ "${PECKS_REMOTE:-0}" != 1 ]]; then
-  notrun "sshd journey: not enabled (PECKS_REMOTE=1), and it needs the peck verbs and the client script"
-elif ! command -v sshd >/dev/null; then
-  notrun "sshd journey: no sshd on this host"
-else
-  notrun "sshd journey: needs the peck verbs (P2) and src/client/pecks.sh (P1), neither of which is in this tree"
+  echo "# stage D: repo shapes and a hostile peck"
+  shapes local
+  hostile
+  [[ "$(cat "$logf")" != *"$KEY"* ]] && ok "the daemon log holds no key" || notok "the daemon log holds no key"
 fi
 
 echo "1..$n"

@@ -162,6 +162,26 @@ remote_failed() {
 	exit 1
 }
 
+# Sets machine to this machine's random id, made once. Host names change (a Mac
+# renames itself between networks), which would orphan every peck.
+machine_id() {
+	file=$state_home/machine-id
+	if [ ! -e "$file" ]; then
+		new=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || die 'cannot make a machine id'
+		[ "${#new}" -eq 32 ] || die 'cannot make a machine id'
+		mkdir -p -- "$state_home" || die "cannot create $state_home"
+		new_file=$(mktemp "$state_home/.new.XXXXXX") || die "cannot write $file"
+		printf '%s\n' "$new" >"$new_file" || die "cannot write $file"
+		# ln never replaces: of two first runs, one id wins and both read it.
+		ln -- "$new_file" "$file" 2>/dev/null
+		rm -f -- "$new_file"
+	fi
+	IFS= read -r machine <"$file" || die "cannot read $file"
+	case $machine in
+	'' | *[!0-9a-f]*) die "$file is damaged; remove it to make a new one" ;;
+	esac
+}
+
 # Sets root (physical repo top), id, base_file and pending_file, and moves to root.
 repo_id() {
 	# The trailing x keeps a path that ends in a newline intact.
@@ -183,8 +203,9 @@ repo_id() {
 	done
 	[ -n "$name" ] || name=repo
 	name=$(printf '%.21s' "$name")
-	host=$(hostname 2>/dev/null) || host=$(uname -n) || die 'cannot read the host name'
-	hash=$(printf '%s\n%s\n' "$host" "$root" | g hash-object --stdin) || die 'cannot hash the repository path'
+	state_home=${XDG_STATE_HOME:-$HOME/.local/state}/pelican
+	machine_id
+	hash=$(printf '%s\n%s\n' "$machine" "$root" | g hash-object --stdin) || die 'cannot hash the repository path'
 	id=$name-$(printf '%.10s' "$hash")
 
 	# What was sent is remembered per server and peck, outside the repo.
@@ -193,7 +214,7 @@ repo_id() {
 	else
 		key=local
 	fi
-	state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/pelican/pecks
+	state_dir=$state_home/pecks
 	base_file=$state_dir/$key-$id.base
 	pending_file=$state_dir/$key-$id.pending
 }
