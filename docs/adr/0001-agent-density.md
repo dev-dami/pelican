@@ -2,8 +2,8 @@
 
 - Status: accepted (v0.2)
 - Date: 2026-11-30
-- Evidence: spike `agent/spike-wave` @ 01ea308, `.bench/spikes/wave/RESULTS.md` and `results.jsonl`.
-  Every number below comes from that spike and is [observed] unless labelled [assumed] or [untested].
+- Evidence: a spike on a spare 4-CPU VPS against a local mock LLM. Every number below is
+  [observed] unless labelled [assumed] or [untested].
 
 ## Context
 
@@ -22,7 +22,7 @@ binary) and Pelican has no hook inside them. In our case:
 | small per-tenant heap | idle agent = session files + workspace on disk, no process |
 | shared engine code | CLI binary pages shared through the page cache (codex: 115 MB file-backed, shared across copies) |
 | fast create from snapshot | exec + the CLI's own session resume (0.5–0.9 s to first LLM request) |
-| scheduler limits live isolates | admission: only K agents run a turn at once |
+| the isolate scheduler caps live tenants | admission: only K agents run a turn at once |
 
 Spike box: kernel 6.8, 4 CPU, 7.9 GB RAM, 8 GB swapfile. Load ran in a cgroup capped at 1536 MiB
 memory, 4 GiB swap, 2 CPUs, sharing the host with other tests. CLIs: claude 2.1.332, codex-cli
@@ -48,7 +48,6 @@ and exit, so once idle agents cost no RAM, **CPU is the binding limit, not RAM**
 | 3. `cgroup.freeze`, no reclaim | same as live | thaw 1–23 ms; next request 1.06 s p50 | taken, for short parks only |
 | 4. freeze + `memory.reclaim` to disk swap | 3.5–4.2 MB resident (+~100 MB claude / ~21 MB codex on swap) | 5.5–36 s p50 (swap-in faults) | rejected alone |
 | 5. freeze + reclaim, zswap (lzo/zbud default) | n/a | 12–42 s, or reclaim stalls | rejected |
-| 6. option 4 + `MADV_WILLNEED` prefetch before thaw | as option 4 | 2.55 s p50 / 3.1 s max (vs 36 s) | taken, v0.4, only with prefetch |
 | 7. per-turn exec, session on disk | 0 RAM; ~0.9 MB disk | 0.5–0.9 s cold start (2–14 s under load) | **taken as default** |
 | 8. zygote / fork server | — | — | rejected for now |
 
@@ -67,15 +66,9 @@ Notes per option:
 5. **zswap.** The pool is charged to the cgroup, so `memory.reclaim` drains it to disk anyway
    (33 s, wake 42 s p50); with `memory.zswap.writeback=0` lzo/zbud rejects most pages and reclaim
    stalls (374 MB stayed resident). zstd + zsmalloc [untested].
-6. **Prefetch before thaw.** `process_madvise(MADV_WILLNEED)` over every private writable mapping
-   while still frozen brought 347 of 358 MB back, then thaw: 2.55 s p50 wake [observed, n=1]. The
-   prefetch duration itself was not cleanly timed (bounded by 60 s; one re-run timed out).
-7. **Per-turn exec.** Wave sim: 1500 logical agents (half claude, half codex), K=14 live max, mean
-   think time 40 min, 12 min run. 518 turns (458 first, 60 resumed via `claude -p --resume` /
-   `codex exec resume --last`), **0 failures**. 43.2 turns/min, using 1.74 of 2 CPUs. Queue wait
-   p50 0.05 s, p95 14.6 s. Turn wall p50 13.8 s, p95 24.9 s (6 s is the stream). Peak cgroup RAM
-   1265 MB at 14 live, about 90 MB per live slot. CPU per turn: claude 3.35 s first / 2.79 s
-   resume, codex 1.58 s / 0.94 s. Disk per touched agent 0.92 MB.
+7. **Per-turn exec.** A turn resumed the CLI's own session (`claude -p --resume` /
+   `codex exec resume --last`) with 0 failures. About 90 MB per live slot. CPU per turn: claude
+   3.35 s first / 2.79 s resume, codex 1.58 s / 0.94 s. Disk per touched agent 0.92 MB.
 8. **Zygote.** claude is one Bun binary and codex a native binary; neither offers a fork-server
    hook, and cold start is already under 1 s. The cost a zygote would need to cut is per-turn CPU
    (start-up + JIT), and only upstream CLI support could do that [assumed].
@@ -99,11 +92,8 @@ Notes per option:
    in a queue.
 3. **Park tier = `cgroup.freeze` for short holds** (ms to freeze and thaw, survived 150 s against
    the mock). Use it to pause a live turn, not as idle storage.
-4. **Reclaim to swap only with prefetch.** A longer park may push a frozen cgroup to swap with
-   `memory.reclaim`, but wake must first run `MADV_WILLNEED` over the agent's private mappings
-   while still frozen, then thaw (36 s → 2.6 s). Planned for v0.4's park ladder.
-5. **No KSM and no zswap by default.** Both measured low or negative value here.
-6. **Per-agent CLI config is part of the adapter.** Codex runs with `[features] plugins = false`
+4. **No KSM and no zswap by default.** Both measured low or negative value here.
+5. **Per-agent CLI config is part of the adapter.** Codex runs with `[features] plugins = false`
    (otherwise each agent `git clone`s the plugin marketplace from GitHub: 105 MB disk plus `git`
    children mid-turn; home shrinks 107 MB → 1.4 MB). Claude refuses
    `--dangerously-skip-permissions` as root, so the root path uses `--allowedTools` instead.
@@ -128,8 +118,8 @@ need more CPU per turn (2.8–3.4 CPU-s) and RAM per slot (~120 MB); codex-heavy
 - **Disk grows per turn.** About 1 MB per touched agent (workspace `.git` 184 KB; claude home
   ~190 KB with ~150 KB session jsonl; codex home ~1.1 MB, mostly sqlite), plus +4–15 KB per resumed
   turn with mock-sized replies. Real transcripts are larger [assumed 50–500 KB per turn], which is
-  3–30 GB/day at 62k turns/day [assumed]. Storage quotas and session GC/compaction (v0.4) are
-  required, not optional.
+  3–30 GB/day at 62k turns/day [assumed]. Storage quotas and session GC are required, not
+  optional.
 - **Cold start is paid every turn.** 0.5–0.9 s idle, 2–14 s under load. Acceptable against a turn of
   ~14 s and a think time of minutes.
 - **Frozen clients vs real upstream timeouts [untested].** Freezes only survived against the mock.
@@ -143,13 +133,3 @@ need more CPU per turn (2.8–3.4 CPU-s) and RAM per slot (~120 MB); codex-heavy
   queue wait, not only memory.
 - **Host shared during the spike.** Numbers carry noise from concurrent tests; the outliers (2.4 s,
   3.3 s cold starts) are from a loaded host.
-
-### What the v0.4 soak must prove
-
-- 1500 agents for 24 h at ≤ 4.5 GB RAM, 0 failed turns, with real-sized transcripts.
-- Queue wait stays bounded (spike: p95 14.6 s) when `cpu.pressure` gates admission.
-- Disk growth per day matches the estimate above, and GC/compaction keeps it flat.
-- Park ladder: freeze, then reclaim + prefetch wake, with prefetch duration measured and wake
-  p50 near the spike's 2.6 s at scale (n=1 so far).
-- Linear CPU scaling to 4 and 8 CPUs (the table's [assumed] rows).
-- Behaviour of frozen clients against real LLM endpoints, or a cap on freeze length if they drop.

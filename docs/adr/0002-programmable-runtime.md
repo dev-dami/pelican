@@ -1,12 +1,12 @@
-# ADR 0002: Programmable runtime (instances as environments, adapters, policies, plugs)
+# ADR 0002: Programmable runtime (instances as environments, adapters, networking)
 
 - Status: accepted (design gate for v0.3–v0.5; card dx-adr)
 - Date: 2026-12-01
 - Supersedes: nothing. Refines [ADR 0001](0001-agent-density.md): per-turn exec stays the default
   for agent sessions; nothing here may raise the idle cost of a per-turn agent instance above 0
   processes.
-- Base: main @ e41d690 (v0.2.0-alpha.1), plus the branches agent/c4-park-r2 (park ladder),
-  agent/d5-fork-r1 (checkpoint/restore/fork) and agent/d5-mcp-r1 (MCP/hooks), which merge in v0.4
+- Base: main @ e41d690 (v0.2.0-alpha.1), plus the branches agent/d5-fork-r1
+  (checkpoint/restore/fork) and agent/d5-mcp-r1 (MCP/hooks), which merge in v0.4
   (nx-integrate). Config shown here is the decided syntax; none of it exists yet unless marked
   "(v0.2)".
 
@@ -16,28 +16,27 @@ v0.2 is an AI-agent runtime: an instance is either a program instance (`spawn --
 instance (`spawn --agent claude|codex`), never both; `exec` is refused on agent instances; one turn
 per instance; claude and codex are hard-coded (`agents.Kind` enum, `gateway.Provider` enum); limits
 are constants (128 connections, 124 KiB prompt, 16 MiB raw write, 16 execs per connection, 10 min
-turn timeout); disconnect cancels; hibernation is the only lifecycle.
+turn timeout); disconnect cancels; hibernation is the only way an instance's memory is freed.
 
 The user's direction (2026-12-01): Pelican is a **programmable, elastic execution runtime optimized
 for AI agents**. The core stays small and strict on security and on the operator's aggregate
 budget; it becomes flexible about what runs and how. Priorities: decouple agents from instances,
-generic harnesses, lifecycle policies, independent process management (very high); networking and
-port forwarding, resource profiles, snapshot/fork (high); pluggable scheduler, configurable limits
-(medium); a generic credential gateway; pluggable infrastructure.
+generic harnesses, independent process management (very high); networking and port forwarding,
+snapshot/fork (high); configurable limits (medium); a generic credential gateway.
 
 ## Invariants (every card, every milestone)
 
 1. **The governor enforces the operator's aggregate.** `host.memory`, `host.cpu`, `host.storage`,
-   `host.pids_max` and the pelican parent cgroup are the hard envelope. No profile, policy,
-   scheduler proposal or extension can raise an instance above it, disable the parent limits, or
-   make the core skip a safety rule in `governor/root.zig` ("Safety rules the core enforces whatever
-   the Policy says").
-2. **Every limit becomes configurable within an operator ceiling, never removed.** A request or
-   profile may ask for up to the ceiling; the operator raises ceilings in `pelican.toml` only.
+   `host.pids_max` and the pelican parent cgroup are the hard envelope. No spawn request or
+   internal policy can raise an instance above it, disable the parent limits, or make the core skip
+   a safety rule in `governor/root.zig` ("Safety rules the core enforces whatever the Policy
+   says").
+2. **Every limit becomes configurable within an operator ceiling, never removed.** A request may
+   ask for up to the ceiling; the operator raises ceilings in `pelican.toml` only.
 3. **Never the host network namespace, never seccomp dropped globally.** New networking is
    userspace relays into per-instance namespaces. `security.network = "host"` (v0.2, legacy) stays
-   admin-only and is not reachable from profiles or spawn params. Seccomp relaxations are per
-   launch, chosen by the instance's own namespaces.
+   admin-only and is not reachable from spawn params. Seccomp relaxations are per launch, chosen by
+   the instance's own namespaces.
 4. **Credentials never enter an instance's env** unless the operator opts in per secret (the v0.2
    codex ChatGPT login is the one documented exception).
 5. **Every process an instance runs is inside that instance's cgroup** (CLONE_INTO_CGROUP), so
@@ -45,7 +44,6 @@ port forwarding, resource profiles, snapshot/fork (high); pluggable scheduler, c
 6. **Wire compatibility.** Messages stay `"v":1`. Every addition is a new method, a new optional
    field, or a new event topic, behind a `features` flag in `hello`. A v0.2 client against a v0.3+
    daemon sees exactly v0.2 behaviour; defaults reproduce v0.2.
-7. **Hibernation stays available, never mandatory.** Lifecycle policies choose it per instance.
 
 ## Cross-cutting: protocol negotiation
 
@@ -59,8 +57,8 @@ port forwarding, resource profiles, snapshot/fork (high); pluggable scheduler, c
 ```
 
 - `features` (server): what this daemon implements. Names: `proc`, `pty`, `sessions`, `harness`,
-  `uploads`, `durable` (v0.3); `lifecycle`, `profiles`, `sched` (v0.4); `providers`, `secrets`,
-  `ports`, `projects`, `storage`, `api` (v0.5). `status` repeats it.
+  `uploads`, `durable` (v0.3); `limits` (v0.3); `providers`, `secrets`, `ports`, `projects`
+  (v0.5). `status` repeats it.
 - `limits` (client): per-connection values it wants; the reply holds the effective values, each
   `min(asked, ceiling)`. Omitted = the v0.2 value.
 - A v0.2 daemon ignores both and answers without `features`; the v0.3 CLI then refuses new verbs
@@ -74,8 +72,8 @@ port forwarding, resource profiles, snapshot/fork (high); pluggable scheduler, c
 
 ### Decision
 
-An instance is an environment: rootfs, workspace, cgroup, namespaces, network policy, limits,
-lifecycle. **Processes inside it are first-class and named.** A process is one of:
+An instance is an environment: rootfs, workspace, cgroup, namespaces, network policy, limits.
+**Processes inside it are first-class and named.** A process is one of:
 
 | kind | started by | name | lifetime |
 |---|---|---|---|
@@ -96,8 +94,7 @@ lifecycle. **Processes inside it are first-class and named.** A process is one o
   (`setns` on its pidfd, as `enter` does for programs today) rather than building new ones, so
   services, terminals, execs and turns of one instance share one filesystem view, one loopback and
   one pid space. The anchor starts on demand with the first process and exits when the last
-  process exits **unless** the lifecycle policy or a forwarded port / project link holds it (see
-  §3, §6). A per-turn agent instance with nothing else running therefore still has **0 processes
+  process exits **unless** a forwarded port or project link holds it (see §3). A per-turn agent instance with nothing else running therefore still has **0 processes
   between turns** (ADR 0001 holds): a turn on an instance without an anchor starts one, and it goes
   with the turn. On `limits_only` there is no namespace to join; processes start as today.
   (dx-env-r2) The anchor makes itself non-dumpable after setup (PR_SET_DUMPABLE 0). Without a
@@ -109,8 +106,7 @@ lifecycle. **Processes inside it are first-class and named.** A process is one o
 - **Several agent sessions per instance.** A session is `{name, agent (adapter name), model,
   tools, harness session id, usage}`; each has its own FIFO turn queue and runs at most one turn at
   a time (a CLI session cannot run two turns concurrently). The instance-wide cap on concurrent
-  turns is `limits.max_turns_per_instance` (default 1 = v0.2 behaviour; profiles may set up to the
-  ceiling). Admission fairness stays per instance: the queue round-robins across instances first,
+  turns is `limits.max_turns_per_instance` (default 1 = v0.2 behaviour). Admission fairness stays per instance: the queue round-robins across instances first,
   then across that instance's sessions, so ten sessions do not get ten shares.
 - Session state moves from `instances/<n>/agent.json` to `instances/<n>/sessions/<session>.json`
   (same daemon-owned tmp + fsync + rename rules), schema
@@ -129,7 +125,7 @@ Per-process `limits {memory_max, pids_max, cpu_weight}` are optional, written to
 clamped to the instance's values. Stops use the leaf's `cgroup.kill` (v0.2 exec stop), the
 instance's for the whole environment.
 
-Migration: at start a re-adopted v0.2 program still in `i-<id>` is moved into `p-main` (write its
+At start, a re-adopted v0.2 program still in `i-<id>` is moved into `p-main` (write its
 pids to `p-main/cgroup.procs`) before `subtree_control` is enabled; if that fails the instance stays
 in the flat v0.2 layout, per-process limits are reported `unenforced` for it, everything else works.
 Rootless without delegation: no child groups (as today); processes are tracked by pidfd + their
@@ -286,164 +282,18 @@ plan, persistent-harness stdin writer), `src/platform/agents.zig` (doctor checks
 In `turn.zig` dx-harness owns `resolveBin`, `packageRoot`, `readCreds`/`credsConfigured`/
 `upstreamUrl` (moved behind `harness.zig`) and the `TurnSink` parser construction; nothing else.
 
-## 3. Lifecycle policy per instance (card dx-lifecycle, v0.4)
-
-### Decision
-
-```toml
-[lifecycle]                     # defaults; a profile or spawn may override each key
-default = "persistent"          # for instances with argv (v0.2 behaviour)
-default_agent = "reactive"      # for instances with only agent sessions (v0.2 behaviour)
-idle_timeout = "5m"             # = v0.2 hibernation.idle_timeout (that key stays as an alias)
-auto_resume = true
-eviction = "graceful"           # graceful | immediate
-grace = "10s"                   # graceful: SIGTERM, wait, checkpoint, then cgroup.kill
-schedule = ""                   # scheduled only: 5-field cron, UTC
-on_schedule = ""                # scheduled only: "turn:<session>:<prompt>" or "proc:<name>"
-```
-
-Spawn param `lifecycle {policy, idle_timeout?, auto_resume?, eviction?, grace?, schedule?,
-on_schedule?}`, recorded in instance metadata. `[governor] max_eviction_grace = "30s"` is the
-ceiling for `grace` under memory pressure (a pressure eviction never waits longer).
-
-| policy | idle → park (`governor.park_after`) | idle → evict | wakes on (if `auto_resume`) | when the work ends |
-|---|---|---|---|---|
-| `ephemeral` | no | `idle_timeout` → **destroy** | — | `main` exits, or the first turn's result with no process left → destroy (no checkpoint) |
-| `persistent` | yes | `idle_timeout` | turn, exec, `proc.*`, port connection, matching action event | keep |
-| `reactive` | no (no process to park) | as soon as no process is left (no timer) | turn, matching action event, port connection | keep |
-| `resident` | never | never by idle; by pressure only last (tier 3) and only with `preemption` | — | keep |
-| `scheduled` | no | after its `on_schedule` run ends | `schedule` tick, turn | keep |
-| `manual` | never | never by idle; by pressure like persistent | explicit `resume` only (`auto_resume` forced false) | keep |
-
-- The hibernation ladder stays the mechanism: idle (no CPU/IO) → park (`cgroup.freeze`, c4-park)
-  → reclaim (park + `memory.reclaim` + prefetch on wake) → evict (stop + checkpoint). A policy only
-  selects which rungs and timers apply. Hibernation off in `[hibernation]` turns every policy's
-  evict-by-idle off (pressure evictions remain the governor's).
-- Wake: a request on an evicted instance with `auto_resume` resumes it first (one `notice`), as v0.2
-  already does for governor-evicted agent instances. A user `hibernate` still holds until an
-  explicit `resume` (v0.2 `agent.hibernated` marker generalised to every instance).
-- `resident` must fit the aggregate: spawning or switching to it is refused (`limit_reached`) when
-  the residents' Σ `memory_min` would pass `[governor] max_resident_fraction` (default 0.5) of the
-  pool. Its `memory_min` is guaranteed like every resident's.
-- `schedule` ticks are events `<instance>.schedule.tick` on the bus (so actions and `await` see
-  them); `on_schedule` runs through the turn queue or `proc.start`, i.e. through admission.
-
-### Modules
-
-New `src/daemon/lifecycle.zig` (per-instance timers, cron, wake dispatch, ephemeral destroy),
-`src/instance/` (Policy enum + fields in metadata), `src/governor/` (`Instance` gains
-`tier: u2` and `idle_evict: bool`/`park: bool`; the core reads them in the idle/park steps;
-c4-park's `governor/park.zig` takes the per-instance flags instead of the global `no_park`),
-`src/config/` (`[lifecycle]`), protocol (`spawn.lifecycle`, `list` row `lifecycle`).
-Seam: lifecycle **writes** `Instance.tier/park/idle_evict` in the snapshot builder
-(`daemon/modules.zig` snapshot function, one call `lifecycle.annotate(snap)`); dx-sched only
-**reads** them inside policies.
-
-## 4. Resource profiles (card dx-profiles, v0.4)
-
-### Decision
-
-```toml
-[profiles.small]
-memory_min = "64MiB"
-memory_max = "512MiB"
-memory_default = "256MiB"
-storage_max = "2GiB"
-inodes_max = 200000
-cpu_weight = 50
-cpu_max = 1.0                   # optional cgroup cpu.max, in CPUs; 0 = none
-pids = 512
-swap_max = "0"
-priority = 0                    # -128..127, the governor's priority
-hibernate = true                # false = never parked/evicted by idle (lifecycle "resident")
-max_turns_per_instance = 1      # ≤ limits.max_turns_per_instance (§7)
-lifecycle = "reactive"          # default policy (§3)
-network = "default"             # a [networks.<name>] (§6)
-users = "all"                   # all | admin: who may spawn with it
-```
-
-- `[instance]` (v0.2) keeps its keys and becomes the **operator ceilings and the implicit profile
-  `default`**. Every profile value must lie within `[instance]` (`memory_max ≤ instance.memory_max`,
-  `memory_min ≥ instance.memory_min`, `pids ≤ instance.pids_max`, `storage_max ≤
-  instance.storage_max`, …); the load refuses a profile outside them, naming the key.
-- `spawn {profile}`; explicit `memory_max`/`cpu_weight` (v0.2 params) then override within the
-  profile's bounds. The profile name is stored in metadata; values are resolved at launch, and a
-  reload re-resolves them with the v0.2 rules (live where the cgroup allows, else `pending` until
-  relaunch).
-- The governor already works per instance (`memory_min/max/default`, `cpu_weight`, `priority` in
-  `governor.Instance`); profiles only fill them. The aggregate rules (Σ min ≤ pool, Σ high ≤
-  pool, `max_active`, `never_fits`) are unchanged. `cpu_max` is new: written to the instance's
-  `cpu.max`, and its CPUs bound that instance's share in K's CPU term.
-
-### Modules
-
-`src/config/` (`[profiles.<name>]` list, ceiling validation), new `src/daemon/profiles.zig`
-(`resolve(cfg, profile_name, spawn_spec) -> Limits`), `src/daemon/modules.zig` spawn/launch path
-(one call to `profiles.resolve` where it reads `cfg.instance` today), `src/cgroup/` (`cpu.max`),
-`src/instance/` (profile name), protocol (`spawn.profile`, `list` row `profile`).
-
-## 5. Scheduler interface (card dx-sched, v0.4)
-
-### Decision
-
-`governor.Policy` (v0.2) is already the interface: a struct of function pointers plus `ctx`, whose
-outputs the core clamps. dx-sched adds built-ins, one optional hook for the turn queue, and an
-external proposer.
-
-```toml
-[scheduler]
-policy = "fair-share"           # fair-share | priority | deadline | bin-packing | reserved | external
-
-[scheduler.reserved]            # policy = "reserved": guaranteed floors per profile
-small = { memory = "1GiB", turns = 2 }   # inline table (src/config/toml.zig supports them);
-                                          # dotted keys small.memory / small.turns are equivalent
-
-[scheduler.external]            # policy = "external"
-extension = "my-sched"          # a portable extension (docs/EXTENSIONS.md) with capability "scheduler"
-timeout = "200ms"               # no fresh proposal in time: fair-share for that tick
-fallback = "fair-share"
-```
-
-- `fair-share` (default, v0.2 unchanged). `priority`: strict priority, FIFO inside, aging only by
-  the core's starvation guard (`head_timeout_ms`). `deadline`: `spawn`/`turn` take
-  `deadline_ms` (wall); earliest deadline first, misses counted in `status`. `bin-packing`:
-  admission picks the queued request whose memory need best fits the current headroom (fewest
-  bytes left over), eviction prefers the instance whose removal lets the most queued work fit.
-  `reserved`: per-profile floors of memory and turn slots that other profiles cannot borrow into
-  while that profile has queued work; the sum of floors must fit the pool (load refuses otherwise).
-- New optional hook on `Policy`: `turnBefore: ?*const fn (ctx, a: *const TurnReq, b: *const TurnReq) bool`
-  (null = v0.2 round-robin across instances, FIFO inside). `admit.Queue.heads` takes it.
-- **External proposer.** The daemon sends the extension, at most once per governor tick,
-  `{"t":"sched.snapshot","epoch":N,"instances":[{id, owner, profile, state, tier, priority,
-  memory_current, memory_min, memory_max, cpu_weight, last_active_ms}],"queue":[{id, instance,
-  session, kind, waited_ms, deadline_ms?}]}` (no prompts, no env, no paths). It answers
-  `{"t":"sched.propose","epoch":N,"weights":{id:w},"admit_order":[id…],"turn_order":[id…],"evict_order":[id…]}`.
-  Pelican clamps: weights to 1..10000; orders are only permutations of entries that exist (unknown
-  ids dropped, missing ones appended in fair-share order); eviction only among instances the core
-  already marks evictable, under the preemption rules; stale epochs ignored. A proposal never sets
-  memory limits, the budget, K or max_active. The `external` Policy's function pointers read the
-  last accepted proposal from `ctx`, so the governor stays pure and synchronous.
-
-### Modules
-
-`src/governor/policy.zig` (built-ins, `turnBefore`), `src/governor/admit.zig` (`Queue.heads`
-ordering parameter), new `src/governor/external.zig` (proposal store + clamp, pure),
-`src/extensions/` (capability `scheduler`, the two message types), `src/config/` (`[scheduler]`
-enum grows; `scheduler.reserved.*`, `scheduler.external.*`), protocol (`deadline_ms` on spawn and
-turn; `status.scheduler`).
-
-## 6. Networking (card dx-net, v0.5)
+## 3. Networking (card dx-net, v0.5)
 
 ### Decision
 
 Modes: `deny` (v0.2), `isolated` (own net namespace, egress per an outbound policy; v0.2 `allow`
 becomes an alias for `isolated` with `egress = "public"` or the v0.2 `egress_allow` list), `host`
-(v0.2 legacy, admin-only, refused in profiles and spawn). Everything below is userspace relays
+(v0.2 legacy, admin-only, refused in spawn). Everything below is userspace relays
 into per-instance namespaces, built on the egress helper that already listens inside a netns
 (`proxy.listenInNetns`). No veth, no nftables, no host netns.
 
 ```toml
-[networks.default]              # outbound policies, referenced by profiles (network = "...")
+[networks.default]              # outbound policies, selected with `spawn --network`
 egress = "allowlist"            # none | public | allowlist
 allow = ["github.com", "*.npmjs.org", "pypi.org"]
 ports = [443, 80]               # destination ports the proxy tunnels (CONNECT); default [443]
@@ -464,13 +314,12 @@ max_project_links = 1024        # member × exposed-port relays, all projects
   that address; on `light` (no mount ns) the endpoint binds `127.0.0.1:<port>` and names are not
   rewritten (documented). A general transparent L3 path (a userspace TCP/IP stack on a TUN, like
   pasta) is **rejected** for now: attack surface and cost; revisit if `forward` proves too narrow.
-- **Project networks.** `spawn {project}` (or the profile) puts instances of **one owner** (admins
+- **Project networks.** `spawn {project}` puts instances of **one owner** (admins
   may join any) in a project. An instance exposes ports with `expose = [3000]` (spawn param /
   `port.expose`); every other member gets `<instance>.<project>.pelican:3000` in its hosts file,
   served by a relay listening in the member's netns and connecting into the target's netns
   (helper `setns` per connection target, held as an fd). Members never share a namespace; a member
-  sees only exposed ports. A connection to an exposed port of an evicted `reactive`/`persistent`
-  member wakes it (lifecycle, if `auto_resume`).
+  sees only exposed ports.
 - **Authenticated port forwarding.** `port.open {instance, port}` (streamed, bidirectional
   `chunk`s, like `proc.attach` + `proc.input`) tunnels one TCP connection to `127.0.0.1:<port>` in
   the instance netns over the daemon socket, so authorization is the socket's (owner or admin).
@@ -496,7 +345,7 @@ bind socket scan), new `src/daemon/net.zig` (projects, exposes, forwards, tokens
 (`[networks.<name>]`, `[network]`), protocol (`port.open`, `port.expose`, `port.share`,
 `port.unshare`, `port.list`; `spawn.project`, `spawn.network`), `src/client/` (`pelican port`).
 
-## 7. Protocol limits (card dx-limits, v0.3)
+## 4. Protocol limits (card dx-limits, v0.3)
 
 ### Decision
 
@@ -512,7 +361,7 @@ max_upload = "4GiB"             # one streamed upload
 max_uploads = 8                 # concurrent uploads per connection
 turn_timeout = "10m"            # default (v0.2 agents.turn_timeout stays as an alias)
 max_turn_timeout = "6h"         # ceiling for turn.timeout_s
-max_turns_per_instance = 1      # ceiling and default; profiles may set ≤ it (§4)
+max_turns_per_instance = 1      # ceiling and default
 on_disconnect = "cancel"        # cancel | detach: default for attached turns/execs
 proc_ring = "1MiB"              # per-process output ring (§1), ceiling 16MiB
 max_durable_procs = 32          # per instance
@@ -538,7 +387,6 @@ max_durable_procs = 32          # per instance
   `max_durable_procs`.
 - "One turn per agent" becomes one turn per **session** (inherent) and `max_turns_per_instance`
   per instance. "Disconnect cancels" becomes `on_disconnect` plus per-request `detach` (v0.2).
-  "Explicit resume" becomes the lifecycle's `auto_resume` (§3).
 
 ### Modules
 
@@ -548,7 +396,7 @@ upload state machine, `on_disconnect`), new `src/daemon/upload.zig`, `src/daemon
 the `max_prompt` check and `timeout_s` clamp. The durable-handle step calls dx-env's `Procs`
 interface (below) and lands after it.
 
-## 8. Secrets and provider gateway (card dx-secrets, v0.5; folds d5-gitcreds)
+## 5. Secrets and provider gateway (card dx-secrets, v0.5; folds d5-gitcreds)
 
 ### Decision
 
@@ -570,7 +418,7 @@ key_file = "/etc/pelican/keys/openrouter"
 calls = "openai"
 usage = "openai"
 headers = ["HTTP-Referer: https://pelican.local"]   # non-secret extra request headers
-grant = ["*"]                   # who may use it: * | owner:<uid> | project:<p> | profile:<p> | agent:<adapter>
+grant = ["*"]                   # who may use it: * | owner:<uid> | project:<p> | agent:<adapter>
 budget_tokens_per_day = 50000000        # provider-wide (all instances), 0 = none
 budget_requests_per_minute = 600
 instance_tokens_per_day = 0             # per instance (v0.2 agents.max_tokens_per_day is the default)
@@ -616,7 +464,7 @@ grant = ["owner:1000"]
   API hosts (`/h/<secret>/...` → `https://<host>/...` with the configured header). `env`/`file`:
   explicit operator opt-in to place the value inside (status and doctor warn, as for the codex
   login).
-- Grants are checked when a turn or process starts (owner, project, profile, adapter); `spawn
+- Grants are checked when a turn or process starts (owner, project, adapter); `spawn
   {secrets:[…]}` may only narrow. As built (dx-secrets r1): grants match daemon records only. A
   project is an operator-declared `[projects.<p>] owners = [uids or user names]`; `spawn
   --project <p>` is accepted only for a listed owner and recorded in the launch record, and
@@ -639,72 +487,6 @@ gemini; usage dialects; budget scopes; `/git/` and `/h/` routes), new
 (`[providers.<name>]`, `[secrets.<name>]`; v0.2 `[agents] creds.*`/`gateway.*` keys map onto the
 built-in providers), `src/daemon/harness.zig` (`credsFor` shim replaced by `secrets.resolve`),
 `src/daemon/turn.zig` (gateway start options only).
-
-## 9. Pluggable infrastructure (card dx-plug, v0.5)
-
-### Decision
-
-Three stable interfaces, each with a native (Zig) built-in and a portable-extension form
-(docs/EXTENSIONS.md protocol v1; the extension declares `capabilities` in its hello reply). Hot
-paths (journal, live workspace, cgroups) never go through a plug.
-
-```toml
-[storage]
-backend = "local"               # local | s3 | extension:<name>
-offload_after = "0s"            # evicted this long -> workspace/checkpoint archived remotely, local copy freed; 0 = never
-
-[storage.s3]
-endpoint = "https://s3.eu-central-1.amazonaws.com"   # any S3-compatible endpoint (MinIO, R2, …)
-bucket = "pelican"
-region = "eu-central-1"
-prefix = "host-a/"
-credentials = "s3-main"         # a [secrets.<name>] with kind = "aws-keys"
-path_style = false
-
-[isolation]
-backend = "namespaces"          # namespaces (v0.2 rungs) | extension:<name>
-
-[api]
-listen = ""                     # e.g. "127.0.0.1:7070" or "unix:/run/pelican/api.sock"
-tls_cert = ""                   # required for a non-loopback TCP listen
-tokens_file = "/etc/pelican/api-tokens"      # "<sha256 of token> <uid> [admin]" per line, 0600
-```
-
-- **StorageBackend** (`src/store/backend.zig`): `put(key, reader, size)`, `get(key, writer)`,
-  `stat(key)`, `list(prefix, cursor)`, `delete(key)`; keys are
-  `instances/<id>/checkpoints/<name>.tar.zst`, `instances/<id>/workspace.tar.zst`. Uses: d5-fork
-  checkpoint export/import, `offload_after` (a resume of an offloaded instance downloads first,
-  through admission of `host.storage`), migration (d5-migrate). S3: SigV4, multipart over 64 MiB,
-  TLS through the egress resolver; credentials from `[secrets]`.
-- **IsolationBackend** (`src/isolation/backend.zig`): `probe() Caps`, `prepare(spec) Env`,
-  `launch(env, argv, stdio, cgroup_fd) Proc`, `join(env, argv, stdio, cgroup_fd) Proc`,
-  `stop(env)`, `destroy(env)`. The v0.2 rungs are the `namespaces` backend. Contract for any
-  backend, enforced by the daemon: every process it starts is in the given cgroup (the daemon
-  launches an extension backend's helper with CLONE_INTO_CGROUP into the instance group, so a
-  microVM's VMM is charged to the instance); `Caps` declares which §6 features (own netns, own
-  mount ns) it gives, and the core selects seccomp/unix/forwarding from `Caps`, never from the
-  backend's say-so alone.
-  *Landed in v0.6 (p6-iso):* first as a commit with no behaviour change that put the daemon's
-  call sites behind the seam, then `extension:<name>`. The extension runs as one helper per process
-  (fd 3 control socket, `probe`/`launch`/`join`, `go` only after the core checked cgroup membership
-  and namespace inodes). The core's seccomp filter is applied to the helper, and a claimed cap
-  counts only if the probe process's namespace inode differs (docs/EXTENSIONS.md "Capability
-  isolation"). Not yet: the egress proxy and forwards into an extension's netns, agent sessions
-  on an extension backend, re-adopting extension instances after a daemon restart.
-- **Orchestration API**: the same v1 protocol, reachable by an external control plane over
-  `[api] listen`: HTTP `POST /v1/<method>` with a JSON body = `params`, response = `result` or
-  `error`; streamed methods answer `application/x-ndjson` with the same event/chunk objects.
-  Bearer tokens map to a uid (owner semantics as on the socket) or admin. No new authority: an API
-  caller can do exactly what a socket peer with that uid can.
-- Harness adapters (§2), providers (§8) and schedulers (§5) are the other extension points; the
-  ADR fixes their extension capability names: `harness`, `provider`, `scheduler`, `storage`,
-  `isolation`.
-
-### Modules
-
-`src/store/` (`backend.zig`, `local.zig`, `s3.zig`), `src/isolation/` (`backend.zig` wrapping
-launch.zig), `src/extensions/` (capabilities and their message types), new `src/daemon/api.zig`
-(HTTP front onto the server's dispatch), `src/config/` (`[storage]`, `[isolation]`, `[api]`).
 
 ## Card seams (so cards of one milestone run in parallel)
 
@@ -744,26 +526,12 @@ pub fn prepare(m: *Modules, a: std.mem.Allocator, instance: []const u8, s: Sessi
 // src/agents/root.zig (dx-harness): PromptSource as in §2; dx-limits produces it.
 ```
 
-### v0.4: dx-lifecycle, dx-profiles, dx-sched (with nx-integrate, c4-gc, soak)
-
-nx-integrate (park, top, mcp, fork) merges **first**. Then: dx-lifecycle owns
-`daemon/lifecycle.zig`, the `Instance.tier/park/idle_evict` fields and their use in the core's idle
-and park steps, `[lifecycle]`; dx-profiles owns `daemon/profiles.zig`, `[profiles.*]`, `cpu.max`,
-the one `profiles.resolve` call in the spawn path; dx-sched owns `governor/policy.zig`,
-`governor/external.zig`, the `Queue.heads` ordering parameter, `[scheduler]` additions. Profiles
-name a lifecycle and a network as **strings** validated by their owners, so no card edits another's
-parser. dx-sched reads `tier` but never writes it.
-
-### v0.5: dx-secrets, dx-net, dx-plug (with d5-liveconfig, d5-migrate)
+### v0.5: dx-secrets and dx-net
 
 dx-secrets owns `egress/gateway.zig`, `egress/secrets.zig`, `[providers.*]`/`[secrets.*]`;
 dx-net owns `egress/forward.zig`, `egress/relay.zig`, `egress/policy.zig`, `daemon/net.zig`,
-seccomp filter selection and hosts injection in `src/isolation/`, `[networks.*]`/`[network]`;
-dx-plug owns `store/backend.zig`+`local.zig`+`s3.zig`, `isolation/backend.zig`, `daemon/api.zig`,
-`[storage]`/`[isolation]`/`[api]`. Conflict points: `isolation/` (dx-net edits filter selection
-and rootfs files; dx-plug wraps `launch.zig` without changing its body; dx-plug lands its wrapper
-as a no-behaviour commit first) and S3 credentials (dx-plug reads `secrets.get(name)`; until
-dx-secrets lands, a `credentials_file` key stands in).
+seccomp filter selection and hosts injection in `src/isolation/`, `[networks.*]`/`[network]`.
+The one conflict point is `isolation/`, where dx-net edits filter selection and rootfs files.
 
 ## Consequences
 
@@ -779,10 +547,10 @@ dx-secrets lands, a `credentials_file` key stands in).
 - Userspace relays for forwards and projects cost one fd pair and buffers per connection; caps
   (`max_forwards`, `max_project_links`, the v0.2 per-instance and daemon connection caps) bound
   them. A transparent L3 network is explicitly out of scope.
-- `[instance]` keeps its meaning and becomes the ceiling for profiles; `hibernation.idle_timeout`,
+- `[instance]` keeps its meaning as the operator's ceiling; `hibernation.idle_timeout`,
   `agents.turn_timeout`, `agents.max_tokens_per_day`, `security.network = "allow"`,
   `agents.claude`/`agents.codex` path keys, `[agents] creds.*`/`gateway.*` remain as aliases with a
-  deprecation warning until v1.0.
+  warning naming the new key until v1.0.
 
 ## Open (for the card owners; not blocking this gate)
 
@@ -791,5 +559,5 @@ dx-secrets lands, a `credentials_file` key stands in).
   `[[bindings]]`.
 - The built-ins' stdin prompt path (`claude -p` with no argument, `codex exec -`) must be verified
   on the pinned CLI versions by dx-harness before argv → stdin switching ships.
-- Whether a persistent harness may be parked (frozen) between turns is left to dx-lifecycle's
-  measurements (ADR 0001's untested upstream-timeout risk applies).
+- Whether a persistent harness may be frozen between turns is left to measurement (ADR 0001's
+  untested upstream-timeout risk applies).
