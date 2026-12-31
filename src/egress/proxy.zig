@@ -40,6 +40,34 @@ pub const Options = struct {
     /// dx-net: destination ports CONNECT may reach; null = any (the v0.2
     /// legacy policy), empty = none. Copied by start.
     ports: ?[]const u16 = null,
+    /// `pelican peck allow`: reach only hosts named exactly in `allow` (an
+    /// empty list reaches nothing, wildcards never match) and only their
+    /// public addresses that are not the host's, on every request.
+    public_only: bool = false,
+};
+
+/// How a request's host is let through: `.none` = refused. `public_only`
+/// turns an exact entry into `.wildcard`, so the address checks still apply.
+pub fn hostMatch(allow: []const []const u8, public_only: bool, host: []const u8) policy_mod.Match {
+    const pol: policy_mod.Policy = .{ .allow = allow };
+    const m = pol.match(host);
+    if (!public_only) return m;
+    return if (m == .exact) .wildcard else .none;
+}
+
+/// A copy of an allow list, ready for `Proxy.swapAllow`.
+pub const AllowList = struct {
+    arena: std.heap.ArenaAllocator,
+    items: []const []const u8,
+
+    pub fn init(gpa: std.mem.Allocator, allow: []const []const u8) error{OutOfMemory}!AllowList {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+        const items = try aa.alloc([]const u8, allow.len);
+        for (allow, items) |s, *d| d.* = try aa.dupe(u8, s);
+        return .{ .arena = arena, .items = items };
+    }
 };
 
 /// Live proxied connections across every proxy in this process.
@@ -176,6 +204,10 @@ pub const Proxy = struct {
     gpa: std.mem.Allocator,
     opts: Options,
     allow_arena: std.heap.ArenaAllocator,
+    /// Guards `opts.allow` against `swapAllow` while connections read it.
+    allow_lock: std.atomic.Mutex = .unlocked,
+    /// The list `swapAllow` installed (else `opts.allow` is in `allow_arena`).
+    swapped: ?std.heap.ArenaAllocator = null,
     listen_fd: fd_t,
     stop_fd: fd_t,
     acceptor: ?std.Thread = null,
@@ -228,7 +260,32 @@ pub const Proxy = struct {
         closeFd(p.stop_fd);
         p.gpa.free(p.slots);
         p.allow_arena.deinit();
+        if (p.swapped) |*a| a.deinit();
         p.gpa.destroy(p);
+    }
+
+    fn lockAllow(p: *Proxy) void {
+        while (!p.allow_lock.tryLock()) {
+            std.atomic.spinLoopHint();
+            _ = linux.syscall0(.sched_yield);
+        }
+    }
+
+    /// Replace the allow list of a running proxy (takes `next` over). Open
+    /// tunnels and the listener stay; later requests see the new list.
+    pub fn swapAllow(p: *Proxy, next: AllowList) void {
+        p.lockAllow();
+        var old = p.swapped;
+        p.swapped = next.arena;
+        p.opts.allow = next.items;
+        p.allow_lock.unlock();
+        if (old) |*a| a.deinit();
+    }
+
+    fn matchHost(p: *Proxy, host: []const u8) policy_mod.Match {
+        p.lockAllow();
+        defer p.allow_lock.unlock();
+        return hostMatch(p.opts.allow, p.opts.public_only, host);
     }
 
     pub fn live(p: *Proxy) usize {
@@ -341,9 +398,11 @@ pub const Proxy = struct {
         var hostbuf: [http.max_head]u8 = undefined;
         const host = hostbuf[0..req.host.len];
         @memcpy(host, req.host);
-        const pol: policy_mod.Policy = .{ .allow = p.opts.allow };
-        const m = pol.match(host);
-        if (m == .none) return p.refuse(cfd, .forbidden, "host is not in security.egress_allow");
+        const m = p.matchHost(host);
+        if (m == .none) return p.refuse(cfd, .forbidden, if (p.opts.public_only)
+            "this peck may not reach that host (run: pelican peck allow <peck> <domain>)"
+        else
+            "host is not in security.egress_allow");
         if (!policy_mod.portAllowed(p.opts.ports, req.port)) return p.refuse(cfd, .forbidden, "destination port is not in the network's ports (allowed_ports)");
 
         var addrs: [16]IpAddress = undefined;
@@ -368,7 +427,10 @@ pub const Proxy = struct {
                 .failed => {},
             }
         }
-        if (permitted == 0) return p.refuse(cfd, .forbidden, "destination is loopback, link-local, private or a host address (add the exact host to security.egress_allow to permit it)");
+        if (permitted == 0) return p.refuse(cfd, .forbidden, if (p.opts.public_only)
+            "destination is loopback, link-local, private or a host address; pecks reach public addresses only"
+        else
+            "destination is loopback, link-local, private or a host address (add the exact host to security.egress_allow to permit it)");
         if (ufd < 0) return p.refuse(cfd, if (timed_out) .gateway_timeout else .bad_gateway, "cannot connect to the destination");
         defer closeFd(ufd);
         _ = p.stats.tunnels.fetchAdd(1, .monotonic);
@@ -833,6 +895,37 @@ test "proxy: an exact egress_allow entry tunnels to a private address; data flow
     closeFd(c);
     p.stop();
     try testing.expectEqual(before + 2, openFds()); // up.fd and s still open (deferred)
+}
+
+test "pecks live: public_only takes exact names and public addresses only" {
+    // Without the option an empty list is any host; with it, no host.
+    try testing.expectEqual(policy_mod.Match.wildcard, hostMatch(&.{}, false, "example.com"));
+    try testing.expectEqual(policy_mod.Match.none, hostMatch(&.{}, true, "example.com"));
+    try testing.expectEqual(policy_mod.Match.none, hostMatch(&.{ "*", "*.example.com" }, true, "a.example.com"));
+    // An exact entry never skips the address checks.
+    const m = hostMatch(&.{"example.com"}, true, "EXAMPLE.com.");
+    try testing.expectEqual(policy_mod.Match.wildcard, m);
+    for ([_][]const u8{ "127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "fd00::1" }) |ip|
+        try testing.expect(!policy_mod.Policy.addressOk(m, try IpAddress.parse(ip, 0), false));
+    try testing.expect(!policy_mod.Policy.addressOk(m, try IpAddress.parse("1.1.1.1", 0), true));
+    try testing.expect(policy_mod.Policy.addressOk(m, try IpAddress.parse("1.1.1.1", 0), false));
+}
+
+test "pecks live: a public_only proxy refuses local addresses, also after swapAllow" {
+    const l = try testListen(true);
+    const p = try Proxy.startOn(testing.allocator, l.fd, .{ .public_only = true });
+    defer p.stop();
+    const req = "CONNECT 127.0.0.1:22 HTTP/1.1\r\n\r\n";
+    var buf: [1024]u8 = undefined;
+    // Twice: the second swap frees the first swapped list.
+    for ([_][]const []const u8{ &.{}, &.{"127.0.0.1"}, &.{ "127.0.0.1", "localhost" } }, 0..) |allow, i| {
+        if (i > 0) p.swapAllow(try AllowList.init(testing.allocator, allow));
+        const c = try testConnect(l.port);
+        defer closeFd(c);
+        _ = linux.write(c, req, req.len);
+        const r = readSome(c, &buf);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 403 "));
+    }
 }
 
 test "proxy: absolute-URI http is refused (CONNECT only); nothing reaches the target" {
