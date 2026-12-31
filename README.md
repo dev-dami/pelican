@@ -91,7 +91,11 @@ options.
 ## Agents: run Claude Code and Codex in sandboxes
 
 Install `claude` and/or `codex` on the host and put your API key files in
-`[agents.creds]`. Then:
+`[agents.creds]`. `pelican setup` does the first part for you on the server:
+it checks the host can run a sandbox, reads your Claude API key from a hidden
+prompt, installs it as `claude.key` beside `pelican.toml` (mode 0600, owned by
+the daemon) and points `agents.creds.claude_api_key_file` at it (see
+[Keep API keys out of the sandbox](#keep-api-keys-out-of-the-sandbox)). Then:
 
 ```sh
 pelican image create agent                     # once: busybox + bash + git + CA certs
@@ -122,10 +126,20 @@ and detached turns.
 ## Keep API keys out of the sandbox
 
 ```toml
-[agents.creds]
-claude_api_key_file = "/etc/pelican/claude.key"
-openai_api_key_file = "/etc/pelican/openai.key"
+[agents]
+creds.claude_api_key_file = "/etc/pelican/claude.key"
+creds.openai_api_key_file = "/etc/pelican/openai.key"
 ```
+
+`pelican setup [--key-file PATH]` writes the Claude key file for you: it reads
+the key from a hidden prompt (or a regular file), installs it beside the
+config as `claude.key` (0600, owned by the daemon, atomically replaced), and
+sets `creds.claude_api_key_file` in `pelican.toml` without touching anything
+else. It refuses a host that cannot run a sandbox before it takes the key, and
+it refuses to replace a key file that is not already private. An OAuth token
+(`creds.claude_oauth_token_file`) and an API key cannot both be configured.
+After a hand edit run `pelican config reload`; when the daemon is not running,
+start it with `pelican daemon start` (and `pelican setup` says which).
 
 The key files stay on the host. Each turn's CLI gets a random placeholder
 token and talks to the daemon's credential gateway inside its own network
