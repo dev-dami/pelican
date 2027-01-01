@@ -288,6 +288,13 @@ pub fn readMeta(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Meta {
     return null;
 }
 
+/// Why this peck was made with something that was removed; null = it was not
+/// (or it is no agent instance). Asked before anything wakes it for a turn,
+/// starts its services or touches its markers.
+pub fn oldPeck(m: *Modules, a: std.mem.Allocator, name: []const u8) ?[]const u8 {
+    return if (readMeta(m, a, name)) |x| x.refused else null;
+}
+
 /// Read a v0.2 `agent.json`; null = none.
 pub fn readLegacyMeta(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Meta {
     var fb: [160]u8 = undefined;

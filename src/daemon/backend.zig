@@ -222,6 +222,9 @@ pub const TurnCheck = struct {
     /// Why the turn cannot run (not an agent instance, hibernated, storage
     /// stopped, gone); null = it may.
     err: ?ErrorBody = null,
+    /// `err` is for a peck made with something removed: nothing may wake it
+    /// for a turn.
+    removed: bool = false,
 };
 
 /// How a turn's process ended, as the server saw it.
