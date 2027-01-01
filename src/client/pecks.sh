@@ -170,16 +170,20 @@ remote() {
 	else
 		set -- -o ControlMaster=no -o ControlPath=none
 	fi
+	# Whatever ssh says on stderr can hold text the server took from the peck,
+	# so it is made harmless before it reaches a terminal.
+	make_tmp
 	if [ "$tty" != -t ]; then
-		ssh "$tty" "$@" -- "$dest" "$line"
-		return
+		ssh "$tty" "$@" -- "$dest" "$line" 2>"$tmp/ssh.err"
+		status=$?
+		plain <"$tmp/ssh.err" >&2
+		return "$status"
 	fi
 	# A terminal session ends with "... to <host> closed." on stderr even when
 	# all is well. Everything else ssh says there is passed on.
-	make_tmp
 	ssh "$tty" "$@" -- "$dest" "$line" 2>"$tmp/ssh.err"
 	status=$?
-	LC_ALL=C grep -v -e '^Shared connection to .* closed\.' -e '^Connection to .* closed\.' "$tmp/ssh.err" >&2
+	LC_ALL=C grep -v -e '^Shared connection to .* closed\.' -e '^Connection to .* closed\.' "$tmp/ssh.err" | plain >&2
 	return "$status"
 }
 
@@ -436,7 +440,7 @@ cmd_run() {
 			# work, another run (or this one, unanswered) finished the copy.
 			open_peck
 			if [ "$is_new" = true ]; then
-				cat "$tmp/put.err" >&2
+				plain <"$tmp/put.err" >&2
 				say 'copying the repo failed, so Claude was not started. Run `pelican run` to try again.'
 				exit 1
 			fi
@@ -486,7 +490,7 @@ fetch_result() {
 	format=$(g rev-parse --show-object-format) || die 'cannot read the object format'
 	quarantine=$tmp/quarantine.git
 	git init -q --bare --template= "--object-format=$format" "$quarantine" || die 'cannot create a temporary repository'
-	g --git-dir="$quarantine" bundle list-heads "$got" >"$tmp/heads" || die "$bad"
+	quiet_git --git-dir="$quarantine" bundle list-heads "$got" >"$tmp/heads" || die "$bad"
 	lines=$(wc -l <"$tmp/heads") || die "$bad"
 	[ "$((lines))" -eq 1 ] || die "$bad: unexpected refs"
 	IFS=' ' read -r tip ref <"$tmp/heads" || die "$bad"
@@ -496,7 +500,7 @@ fetch_result() {
 	esac
 	quiet_git --git-dir="$quarantine" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
 		--no-auto-maintenance "$got" refs/heads/pelican:refs/heads/pelican || die "$bad"
-	kind=$(safe_git --git-dir="$quarantine" cat-file -t "$tip") || die "$bad"
+	kind=$(quiet_git --git-dir="$quarantine" cat-file -t "$tip") || die "$bad"
 	[ "$kind" = commit ] || die "$bad: not a commit"
 	# The recorded base, or else whichever unanswered copy the work builds on.
 	cat -- "$base_file" "$pending_file" >"$tmp/bases" 2>/dev/null
@@ -532,8 +536,8 @@ fetch_result() {
 show_diff() {
 	fetch_result
 	if [ ! -t 1 ]; then
+		quiet_git diff --no-ext-diff --no-textconv --submodule=short "$base" "$tip" -- || exit 1
 		cleanup
-		safe_git diff --no-ext-diff --no-textconv --submodule=short "$base" "$tip" -- || exit 1
 		return
 	fi
 	quiet_git diff --no-color --no-ext-diff --no-textconv --submodule=short "$base" "$tip" -- >"$tmp/diff" ||
@@ -560,29 +564,47 @@ work_to_apply() {
 	[ "$last" != "$tip" ] || return 0
 	g merge-base --is-ancestor "$last" "$tip" 2>/dev/null && return 0
 	tree=$(g rev-parse -q --verify "$tip^{tree}") || die 'could not read the returned work'
-	# Nothing new: the peck holds what the last apply has, or a fresh copy of
-	# the work the last join was made from.
+	# Nothing new: the last apply already holds the work the peck returns.
+	# Only ancestry decides this. A commit that merely matches an earlier
+	# snapshot in tree and parents is Claude's own commit, and dropping it
+	# would drop work from the branch.
 	if g merge-base --is-ancestor "$tip" "$last" 2>/dev/null &&
 		[ "$(g rev-parse -q --verify "$last^{tree}")" = "$tree" ]; then
-		apply=$last
-		return 0
-	fi
-	parents=$(g log -1 --format=%P "$last") || parents=
-	first=${parents%% *}
-	if [ "$first" != "$parents" ] && [ "$(g rev-parse -q --verify "$first^{tree}")" = "$tree" ] &&
-		[ "$(g log -1 --format=%P "$first")" = "$(g log -1 --format=%P "$tip")" ]; then
 		apply=$last
 		return 0
 	fi
 	# One commit with the fetched work's tree, on top of the last apply, so the
 	# branch keeps moving forward. Both dates come from the fetched commit, so
 	# the same inputs give the same id.
-	when=$(g log -1 --format=%cd --date=raw "$tip") || die 'could not read the returned work'
+	when=$(quiet_git log -1 --format=%cd --date=raw "$tip") || die 'could not read the returned work'
 	apply=$(GIT_AUTHOR_NAME=Pelican GIT_AUTHOR_EMAIL=pelican@localhost \
 		GIT_COMMITTER_NAME=Pelican GIT_COMMITTER_EMAIL=pelican@localhost \
 		GIT_AUTHOR_DATE=$when GIT_COMMITTER_DATE=$when \
 		g commit-tree "$tree" -p "$tip" -p "$last" -m 'pelican: work since the last apply') ||
 		die 'could not record the work on top of the last apply'
+}
+
+# Succeeds when a worktree is using branch $1: it has that branch checked out,
+# or it is rebasing or bisecting it, which git records in the worktree's git
+# directory and shows as a detached worktree. Read-only, so it cannot undo a
+# move someone made since the branch was read.
+branch_in_use() {
+	want=${1#refs/heads/}
+	g worktree list --porcelain >"$tmp/worktrees" || die 'cannot list the worktrees'
+	grep -qxF "branch refs/heads/$want" "$tmp/worktrees" && return 0
+	# Worktree paths can hold spaces; -C takes one argument.
+	LC_ALL=C sed -n 's/^worktree //p' "$tmp/worktrees" >"$tmp/worktree-paths" || return 1
+	while IFS= read -r path; do
+		dir=$(g -C "$path" rev-parse --absolute-git-dir 2>/dev/null </dev/null) || continue
+		for name in rebase-merge/head-name rebase-apply/head-name BISECT_START; do
+			[ -e "$dir/$name" ] || continue
+			IFS= read -r held <"$dir/$name" || continue
+			case $held in
+			"refs/heads/$want" | "$want") return 0 ;;
+			esac
+		done
+	done <"$tmp/worktree-paths"
+	return 1
 }
 
 # Creates or moves forward branch pelican/<id> to the returned work, and changes
@@ -600,17 +622,17 @@ apply_result() {
 	if old=$(g rev-parse -q --verify "$ref"); then
 		if [ "$old" != "$apply" ]; then
 			[ "$old" = "$last" ] || g merge-base --is-ancestor "$old" "$apply" 2>/dev/null || die "$exists"
-			# Moves nothing; git refuses it for a branch some worktree is using.
-			g branch -f "$branch" "$old" >/dev/null 2>&1 ||
+			# A worktree using the branch keeps its own branch. Asking costs
+			# nothing; a write here would reset a move made since the read.
+			branch_in_use "$ref" &&
 				die "branch $branch is checked out; switch away from it, then run \`pelican apply\` again"
+			# The compare-and-swap is the only branch write: if someone moved
+			# the branch since the read, this fails and their commit stays.
 			g update-ref --no-deref "$ref" "$apply" "$old" || die "could not move branch $branch"
 		fi
 	else
-		g worktree list --porcelain >"$tmp/worktrees" || die 'cannot list the worktrees'
 		# Creating a branch that is checked out but unborn would change that worktree.
-		if grep -qxF "branch $ref" "$tmp/worktrees"; then
-			die "branch $branch is checked out; switch away from it first"
-		fi
+		branch_in_use "$ref" && die "branch $branch is checked out; switch away from it first"
 		if ! g update-ref --no-deref "$ref" "$apply" ''; then
 			old=$(g rev-parse -q --verify "$ref") || die "could not create branch $branch"
 			[ "$old" = "$apply" ] || die "$exists"

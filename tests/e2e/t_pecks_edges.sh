@@ -258,16 +258,12 @@ check "3: ...and the race did happen" test ! -e "$work/wrap.state"
 git branch -q -f "$branch" "$keep"
 
 # A branch a second worktree is rebasing is in use there, even though `git
-# worktree list` shows that worktree as detached.
+# worktree list` shows that worktree as detached. The branch itself has not
+# moved: a rebase only moves it at the end.
 peck 'echo rebasing >>/workspace/notes.txt'
 held="$(git rev-parse "$branch")"
 git worktree add -q "$work/wt-rb" "$branch"
-printf 'from the worktree\n' >"$work/wt-rb/collide.txt"
-git -C "$work/wt-rb" add collide.txt
-git -C "$work/wt-rb" commit -qm 'work in the worktree'
-printf 'from main\n' >collide.txt
-git add collide.txt && git commit -qm 'work on main'
-git -C "$work/wt-rb" rebase main >/dev/null 2>&1
+GIT_SEQUENCE_EDITOR=true git -C "$work/wt-rb" rebase -i --exec false HEAD~1 >/dev/null 2>&1
 rbdir="$(git -C "$work/wt-rb" rev-parse --absolute-git-dir)"
 check "3: the second worktree is mid-rebase (control)" eval '[[ -d "$rbdir/rebase-merge" || -d "$rbdir/rebase-apply" ]]'
 out="$(C apply 2>&1)"; rc=$?
@@ -275,7 +271,6 @@ check "3: a branch a worktree is rebasing is not moved" \
   eval '[[ $rc -eq 1 && $(git rev-parse "$branch") == "$held" ]] && has "checked out"'
 git -C "$work/wt-rb" rebase --abort >/dev/null 2>&1
 git worktree remove -f "$work/wt-rb"
-git reset -q --hard HEAD^
 
 # The same for a worktree mid-bisect, which git records in BISECT_START.
 peck 'echo bisecting >>/workspace/notes.txt'
