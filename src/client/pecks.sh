@@ -610,6 +610,7 @@ forget_locked() {
 		added=yes
 	fi
 
+	: >"$tmp/now.base" || die 'cannot write a temporary file'
 	[ ! -e "$base_file" ] || cat -- "$base_file" >"$tmp/now.base" || die "cannot read $base_file"
 	if ! cmp -s "$tmp/saw.base" "$tmp/now.base"; then
 		# A newer run settled: its base, trees and applied are its own.

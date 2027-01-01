@@ -1170,9 +1170,12 @@ forgetting() {
   C run >/dev/null 2>&1 </dev/null
   id="$(id_of .)"
   [[ -s $(rec pending) && ! -e $(rec base) ]] && ok "an unsettled copy is left pending" || notok "an unsettled copy is left pending"
+  # As an older script could leave it: a tree without its base.
+  "$git_bin" rev-parse 'HEAD^{tree}' >"$(rec trees)"
   C rm >"$work/rm.out" 2>"$work/rm.err"; rc=$?
   [[ $rc -eq 0 ]] && ok "a plain rm of a peck with only a pending line" || { notok "a plain rm with a pending line (got $rc)"; diag "$(cat "$work/rm.err")"; }
   gone_records "a plain rm leaves none of the four records of an unsettled peck"
+  same "a plain rm of an unsettled peck prints no error" "" "$(cat "$work/rm.err")"
   cd "$work" || exit 1
 }
 
