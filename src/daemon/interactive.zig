@@ -46,8 +46,10 @@ pub const busy_msg = "another agent is running in this peck";
 /// `instances/<n>/claude.live`: Claude is live. Still there when the daemon
 /// starts, so the daemon stopped under it, and Claude is started again.
 pub const live_marker = "claude.live";
-/// Beside it while Claude is frozen for being idle: a daemon that starts
-/// then does not bring it back (the next `run` continues the conversation).
+/// Beside it from before an idle Claude is asked to freeze until that is
+/// given up or undone: a daemon that starts then does not bring it back (the
+/// next `run` continues the conversation). Only a Claude that met every idle
+/// condition has it, never one that is working.
 pub const idle_marker = "claude.idle";
 
 const Snapshot = gateway.Gateway.Snapshot;
@@ -107,21 +109,21 @@ pub const Live = struct {
         _ = l.record(m, g.stopWithUsage());
     }
 
-    /// Count from what is saved now: for a replacement gateway, which starts
-    /// at zero.
-    fn rebase(l: *Live, m: *Modules) void {
-        var ar = std.heap.ArenaAllocator.init(m.gpa);
-        defer ar.deinit();
-        const a = ar.allocator();
-        l.inst_day = turn_mod.utcDay();
-        l.inst_day_base = session_mod.instDayTokens(m, a, l.instance, l.inst_day);
+    /// A gateway is gone with the final counts `u`: save them, and count on
+    /// from there for the next one, which starts at zero. The new base comes
+    /// from memory, not from disk: a save that failed loses nothing, and the
+    /// next tick writes it. A record is always "base + counts", so nothing
+    /// is counted twice.
+    fn handOver(l: *Live, m: *Modules, u: Snapshot) void {
+        _ = l.record(m, u);
+        const today = turn_mod.utcDay();
+        const day = @max(u.day, l.inst_day);
+        var tokens = if (day == l.inst_day) l.inst_day_base else 0;
+        if (u.day == day) tokens +|= u.day_tokens;
+        l.inst_day_base = if (day == today) tokens else 0;
+        l.inst_day = today;
+        turn_mod.addUsage(&l.base, u);
         l.saved = .{};
-        const am = session_mod.read(m, a, l.instance, l.session) orelse return;
-        l.base.usage_requests = am.usage_requests;
-        l.base.usage_input_tokens = am.usage_input_tokens;
-        l.base.usage_output_tokens = am.usage_output_tokens;
-        l.base.usage_day = am.usage_day;
-        l.base.usage_day_tokens = am.usage_day_tokens;
     }
 
     /// Free. `finalize` has run; a gateway still held is stopped uncounted.
@@ -280,7 +282,7 @@ fn thawIdle(m: *Modules, e: *proc_mod.Entry) void {
         m.say("peck live {s}: cannot thaw idle Claude: {s}", .{ l.instance, @errorName(err) });
         return;
     };
-    _ = turn_mod.setMarker(m, l.instance, idle_marker, false);
+    _ = turn_mod.setMarkerDurable(m, l.instance, idle_marker, false);
 }
 
 /// Claude's own leaf, as the freezer takes it: the instance group's view of
@@ -322,15 +324,19 @@ pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
             var fb: [8]u8 = undefined;
             const bit = cgroup.fs.read(e.cg_fd, "cgroup.freeze", &fb) catch "";
             if (!std.mem.startsWith(u8, bit, "0")) return l.idle.touch(now);
-            cgroup.freezeStart(leaf) catch |err| {
-                m.say("peck live {s}: cannot freeze idle Claude: {s}", .{ l.instance, @errorName(err) });
-                l.idle.touch(now);
-            };
+            // On disk before the kernel has the request: the freeze outlives
+            // a daemon that dies before confirming it.
+            const why: []const u8 = if (!turn_mod.setMarkerDurable(m, l.instance, idle_marker, true))
+                "cannot record it"
+            else if (cgroup.freezeStart(leaf)) |_| {
+                if (test_hooks) crashAt(m, "claude-freeze");
+                return;
+            } else |err| @errorName(err);
+            _ = turn_mod.setMarkerDurable(m, l.instance, idle_marker, false);
+            m.say("peck live {s}: cannot freeze idle Claude: {s}", .{ l.instance, why });
+            l.idle.touch(now);
         },
-        .confirmed => {
-            _ = turn_mod.setMarker(m, l.instance, idle_marker, true);
-            m.say("peck live {s}: claude is idle with no client; frozen", .{l.instance});
-        },
+        .confirmed => m.say("peck live {s}: claude is idle with no client; frozen", .{l.instance}),
         .thaw => thawIdle(m, e),
         .expire => {
             m.say("peck live {s}: claude stayed idle; stopped (`pelican run` continues the conversation)", .{l.instance});
@@ -338,6 +344,14 @@ pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
             kill(e);
         },
     }
+}
+
+/// Test hook (env PELICAN_TEST_CRASH_AT): SIGKILL the daemon here.
+fn crashAt(m: *Modules, point: []const u8) void {
+    var ar = std.heap.ArenaAllocator.init(m.gpa);
+    defer ar.deinit();
+    const v = turn_mod.procEnv(ar.allocator(), "PELICAN_TEST_CRASH_AT") orelse return;
+    if (std.mem.eql(u8, v, point)) _ = linux.kill(linux.getpid(), linux.SIG.KILL);
 }
 
 // ---- start ---------------------------------------------------------------------
@@ -490,8 +504,7 @@ fn revalidate(m: *Modules, instance: []const u8, e: *proc_mod.Entry, strict: boo
     const holder = m.procs.get(instance) orelse return end(m, e, "its credential gateway cannot be replaced");
     const g = l.gw.?;
     l.gw = null;
-    _ = l.record(m, g.stopWithUsage());
-    l.rebase(m);
+    l.handOver(m, g.stopWithUsage());
     const lfd = m.listenInChildNs(instance, holder.child.pid, holder.net_id, gateway.default_port) catch
         return end(m, e, "its credential gateway cannot be replaced");
     l.gw = startGateway(m, instance, lfd, l.token, got.routes, l.inst_day, l.inst_day_base) catch
@@ -651,7 +664,7 @@ pub fn restartLive(m: *Modules) void {
     for (ids) |id| {
         if (!turn_mod.hasMarker(m, id, live_marker)) continue;
         if (!turn_mod.setMarkerDurable(m, id, live_marker, false)) continue;
-        // It was frozen, idle, with nobody there: it stays gone.
+        // It was idle with nobody there, frozen or about to be: it stays gone.
         if (turn_mod.hasMarker(m, id, idle_marker)) {
             _ = turn_mod.setMarker(m, id, idle_marker, false);
             continue;
@@ -1446,4 +1459,53 @@ test "pecks interactive: an attach that cannot wake Claude is refused and not co
     try testing.expectEqual(@as(usize, 1), w.srv.attaches.items.len);
     try testing.expectEqual(peck_idle.Stage.awake, l.idle.stage);
     try testing.expect(!turn_mod.hasMarker(m, name, idle_marker));
+}
+
+test "pecks interactive: counts a failed save could not write carry over to the next gateway" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const name = Fixture.name;
+    const l = try f.newLive();
+    defer l.destroy(m.gpa);
+    const day = l.inst_day;
+    // On disk: the instance at 500, the session at 1/100/10 and 110 today.
+    try testing.expect(l.record(m, .{ .day = day }));
+    // A directory where each temporary file goes: the writes fail, and the
+    // old files stay readable.
+    const blocks = [_][*:0]const u8{ "instances/" ++ name ++ "/usage.json.tmp", "instances/" ++ name ++ "/sessions/default.json.tmp" };
+    for (blocks) |p| try testing.expectEqual(.SUCCESS, linux.errno(linux.mkdirat(m.data_fd, p, 0o700)));
+    const u: Snapshot = .{ .requests = 2, .input_tokens = 30, .output_tokens = 7, .day = day, .day_tokens = 37 };
+    l.handOver(m, u);
+    for (blocks) |p| try testing.expectEqual(.SUCCESS, linux.errno(linux.unlinkat(m.data_fd, p, linux.AT.REMOVEDIR)));
+    // The next gateway has counted nothing; the tick saves what was kept.
+    try testing.expect(!std.meta.eql(l.saved, Snapshot{ .day = day }));
+    try testing.expect(l.record(m, .{ .day = day }));
+    var got = session_mod.read(m, a, name, "default").?;
+    try testing.expectEqual(@as(u64, 3), got.usage_requests);
+    try testing.expectEqual(@as(u64, 130), got.usage_input_tokens);
+    try testing.expectEqual(@as(u64, 17), got.usage_output_tokens);
+    try testing.expectEqual(@as(u64, 147), got.usage_day_tokens);
+    try testing.expectEqual(@as(u64, 537), session_mod.instDayTokens(m, a, name, day));
+    // A second replacement, this one saved at once: nothing counts twice.
+    l.handOver(m, u);
+    try testing.expect(l.record(m, .{ .day = day }));
+    got = session_mod.read(m, a, name, "default").?;
+    try testing.expectEqual(@as(u64, 5), got.usage_requests);
+    try testing.expectEqual(@as(u64, 184), got.usage_day_tokens);
+    try testing.expectEqual(@as(u64, 574), session_mod.instDayTokens(m, a, name, day));
+    // The day changed before the replacement: yesterday's tokens are not
+    // today's, the totals keep them.
+    l.inst_day = day - 1;
+    l.base.usage_day = day - 1;
+    l.handOver(m, .{ .requests = 1, .input_tokens = 5, .day = day - 1, .day_tokens = 5 });
+    try testing.expectEqual(day, l.inst_day);
+    try testing.expectEqual(@as(u64, 0), l.inst_day_base);
+    try testing.expect(l.record(m, .{ .day = day }));
+    got = session_mod.read(m, a, name, "default").?;
+    try testing.expectEqual(@as(u64, 6), got.usage_requests);
+    try testing.expectEqual(@as(u64, 165), got.usage_input_tokens);
+    try testing.expectEqual(@as(u64, 24), got.usage_output_tokens);
+    try testing.expectEqual(@as(u64, 0), got.usage_day_tokens);
 }
