@@ -712,7 +712,7 @@ pub const Ledger = struct {
     }
 
     /// The entry for `key`, created on first use; its limits are set to
-    /// these (a reload applies at the next turn).
+    /// these.
     pub fn entry(l: *Ledger, key: []const u8, label: []const u8, max_tokens: u64, max_requests: u64) error{OutOfMemory}!*Entry {
         spinLock(&l.lock);
         defer l.lock.unlock();

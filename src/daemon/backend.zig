@@ -108,9 +108,6 @@ pub const InstanceRow = struct {
     anchor: bool = false,
     /// A peck (net.isPeck).
     peck: bool = false,
-    /// d5-fork: its checkpoints and their bytes.
-    checkpoints: u64 = 0,
-    checkpoint_bytes: u64 = 0,
     /// dx-secrets: its unique id (instance: grants) and recorded project.
     iid: []const u8 = "",
     project: []const u8 = "",
@@ -219,39 +216,6 @@ pub const SessionRow = struct {
     model: ?[]const u8 = null,
     harness_session: ?[]const u8 = null,
     turn: []const u8 = "idle",
-};
-
-/// c4-gc: a `gc` request: the instances to sweep (already scoped to what
-/// the caller may touch) and whether to only report.
-pub const GcRequest = struct {
-    instances: []const []const u8,
-    dry_run: bool = false,
-};
-
-pub const GcRemoved = struct { path: []const u8, bytes: u64, reason: []const u8 };
-
-pub const GcInstance = struct {
-    instance: []const u8,
-    files: u64 = 0,
-    bytes: u64 = 0,
-    /// Live-session transcripts kept / transcripts found.
-    live: u32 = 0,
-    seen: u32 = 0,
-    seen_bytes: u64 = 0,
-    /// Why the instance was not swept ("" = it was).
-    skipped: []const u8 = "",
-    /// The walk hit its entry limit (the byte cap was not enforced).
-    truncated: bool = false,
-    failed: u32 = 0,
-    /// The first removed (or, in a dry run, removable) files.
-    removed: []const GcRemoved = &.{},
-};
-
-pub const GcResult = struct {
-    dry_run: bool,
-    instances: []const GcInstance,
-    files: u64,
-    bytes: u64,
 };
 
 pub const SessionOpen = struct {
@@ -425,22 +389,7 @@ pub const EmitResult = struct {
     scoped: bool = false,
 };
 
-pub const Lifecycle = enum { checkpoint, hibernate, @"resume", destroy };
-
-/// User checkpoints (card d5-fork): `checkpoint` (create, list, rm),
-/// `restore` and `fork`.
-pub const SnapshotOp = enum { create, list, rm, restore, fork };
-
-pub const SnapshotRequest = struct {
-    op: SnapshotOp,
-    /// The instance (fork: the source).
-    name: []const u8,
-    /// The checkpoint name; null = automatic (create) / current state (fork).
-    checkpoint: ?[]const u8 = null,
-    /// fork: the new instance.
-    new_name: ?[]const u8 = null,
-    caller: Caller,
-};
+pub const Lifecycle = enum { hibernate, @"resume", destroy };
 
 pub const Status = struct {
     mode: []const u8,
@@ -450,8 +399,7 @@ pub const Status = struct {
     active: u32,
     total: u32,
     data_dir: []const u8 = "",
-    /// The config file this daemon loads on reload (`config set` reloads
-    /// only when it wrote this file).
+    /// The config file this daemon loaded.
     config_path: []const u8 = "",
     /// Modules that are still stubs or failed to start ("cgroup: ...").
     degraded: []const []const u8 = &.{},
@@ -471,17 +419,6 @@ pub const Status = struct {
     /// c4-top: measured instance storage in total and host.storage.
     storage_used: u64 = 0,
     storage_limit: u64 = 0,
-    /// c4-gc: the last GC run and the running totals; null = not reported.
-    gc: ?Gc = null,
-    pub const Gc = struct {
-        /// Wall ms of the last run (0 = none yet), its totals and who ran it.
-        last_ms: i64 = 0,
-        last_files: u64 = 0,
-        last_bytes: u64 = 0,
-        last_dry_run: bool = false,
-        files_total: u64 = 0,
-        bytes_total: u64 = 0,
-    };
     pub const Queued = struct { name: []const u8, reason: []const u8 };
     pub const Turns = struct {
         live: u32,
@@ -557,9 +494,6 @@ pub const Backend = struct {
         /// existing instance (`<id>.*`) are refused (server-only).
         emit: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, topic: []const u8, source: []const u8, payload: ?std.json.Value) Outcome(EmitResult),
         status: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome(Status),
-        /// ok: a note for the operator ("" = none), e.g. settings that
-        /// only take effect after a restart.
-        reload: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome([]const u8),
         /// Governor tick; called about once a second.
         tick: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) void,
         /// Graceful stop: checkpoint and stop every instance.
@@ -585,9 +519,6 @@ pub const Backend = struct {
         /// Group commit: flush what is due and report how far events are
         /// durable. Optional: null = every emit answers at once.
         flush: ?*const fn (ptr: *anyopaque) FlushState = null,
-        /// User checkpoints, restore, fork (card d5-fork); the result
-        /// object goes back as is. null = `checkpoint` is the lifecycle op.
-        snapshot: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: SnapshotRequest) Outcome(std.json.Value) = null,
         /// A light check run between ticks (storage write watch); returns
         /// the ms until it wants to run again (clamped 10..1000 by the
         /// server). Optional: null = none.
@@ -630,10 +561,8 @@ pub const Backend = struct {
         proc_agent_live: ?*const fn (ptr: *anyopaque, instance: []const u8) bool = null,
         /// `peck.allow`: let `instance` reach one more domain.
         peck_allow: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, domain: []const u8) Outcome([]const []const u8) = null,
-        /// c4-gc: sweep agent session transcripts now (feature `gc`).
-        gc: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: GcRequest) Outcome(GcResult) = null,
         /// dx-limits: the live `[limits]` and the effective default turn
-        /// timeout (read per request, so a reload applies to new requests).
+        /// timeout (read per request).
         /// null = built-in defaults.
         limits: ?*const fn (ptr: *anyopaque) LiveLimits = null,
         /// dx-limits: finish a streamed upload's temp file in the workspace
@@ -699,11 +628,7 @@ pub const Backend = struct {
     }
     pub fn status(b: Backend, a: std.mem.Allocator) Outcome(Status) {
         return b.vt.status(b.ptr, a);
-    }
-    pub fn reload(b: Backend, a: std.mem.Allocator) Outcome([]const u8) {
-        return b.vt.reload(b.ptr, a);
-    }
-    pub fn tick(b: Backend, a: std.mem.Allocator) void {
+    }    pub fn tick(b: Backend, a: std.mem.Allocator) void {
         b.vt.tick(b.ptr, a);
     }
     pub fn shutdown(b: Backend, a: std.mem.Allocator) void {

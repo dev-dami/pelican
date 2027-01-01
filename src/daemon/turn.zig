@@ -967,8 +967,8 @@ pub fn diskFullWhy(m: *Modules, a: std.mem.Allocator, name: []const u8, e: anyer
         } else |_| {}
     };
     return switch (fullKind(e, live)) {
-        .bytes => std.fmt.allocPrint(a, "instance storage limit reached ({f} of storage_max {f}); free space in the instance (`pelican status {s}` lists the ways) or raise instance.storage_max and run `pelican config reload`", .{ storage.Human{ .b = live.?.bytes }, storage.Human{ .b = live.?.limit.bytes }, name }) catch "instance storage limit reached (storage_max)",
-        .inodes => std.fmt.allocPrint(a, "instance file count limit reached ({d} of inodes_max {d} files and dirs; space is not the problem); delete files in the instance (`pelican status {s}` lists the ways) or raise instance.inodes_max and run `pelican config reload`", .{ live.?.inodes, live.?.limit.inodes, name }) catch "instance file count limit reached (inodes_max)",
+        .bytes => std.fmt.allocPrint(a, "instance storage limit reached ({f} of storage_max {f}); free space in the instance (`pelican status {s}` lists the ways) or raise instance.storage_max and restart the daemon", .{ storage.Human{ .b = live.?.bytes }, storage.Human{ .b = live.?.limit.bytes }, name }) catch "instance storage limit reached (storage_max)",
+        .inodes => std.fmt.allocPrint(a, "instance file count limit reached ({d} of inodes_max {d} files and dirs; space is not the problem); delete files in the instance (`pelican status {s}` lists the ways) or raise instance.inodes_max and restart the daemon", .{ live.?.inodes, live.?.limit.inodes, name }) catch "instance file count limit reached (inodes_max)",
         .host_quota => std.fmt.allocPrint(a, "disk quota exceeded on the data dir {s}: a host quota, not instance '{s}''s own storage limit; free space or raise that quota", .{ m.st.abs_dir, name }) catch "disk quota exceeded (host quota)",
         .disk => std.fmt.allocPrint(a, "no space left on device (data dir {s}); free space there and retry", .{m.st.abs_dir}) catch "no space left on device",
     };
@@ -1128,7 +1128,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     };
     // dx-harness: the adapter (built-in claude/codex, or [agents.<name>]).
     const ad = harness.adapterFor(m, am.kind) orelse
-        return failMsg(a, protocol.code.bad_params, "instance '{s}' runs agent '{s}', which is no longer configured; add [agents.{s}] back to pelican.toml (pelican config reload)", .{ name, am.kind, am.kind });
+        return failMsg(a, protocol.code.bad_params, "instance '{s}' runs agent '{s}', which is no longer configured; add [agents.{s}] back to pelican.toml and restart the daemon", .{ name, am.kind, am.kind });
     if (ad.session == .persistent)
         return failMsg(a, protocol.code.unsupported, "agent '{s}': session = \"persistent\" is not supported yet; use session = \"per-turn\"", .{ad.name});
     // Built-in-only steps (credentials, gateway, session files) are keyed
@@ -1228,7 +1228,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         failMsg(a, protocol.code.not_found, "agent '{s}': command '{s}' not found or not usable ({s}): it must be an executable regular file (as root, owned by root), an absolute path or a name on the daemon's PATH", .{ ad.name, ad.command, @errorName(e) })
     else switch (e) {
         error.WrapperNotResolved => failMsg(a, protocol.code.unsupported, "{s}: found a wrapper script, not the native binary; set [agents] {s} = \"/path/to/native/{s}\"", .{ @tagName(kind), @tagName(kind), @tagName(kind) }),
-        else => failMsg(a, protocol.code.not_found, "{s} binary not found ({s}) on the daemon's PATH or at [agents] {s} (as root it must be owned by root); install it or set [agents] {s} = \"/path/to/{s}\" and run pelican config reload (`pelican doctor` shows what the daemon finds)", .{ @tagName(kind), @errorName(e), @tagName(kind), @tagName(kind), @tagName(kind) }),
+        else => failMsg(a, protocol.code.not_found, "{s} binary not found ({s}) on the daemon's PATH or at [agents] {s} (as root it must be owned by root); install it or set [agents] {s} = \"/path/to/{s}\" and restart the daemon (`pelican doctor` shows what the daemon finds)", .{ @tagName(kind), @errorName(e), @tagName(kind), @tagName(kind), @tagName(kind) }),
     };
     if (is_builtin and !credsConfigured(m, kind)) return be.fail(H, protocol.code.bad_params, noCredsMessage(kind));
     var cw: CredsWhy = .{};
@@ -1695,9 +1695,6 @@ pub const Turn = struct {
     /// The turn's credential gateway (a2-creds); stopped at the end, its
     /// usage added to agent.json.
     gw: ?*gateway.Gateway = null,
-    /// The turn-time settings it started with (reload.turnHashes): a
-    /// reload changing one lists this turn as drifted until it ends.
-    cfg_h: @import("reload.zig").TurnHashes = @splat(0),
     /// Notices from start (stale session dropped, instance resumed), sent
     /// before the CLI's first event (arena).
     notices: []const []const u8 = &.{},
@@ -1751,7 +1748,6 @@ pub const Turn = struct {
             .started_ms = loop_mod.wallMs(),
             .created_ms = created_ms,
             .proxy = proxy,
-            .cfg_h = @import("reload.zig").turnHashes(&m.cfg),
         };
         errdefer t.arena.deinit();
         t.pidfd = modules.dupFd(pidfd);

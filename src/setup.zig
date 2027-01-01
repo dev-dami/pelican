@@ -134,7 +134,7 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         .unusable => |p| try ctx.err.print("pelican setup: {s} sets {s} = \"{s}\", which the service cannot run; remove that line and run `pelican setup` again\n", .{ cfg.path, claude_key, p }),
         .missing => try ctx.err.print("pelican setup: Claude Code is not installed. Run `{s}`, then `pelican setup` again\n", .{install_claude}),
     }
-    try ctx.err.print("pelican setup: next: `pelican config reload` if the daemon is running, else `systemctl enable --now pelican`\n", .{});
+    try ctx.err.print("pelican setup: next: `systemctl restart pelican` if the daemon is running, else `systemctl enable --now pelican`\n", .{});
     return exit.ok;
 }
 

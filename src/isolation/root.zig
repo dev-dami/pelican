@@ -284,7 +284,7 @@ pub const Exec = struct {
     stderr: Stdio = .inherit,
     diag: ?*Diag = null,
     /// Overrides the launch policy's rlimits for this process (the daemon
-    /// passes a reloaded RLIMIT_FSIZE); null = the policy's.
+    /// passes the current RLIMIT_FSIZE); null = the policy's.
     rlimits: ?[]const Rlimit = null,
     /// Cgroup dir fd this process starts in instead of the instance's
     /// (CLONE_INTO_CGROUP, else cgroup.procs before it runs). The daemon

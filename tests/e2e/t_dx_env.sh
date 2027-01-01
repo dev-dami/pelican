@@ -226,22 +226,6 @@ check "the dev server survived both turns" webup
 out="$(P list 2>&1; P status $i 2>&1)"
 check "status counts the instance's processes and sessions" grep -Eq '^env: +1 process\(es\) \+ namespace anchor, 2 session' <<<"$out" || diag "$out"
 
-# Checkpoint and fork carry every session (dx-env-r1). A checkpoint of a
-# running instance freezes its cgroup (root here); rootless without one
-# forks the live state only.
-if [[ $is_root -eq 1 ]]; then
-  out="$(P checkpoint $i ck1 2>&1)"; check "checkpoint with two sessions and a dev server" test $? -eq 0 || diag "$out"
-  out="$(P fork $i e2 --from ck1 2>&1)"; check "fork e2 from the checkpoint" test $? -eq 0 || diag "$out"
-else
-  out="$(P fork $i e2 2>&1)"; check "fork e2 from the live state" test $? -eq 0 || diag "$out"
-fi
-check "the fork has both sessions, each resuming as a fork of its own harness session" bash -c '
-  d="$1/instances/e2/sessions"; grep -q "\"harness_session\":\"$2\"" "$d/default.json" && grep -q "\"harness_session\":\"$3\"" "$d/rev.json" &&
-  grep -q "\"fork_session\":true" "$d/default.json" && grep -q "\"fork_session\":true" "$d/rev.json"' _ "$PELICAN_DATA_DIR" "$s_def" "$s_rev" ||
-  diag "$(ls "$PELICAN_DATA_DIR/instances/e2/sessions" 2>&1; cat "$PELICAN_DATA_DIR"/instances/e2/sessions/*.json 2>&1)"
-out="$(P fork $i e3 2>&1)"; check "fork e3 from the live state carries both sessions" test $? -eq 0 -a -e "$PELICAN_DATA_DIR/instances/e3/sessions/rev.json" || diag "$out"
-P destroy e2 >/dev/null 2>&1; P destroy e3 >/dev/null 2>&1
-
 # A terminal (pty): the shell has a tty of the size asked; input/output round trip.
 out="$(P proc start $i tt --tty --rows 33 --cols 101 -- sh 2>&1)"; check "proc start tt --tty" test $? -eq 0 || diag "$out"
 P proc input $i tt $'[ -t 0 ] && echo isatty-yes; stty size; echo "ttyname=$(tty)"; echo pty-ok-$(('"$$"$'+1)); exit\n' >/dev/null 2>&1
@@ -291,18 +275,8 @@ out="$(P proc input $i echo "hello-rt-$$" --eof 2>&1)"; check "proc input" test 
 out="$(P proc attach $i echo 2>&1)"; rc=$?
 check "proc attach replays the round trip and ends with the exit code" test $rc -eq 0 -a "$out" = "hello-rt-$$" || diag "rc=$rc out=$out"
 
-# Park with a dev server (needs a cgroup to freeze): the idle instance is
-# frozen, and an exec wakes it and reaches the dev server.
+# Daemon restart with the dev server running (needs a cgroup).
 if [[ $is_root -eq 1 ]]; then
-  cp "$PELICAN_CONFIG_DIR/pelican.toml" "$work/pelican.toml.keep"
-  printf '\n[governor]\npark_after = "2s"\n' >>"$PELICAN_CONFIG_DIR/pelican.toml"
-  P config reload >/dev/null 2>&1
-  parked=0; for _ in $(seq 80); do [[ "$(P status $i 2>/dev/null | awk '/^state:/ {print $2}')" == parked ]] && { parked=1; break; }; sleep 0.25; done
-  check "idle with a dev server: parked (frozen)" test $parked -eq 1 || diag "$(P status $i 2>&1 | head -4); $(grep -i park "$logf" | tail -3)"
-  out="$(P exec $i -- python3 -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:$WEB/').status)" 2>&1)"
-  check "exec on the parked instance wakes it and reaches the dev server" grep -qx 200 <<<"$(tail -1 <<<"$out")" || diag "$out"
-  cp "$work/pelican.toml.keep" "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
-
   # Daemon restart with the dev server running: it survives, is re-adopted
   # and listed; a turn runs beside it.
   kill -KILL "$daemon_pid"; for _ in $(seq 100); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done

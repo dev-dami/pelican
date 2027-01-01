@@ -57,7 +57,6 @@ const Fake = struct {
         .lifecycle = lifecycle,
         .emit = emit,
         .status = status,
-        .reload = reload,
         .tick = tick,
         .shutdown = shutdown,
         .owner = owner,
@@ -267,7 +266,6 @@ const Fake = struct {
             },
             .hibernate => self.hib.items[i] = true,
             .@"resume" => self.hib.items[i] = false,
-            .checkpoint => {},
         };
         return .{ .ok = @tagName(op) };
     }
@@ -288,10 +286,6 @@ const Fake = struct {
         const q = a.alloc(be.Status.Queued, self.names.items.len) catch return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = 0 } };
         for (self.names.items, q) |n, *x| x.* = .{ .name = n, .reason = "memory" };
         return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len), .queued = q } };
-    }
-    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
-        _ = p;
-        return be.fromError([]const u8, a, "config", "reload", error.NotImplemented);
     }
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
         _ = a;
@@ -865,15 +859,10 @@ test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only met
     try testing.expectEqual(@as(usize, 1), rows.len);
     try testing.expectEqualStrings("mine", protocol.getStr(rows[0], "name").?);
     // Instance methods: own ok, others' and unknown-owner denied.
-    for ([_]protocol.Method{ .write, .checkpoint, .hibernate, .@"resume", .destroy, .read }) |m| {
+    for ([_]protocol.Method{ .write, .hibernate, .@"resume", .destroy, .read }) |m| {
         try testing.expect(denied(try c.call(m, try nameParams(&c, "theirs"))));
         try testing.expect(denied(try c.call(m, try nameParams(&c, "sys"))));
         try testing.expect(!denied(try c.call(m, try nameParams(&c, "mine"))));
-    }
-    // d5-fork: restore and fork are owner-checked on the source too.
-    for ([_]protocol.Method{ .restore, .fork }) |m| {
-        try testing.expect(denied(try c.call(m, try nameParams(&c, "theirs"))));
-        try testing.expect(denied(try c.call(m, try nameParams(&c, "sys"))));
     }
     var ex = c.obj();
     try ex.str(a, "name", "theirs");
@@ -893,7 +882,6 @@ test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only met
     try testing.expectEqual(rid, rr.id);
     try testing.expect(denied(rr));
     // Admin-only methods.
-    try testing.expect(denied(try c.call(.config_reload, null)));
     try testing.expect(denied(try c.call(.shutdown, null)));
     try testing.expect(protocol.getBool((try c.call(.ping, null)).result, "pong").?);
     // Reserved topics: emit denied, await fine.
@@ -955,7 +943,7 @@ test "in-process daemon: admins act on any instance; backend events are drained 
     var c = try hs.client();
     defer c.close();
     // The test runs as root or the daemon user: an admin.
-    try testing.expect(!denied(try c.call(.checkpoint, try nameParams(&c, "theirs"))));
+    try testing.expect(!denied(try c.call(.hibernate, try nameParams(&c, "theirs"))));
     try testing.expectEqual(@as(usize, 1), protocol.getField((try c.call(.list, null)).result, "instances").?.array.items.len);
     // A backend-produced event reaches an awaiter.
     const id = try c.send(.await, try awaitParams(&c, "web.*"));
@@ -1477,170 +1465,6 @@ test "jf2-author r1: a standalone await follower that stops reading under a floo
     try testing.expect(ended);
     try testing.expect(notices >= 1);
     try testing.expect(coalesced >= 1);
-}
-
-// ---- c4-top r1: the [metrics] listen endpoint ----
-
-const dmetrics = @import("metrics.zig");
-
-/// A loopback listener on a free port for `metrics_fd`.
-fn metricsListener() !struct { fd: i32, port: u16 } {
-    const fd = try dmetrics.listenTcp(.{ .v6 = false, .ip = .{ 127, 0, 0, 1 } ++ @as([12]u8, @splat(0)), .port = 0 });
-    var sa: linux.sockaddr.in = undefined;
-    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-    _ = linux.getsockname(fd, @ptrCast(&sa), &len);
-    return .{ .fd = fd, .port = std.mem.bigToNative(u16, sa.port) };
-}
-
-fn tcpConnect(port: u16) !i32 {
-    const r = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(r) != .SUCCESS) return error.SocketFailed;
-    const fd: i32 = @intCast(r);
-    errdefer _ = linux.close(fd);
-    const tv: linux.timeval = .{ .sec = 5, .usec = 0 };
-    _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(linux.timeval));
-    var sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
-    if (linux.errno(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.ConnectFailed;
-    return fd;
-}
-
-/// One HTTP exchange: the whole response (until the server closes).
-fn httpGet(a: std.mem.Allocator, port: u16, req: []const u8) ![]u8 {
-    const fd = try tcpConnect(port);
-    defer _ = linux.close(fd);
-    _ = linux.sendto(fd, req.ptr, req.len, linux.MSG.NOSIGNAL, null, 0);
-    var out: std.ArrayList(u8) = .empty;
-    var b: [16384]u8 = undefined;
-    while (true) {
-        const k = linux.read(fd, &b, b.len);
-        if (linux.errno(k) != .SUCCESS or k == 0) break;
-        try out.appendSlice(a, b[0..k]);
-    }
-    return out.items;
-}
-
-fn addInstance(hs: *Harness, name: []const u8, owner: u32) !void {
-    const g = hs.fake.gpa;
-    try hs.fake.names.append(g, try g.dupe(u8, name));
-    try hs.fake.owners.append(g, owner);
-}
-
-const scrape_req = "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n";
-
-test "c4-top r1: an unauthenticated (non-owner) HTTP scrape never sees instance names or owners, even with per_instance" {
-    var ar = std.heap.ArenaAllocator.init(testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const l = try metricsListener();
-    defer _ = linux.close(l.fd);
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .metrics_fd = l.fd, .metrics_per_instance = true });
-    defer hs.stop();
-    try addInstance(hs, "alpha-secret", 1000);
-    try addInstance(hs, "beta-secret", 2000);
-    const r = try httpGet(a, l.port, scrape_req);
-    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.0 200 OK\r\n"));
-    // Host-wide counts are there (both instances, from `states`)...
-    try testing.expect(std.mem.indexOf(u8, r, "pelican_instances{state=\"running\"} 2\n") != null);
-    // ...but no per-instance series, names or owner uids.
-    try testing.expect(std.mem.indexOf(u8, r, "instance=") == null);
-    try testing.expect(std.mem.indexOf(u8, r, "owner=") == null);
-    try testing.expect(std.mem.indexOf(u8, r, "secret") == null);
-    // A bearer header changes nothing when no token is configured.
-    const r2 = try httpGet(a, l.port, "GET /metrics HTTP/1.1\r\nAuthorization: Bearer anything\r\n\r\n");
-    try testing.expect(std.mem.indexOf(u8, r2, "instance=") == null);
-}
-
-test "c4-top r1: with metrics.token_file the endpoint wants the bearer token; only then per-instance series" {
-    var ar = std.heap.ArenaAllocator.init(testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const l = try metricsListener();
-    defer _ = linux.close(l.fd);
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .metrics_fd = l.fd, .metrics_per_instance = true, .metrics_token = dmetrics.tokenHash("s3cret-tok") });
-    defer hs.stop();
-    try addInstance(hs, "alpha", 1000);
-    try addInstance(hs, "beta", 2000);
-    for ([_][]const u8{
-        scrape_req,
-        "GET /metrics HTTP/1.1\r\nAuthorization: Bearer s3cret-to\r\n\r\n",
-        "GET /metrics HTTP/1.1\r\nAuthorization: Bearer s3cret-tokk\r\n\r\n",
-        "GET /metrics HTTP/1.1\r\nAuthorization: Basic czNjcmV0LXRvaw==\r\n\r\n",
-    }) |req| {
-        const r = try httpGet(a, l.port, req);
-        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.0 401 Unauthorized\r\n"));
-        try testing.expect(std.mem.indexOf(u8, r, "WWW-Authenticate: Bearer") != null);
-        try testing.expect(std.mem.indexOf(u8, r, "alpha") == null);
-    }
-    const ok = try httpGet(a, l.port, "GET /metrics HTTP/1.1\r\nAuthorization: Bearer s3cret-tok\r\n\r\n");
-    try testing.expect(std.mem.startsWith(u8, ok, "HTTP/1.0 200 OK\r\n"));
-    try testing.expect(std.mem.indexOf(u8, ok, "pelican_instance_memory_bytes{instance=\"alpha\",owner=\"1000\"} ") != null);
-    try testing.expect(std.mem.indexOf(u8, ok, "pelican_instance_memory_bytes{instance=\"beta\",owner=\"2000\"} ") != null);
-}
-
-test "c4-top r1: scrapes share one collection per TTL, are rate limited, idle slots are reclaimed, slow heads time out" {
-    var ar = std.heap.ArenaAllocator.init(testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const l = try metricsListener();
-    defer _ = linux.close(l.fd);
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .metrics_fd = l.fd, .metrics_ttl_ms = 60_000, .metrics_scrapes_per_s = 3 });
-    try addInstance(hs, "alpha", 1000);
-    // Eight idle connections fill every slot; a real scrape still gets in
-    // (the oldest idle one is reclaimed).
-    var idle: [8]i32 = undefined;
-    for (&idle) |*fd| fd.* = try tcpConnect(l.port);
-    // Idle past mconn_idle_ms (a fresh connection is never reclaimed).
-    const ts: linux.timespec = .{ .sec = 0, .nsec = 400 * std.time.ns_per_ms };
-    _ = linux.nanosleep(&ts, null);
-    var codes: [5][]const u8 = undefined;
-    for (&codes) |*cd| {
-        const r = try httpGet(a, l.port, scrape_req);
-        cd.* = r[0..@min(r.len, 24)];
-    }
-    for (codes[0..3]) |cd| try testing.expect(std.mem.startsWith(u8, cd, "HTTP/1.0 200 OK\r\n"));
-    for (codes[3..]) |cd| try testing.expect(std.mem.startsWith(u8, cd, "HTTP/1.0 429 "));
-    // The surviving idle connections are closed after the 2 s head
-    // deadline (read returns EOF, not the 5 s receive timeout).
-    const t0 = @import("loop.zig").nowMs();
-    var b: [64]u8 = undefined;
-    const k = linux.read(idle[7], &b, b.len);
-    const waited = @import("loop.zig").nowMs() - t0;
-    try testing.expect(linux.errno(k) != .SUCCESS or k == 0);
-    try testing.expect(waited < 4_000);
-    for (idle) |fd| _ = linux.close(fd);
-    // Three answered scrapes, one backend collection (the server is idle
-    // now: no concurrent writer).
-    const colls = @atomicLoad(u64, &hs.srv.metrics_collections, .acquire);
-    hs.stop();
-    try testing.expectEqual(@as(u64, 1), colls);
-}
-
-test "c4-top r1: metrics over the socket: host totals for owners, or only their own with host_totals_for_owners = false" {
-    inline for (.{ true, false }) |totals| {
-        var hs = try Harness.startAs(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .metrics_host_totals_for_owners = totals }, 4243);
-        defer hs.stop();
-        try addInstance(hs, "theirs", 777);
-        var c = try hs.client();
-        defer c.close();
-        _ = (try c.call(.spawn, try nameParams(&c, "mine"))).result.?;
-        const res = (try c.call(.metrics, null)).result.?;
-        const s = try protocol.metrics.fromJson(c.arena.allocator(), res);
-        try testing.expectEqual(@as(usize, 1), s.rows.len);
-        try testing.expectEqualStrings("mine", s.rows[0].name);
-        if (totals) {
-            try testing.expect(!s.scoped);
-            try testing.expectEqual(@as(u32, 2), s.host.instances);
-            try testing.expectEqual(@as(u32, 1), s.hidden);
-            try testing.expectEqual(@as(u64, 1 << 30), s.host.budget);
-        } else {
-            try testing.expect(s.scoped);
-            try testing.expectEqual(@as(u32, 1), s.host.instances);
-            try testing.expectEqual(@as(u32, 0), s.hidden);
-            try testing.expectEqual(@as(u64, 0), s.host.budget);
-            const n_running = s.states.?[@intFromEnum(protocol.metrics.State.running)];
-            try testing.expectEqual(@as(u64, 1), n_running);
-        }
-    }
 }
 
 test "p6-fix: the backend is told when an exec ends (the storage re-check), whatever way it ends" {

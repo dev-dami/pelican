@@ -31,12 +31,9 @@ const admission = @import("admission.zig");
 const storage = @import("storage.zig");
 const park_mod = @import("park.zig");
 const uidpool = @import("uidpool.zig");
-const reload_mod = @import("reload.zig");
 const egress = @import("../egress/root.zig");
 const agents_mod = @import("../agents/root.zig");
-const checkpoint_mod = @import("checkpoint.zig");
 const net_mod = @import("net.zig");
-const gc_mod = @import("gc.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -132,8 +129,6 @@ const watch_hot_ms: i64 = 50;
 const watch_idle_ms: i64 = 100;
 /// A quiet instance whose memory.current did not move: full counters this often.
 const watch_full_ms: i64 = 500;
-/// The launch policy record in each instance dir (reload.encodeLaunch).
-const launch_record = "launch-policy";
 /// Scan entries one fast-tick pass may walk (a few ms at most); a scan
 /// left over continues on the next pass (watch_hot_ms later) and the tick.
 const fast_scan_entries: u64 = 256;
@@ -145,8 +140,6 @@ const Proc = struct {
     pidns_ino: u64 = 0,
     /// isolation's launch arena must outlive the Child.
     arena: *std.heap.ArenaAllocator,
-    /// The launch-time settings it was launched with (reload.launchHashes).
-    launch_h: reload_mod.LaunchHashes = @splat(0),
     /// network = "allow" (full and light): the egress proxy in its netns.
     egress: ?*egress.Proxy = null,
     /// dx-env: the namespace anchor (`pelican-init`) of an instance without
@@ -241,8 +234,6 @@ pub const Modules = struct {
     /// the sandbox user). No entry: a record from before the sandbox
     /// mapping, never re-adopted after a crash.
     host_ids: std.StringHashMapUnmanaged(HostIds) = .empty,
-    /// c4-gc: the agent-session disk GC pass and last run (gc.zig).
-    gc: gc_mod.State = .{},
     /// Instances whose launch record says network = "deny" ran without a
     /// net namespace (host refused it): seccomp's no-sockets fallback. Their
     /// host netns is expected on re-adopt.
@@ -266,7 +257,6 @@ pub const Modules = struct {
     exec_seq: u64 = 0,
     /// Re-adopted instances: the launch policy they were launched with (their
     /// `launch-policy` record; keys shared with `adopted`).
-    adopt_h: std.StringHashMapUnmanaged(reload_mod.LaunchHashes) = .empty,
     /// Restart: agent instances whose leftover turn was killed in their
     /// cgroup (recorded as failed turns). Keys in instAlloc.
     agent_orphans: std.StringHashMapUnmanaged(void) = .empty,
@@ -329,21 +319,12 @@ pub const Modules = struct {
     rung_probe: []const u8 = "",
     /// The startup launch probe failed: why (status `launch`).
     probe_fail: []const u8 = "",
-    /// Settings configured but not live, as the last reload found them
-    /// (shown by status). `boot`: restart-only values at startup.
-    /// Why the last reload's writes failed, by key (drift shows them while
-    /// the key is still not live). `boot`: restart-only values at startup.
-    reasons: reload_mod.Reasons = .{},
-    boot: reload_mod.Boot = .{},
-    /// The governor's last failed write of the parent memory.max ("" = none).
-    mem_err: [96]u8 = undefined,
-    mem_err_len: usize = 0,
     /// A parent memory.max decrease is held until a fresh raw reading fits
     /// (said once per hold).
     parent_lower_held: bool = false,
-    /// drift.json: hash of what was last written, next check time.
-    drift_hash: u64 = 0,
-    drift_next_ms: i64 = 0,
+    /// notices.json: hash of what was last written, next check time.
+    notices_hash: u64 = 0,
+    notices_next_ms: i64 = 0,
     /// Test hooks: fail instance limit writes / bookkeeping after launch.
     fail_limits: bool = false,
     /// Test hook: queueing a held event fails (out of memory).
@@ -363,7 +344,7 @@ pub const Modules = struct {
     /// right after a spawn created the instance, before it completes.
     crash_at_spawn: bool = false,
 
-    pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable };
+    pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable, OldCheckpoints };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, paths_in: Paths, mode: platform.Mode, log: ?*std.Io.Writer, settings: Settings) InitError!*Modules {
         var paths = paths_in;
@@ -478,9 +459,8 @@ pub const Modules = struct {
         m.stor = storage.Storage.init(gpa, m.data_fd);
         errdefer m.stor.deinit();
         if (m.stor.mode == .hard) m.say("storage: hard (project quota)", .{}) else m.say("storage: soft (daemon scan + freeze; {s})", .{m.stor.why});
-        // d5-fork: a restore a crash interrupted is finished (or rolled
-        // back) before anything opens or recreates an instance's trees.
-        checkpoint_mod.recoverAll(m);
+        // Before anything opens or recreates an instance's trees.
+        try m.refuseOldCheckpoints();
         errdefer m.dropRuntimeMaps();
         // Learned turn estimates from the last run (jf2-mem).
         admission.loadLearner(m);
@@ -540,7 +520,6 @@ pub const Modules = struct {
         self.stopping = true;
         interactive.shutdownAll(self);
         net_mod.deinit(self);
-        self.reasons.deinit();
         var it = self.procs.valueIterator();
         while (it.next()) |p| {
             iso_backend.destroy(p.child);
@@ -560,7 +539,6 @@ pub const Modules = struct {
         self.owners.deinit(self.gpa);
         self.idents.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
-        self.gc.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.adm.deinit(self.gpa);
@@ -572,7 +550,6 @@ pub const Modules = struct {
             while (bit.next()) |k| self.gpa.free(k.*);
             self.broken.deinit(self.gpa);
         }
-        self.adopt_h.deinit(self.gpa);
         turn_mod.deinitRegistry(self);
         self.env_procs.deinit(self.gpa);
         self.park.deinit(self.gpa);
@@ -1222,46 +1199,7 @@ pub const Modules = struct {
         };
     }
 
-    /// Untrack a re-adopted instance (stopping its proxy). False: not adopted.
-    /// The launch policy of a launch happening now (reload.launchRecord:
-    /// spawn-time size and weight kept from an earlier record), saved as the
-    /// instance's `launch-policy` so a later daemon re-adopting it knows.
-    fn recordLaunch(self: *Modules, name: []const u8) reload_mod.LaunchHashes {
-        const prev = self.readLaunchRecord(name, reload_mod.launchHashes(&self.cfg));
-        const h = reload_mod.launchRecord(&self.cfg, prev);
-        var ar = std.heap.ArenaAllocator.init(self.gpa);
-        defer ar.deinit();
-        const text = reload_mod.encodeLaunch(ar.allocator(), h) catch return h;
-        var d = self.st.openInstance(name) catch return h;
-        defer d.close(self.io);
-        // The same bytes are already on disk (a peck is born with them):
-        // rewriting them on each anchor start costs two syncs for nothing.
-        var buf: [4096]u8 = undefined;
-        if (d.readFile(self.io, launch_record, &buf)) |cur| {
-            if (std.mem.eql(u8, cur, text)) return h;
-        } else |_| {}
-        store.fsutil.atomicWrite(self.io, d, launch_record, text) catch |e|
-            self.say("instance {s}: cannot save its launch policy record: {s}", .{ name, @errorName(e) });
-        return h;
-    }
-
-    /// The instance's `launch-policy` record; null = none (keys missing
-    /// from it take `fallback`).
-    fn readLaunchRecord(self: *Modules, name: []const u8, fallback: reload_mod.LaunchHashes) ?reload_mod.LaunchHashes {
-        var d = self.st.openInstance(name) catch return null;
-        defer d.close(self.io);
-        var buf: [4096]u8 = undefined;
-        const rc = linux.openat(d.handle, launch_record, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
-        if (linux.errno(rc) != .SUCCESS) return null;
-        const fd: i32 = @intCast(rc);
-        defer fsx.closeFd(fd);
-        const n = linux.read(fd, &buf, buf.len);
-        if (linux.errno(n) != .SUCCESS) return null;
-        return reload_mod.decodeLaunch(buf[0..n], fallback);
-    }
-
     fn dropAdopted(self: *Modules, name: []const u8) bool {
-        _ = self.adopt_h.remove(name);
         const kv = self.adopted.fetchRemove(name) orelse return false;
         net_mod.onStop(self, name);
         if (kv.value) |px| px.stop();
@@ -1309,10 +1247,8 @@ pub const Modules = struct {
         const ids = try self.instanceIds(name);
         const ls = try self.defaultSpec(a, name, &.{});
         const blob = try specBlob(a, ls, owner, ids, false, iid, "");
-        const policy = try reload_mod.encodeLaunch(a, reload_mod.launchRecord(&self.cfg, null));
         const all = try std.mem.concat(a, store.Store.NewFile, &.{ files, &.{
             .{ .name = "session.1", .data = blob },
-            .{ .name = launch_record, .data = policy },
         } });
         _ = try self.st.createBirth(meta, all);
         errdefer {
@@ -1572,11 +1508,35 @@ pub const Modules = struct {
             net_mod.onStartFd(self, id, ns_fd);
             ns_fd = -1; // taken over
         }
-        // What it was launched with, from its record (else this daemon's
-        // start values: a launch by an older build).
-        const fb = reload_mod.launchHashes(&self.cfg);
-        self.adopt_h.put(self.gpa, key, self.readLaunchRecord(id, fb) orelse fb) catch {};
         self.say("restart: re-adopted running instance {s} (state {s}); exec needs a fresh launch (hibernate, then resume)", .{ id, @tagName(meta.state) });
+    }
+
+    /// Data from when users had checkpoints: an instance's checkpoints/ tree
+    /// may hold a restore a crash interrupted, with the live workspace half
+    /// swapped. Refuse the start; the tree is never touched.
+    fn refuseOldCheckpoints(self: *Modules) error{ OutOfMemory, OldCheckpoints }!void {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        for (self.st.reg.list(ar.allocator()) catch return error.OutOfMemory) |id| {
+            var b: [160]u8 = undefined;
+            const rel = std.fmt.bufPrintZ(&b, "instances/{s}/checkpoints", .{id}) catch return error.OldCheckpoints;
+            const r = fsx.openat2(self.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+            switch (linux.errno(r)) {
+                .NOENT => continue,
+                // Removing the last checkpoint left the empty dir behind.
+                .SUCCESS => {
+                    const d: std.Io.Dir = .{ .handle = @intCast(r) };
+                    defer d.close(self.io);
+                    var it = d.iterate();
+                    if (it.next(self.io)) |e| {
+                        if (e == null) continue;
+                    } else |_| {}
+                },
+                else => {},
+            }
+            self.say("peck {s}: instances/{s}/checkpoints: This data contains old checkpoints. Finish any restore and remove the checkpoints with the previous Pelican version before upgrading.", .{ id, id });
+            return error.OldCheckpoints;
+        }
     }
 
     /// Free the per-instance maps (init failure path).
@@ -1585,12 +1545,10 @@ pub const Modules = struct {
         self.owners.deinit(self.gpa);
         self.idents.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
-        self.gc.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
-        self.adopt_h.deinit(self.gpa);
         self.anchor_idle_since.deinit(self.gpa);
         self.agent_orphans.deinit(self.gpa);
         turn_mod.deinitPending(self);
@@ -1861,9 +1819,6 @@ pub const Modules = struct {
             r.iid = a.dupe(u8, d.iid) catch "";
             r.project = a.dupe(u8, d.project) catch "";
         }
-        const ck = checkpoint_mod.countFor(self, a, r.name);
-        r.checkpoints = ck.n;
-        r.checkpoint_bytes = ck.bytes;
         // a2-creds: agent kind + gateway usage; a codex ChatGPT login warns.
         // dx-env: processes, sessions, anchor.
         r.procs = @intCast(proc_mod.liveCount(self, r.name));
@@ -2293,12 +2248,8 @@ pub const Modules = struct {
                 self.parent_lower_held = true;
             } else if (cgroup.fs.write(t.base.fd, "memory.max", fmtMax(&buf, plan.parent.max))) {
                 self.parent_lower_held = false;
-                self.mem_err_len = 0;
             } else |e| {
                 self.say("governor: parent memory.max: {s}", .{@errorName(e)});
-                // Drift (host.memory) until a later write succeeds.
-                const msg: []const u8 = std.fmt.bufPrint(&self.mem_err, "writing {d} to memory.max failed ({s})", .{ plan.parent.max, @errorName(e) }) catch "";
-                self.mem_err_len = @max(msg.len, 1);
             }
         };
         return mine;
@@ -2581,7 +2532,7 @@ pub const Modules = struct {
             break :blk try self.egressServe(name, fd);
         } else null;
         errdefer if (px) |e| e.stop();
-        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name), .net_id = launchNetId(child) });
+        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .net_id = launchNetId(child) });
         // dx-net: forwards, project links and port forwards into its netns.
         net_mod.onStart(self, name, child.pid);
         if (self.failed.fetchRemove(name)) |_| {}
@@ -3043,7 +2994,7 @@ pub const Modules = struct {
             break :blk try self.egressServe(name, fd);
         } else null;
         errdefer if (px) |e| e.stop();
-        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name), .anchor = true, .net_id = launchNetId(child) });
+        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .anchor = true, .net_id = launchNetId(child) });
         self.anchor_idle_since.put(self.gpa, try ia.dupe(u8, name), 0) catch {};
         // dx-net: turns join the anchor's net namespace, so its forwards,
         // project links and port forwards live as long as the anchor.
@@ -3125,7 +3076,6 @@ pub const Modules = struct {
             .lifecycle = lifecycle,
             .emit = emit,
             .status = status,
-            .reload = reload,
             .tick = tick,
             .shutdown = shutdown,
         };
@@ -3153,11 +3103,9 @@ pub const Modules = struct {
         v.session_close = sessionCloseVt;
         v.proc_agent_live = procAgentLiveVt;
         v.peck_allow = peckAllowVt;
-        v.gc = gcVt;
         v.limits = limitsVt;
         v.upload_fs = uploadFsVt;
         v.exec_ended = execEndedVt;
-        v.snapshot = snapshotVt;
         v.port = portVt;
         break :blk v;
     };
@@ -3273,19 +3221,12 @@ pub const Modules = struct {
             return be.fail(V, protocol.code.busy, "a turn is running in this session; wait for it or cancel it first");
         if (interactive.liveSession(self, instance_name)) |ls| if (std.mem.eql(u8, ls, sn))
             return be.fail(V, protocol.code.busy, "Claude is live in this session; end it first");
-        // c4-gc: keep the harness id so the transcript is known as a closed session's.
-        const closed_id: ?[]const u8 = if (session_mod.read(self, a, instance_name, sn)) |sm| sm.session else null;
         const removed = session_mod.remove(self, instance_name, sn) catch |e|
             return be.fromError(V, a, "agent", "close the session", e);
         if (!removed)
             return be.fail(V, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no session '{s}'", .{ instance_name, sn }) catch "no such session");
-        gc_mod.noteClosed(self, instance_name, sn, closed_id);
         self.say("instance {s}: session {s} closed", .{ instance_name, sn });
         return .{ .ok = {} };
-    }
-
-    fn gcVt(p: *anyopaque, a: std.mem.Allocator, req: be.GcRequest) be.Outcome(be.GcResult) {
-        return gc_mod.runNow(me(p), a, req);
     }
 
     fn limitsVt(p: *anyopaque) be.LiveLimits {
@@ -3310,13 +3251,6 @@ pub const Modules = struct {
         };
         if (self.stor.entry(name)) |i| i.dirty = true else |_| {}
         return r;
-    }
-
-    fn snapshotVt(p: *anyopaque, a: std.mem.Allocator, req: be.SnapshotRequest) be.Outcome(std.json.Value) {
-        const self = me(p);
-        self.holdEvents();
-        defer self.releaseEvents();
-        return checkpoint_mod.serve(self, a, req);
     }
 
     /// A turn's `<inst>.agent.result`, journaled
@@ -3951,10 +3885,6 @@ pub const Modules = struct {
         const S = []const u8;
         const meta = self.st.get(name) catch |e| return be.lookupError(S, a, name, e);
         switch (op) {
-            .checkpoint => {
-                const info = self.st.checkpoint(name, null, null) catch |e| return be.fromError(S, a, "store", "checkpoint", e);
-                return .{ .ok = std.fmt.allocPrint(a, "checkpointed (generation {d})", .{info.generation}) catch "checkpointed" };
-            },
             .hibernate => {
                 // An agent instance the user hibernated stays so until
                 // `pelican resume` (a turn does not resume it): the hold is
@@ -4151,12 +4081,6 @@ pub const Modules = struct {
             if (self.stor.mode == .hard) "" else pr(a, "{s})", .{self.stor.why}) catch ")",
             storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage }, storage.Human{ .b = self.storageLimit() },
         }) catch "") catch {};
-        const cks = checkpoint_mod.countAll(self, a);
-        det.append(a, pr(a, "checkpoints: {d} ({f}; counted against instance.storage_max and host.storage when taken)", .{ cks.n, storage.Human{ .b = cks.bytes } }) catch "") catch {};
-        det.append(a, gc_mod.statusLine(self, a)) catch {};
-        // Configured but not live, as the last reload recorded it.
-        for (self.computeDrift(a) catch &.{}) |it|
-            det.append(a, pr(a, "{s}: {s}: {s}", .{ if (it.kind == .pending) "pending" else "not live", it.key, it.reason }) catch "") catch {};
         var st: be.Status = .{
             .mode = @tagName(self.mode),
             .rung = if (self.rung) |r| @tagName(r) else "unknown",
@@ -4169,14 +4093,6 @@ pub const Modules = struct {
             .degraded = self.degraded.items,
             .storage_used = self.stor.hostUsed(),
             .storage_limit = self.cfg.host.storage,
-            .gc = .{
-                .last_ms = self.gc.last.at_ms,
-                .last_files = self.gc.last.files,
-                .last_bytes = self.gc.last.bytes,
-                .last_dry_run = self.gc.last.dry_run,
-                .files_total = self.gc.files_total,
-                .bytes_total = self.gc.bytes_total,
-            },
         };
         if (self.pool_err.len > 0 and linux.geteuid() == 0 and self.rung == .full)
             st.launch_refused = pr(a, "uid range: {s}", .{self.pool_err}) catch self.pool_err
@@ -4188,236 +4104,20 @@ pub const Modules = struct {
         return .{ .ok = st };
     }
 
-    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
-        const self = me(p);
-        const V = []const u8;
-        var fresh = std.heap.ArenaAllocator.init(self.gpa);
-        var why: []const u8 = "";
-        const cfg = loadConfig(fresh.allocator(), self.io, self.paths, a, &why, null) catch {
-            // `why` lives in `a`, so freeing the parse arena first is safe.
-            fresh.deinit();
-            return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{why}) catch "config reload refused");
-        };
-        // Restart-only values are compared with the startup config; every
-        // other setting with what is live (computeDrift reads it back).
-        if (!self.boot.captured) self.boot = reload_mod.Boot.of(&self.cfg);
-        const ch = reload_mod.changedSet(&self.cfg, &cfg); // before old is freed
-        const oom = be.fail(V, protocol.code.internal, "out of memory");
-
-        self.cfg_arena.deinit();
-        self.cfg_arena = fresh;
-        self.cfg = cfg;
-        self.gov.budget = self.budget();
-        // Launch-time settings: each running instance keeps the values it
-        // was launched with (Proc.launch_h); computeDrift compares them with
-        // the current ones.
-        // cpu/pids/swap and the per-instance caps are written now; host
-        // memory follows the governor, run once here so a raise is live at
-        // once and a shrink is staged (pending) until the charge fits.
-        self.applyLive(a) catch return oom;
-        const sfail = self.storageReload(a);
-        interactive.reloaded(self);
-        {
-            self.holdEvents();
-            defer self.releaseEvents();
-            // Parking off (or opted out) now: woken before the governor
-            // plans without the park exemption.
-            park_mod.reloaded(self, a);
-            if (self.snapshot(a, null)) |snap| {
-                if (self.gov.plan(a, snap)) |plan| {
-                    _ = self.apply(a, plan, null);
-                } else |e| self.say("governor plan: {s}", .{@errorName(e)});
-            } else |_| {}
-        }
-        const items = self.computeDrift(a) catch return oom;
-        reload_mod.mark(items, &ch);
-        self.syncDrift(a);
-        switch (reload_mod.outcome(items)) {
-            .failed, .pending => |o| {
-                const msg = reload_mod.failMessage(a, items) catch return oom;
-                self.say("config reload from {s}: {s}", .{ configFile(a, self.paths), msg });
-                return be.fail(V, if (o == .failed) protocol.code.not_applied else protocol.code.apply_pending, msg);
-            },
-            .ok => {},
-        }
-        const note = reload_mod.standingNote(a, items) catch "";
-        self.say("config reloaded from {s}{s}{s}", .{ configFile(a, self.paths), if (note.len > 0) "; " else "", note });
-        if (sfail.len > 0) return be.fail(V, protocol.code.not_applied, std.fmt.allocPrint(a, "config reloaded, but the new storage limits were NOT applied to the project quota of: {s}; those instances keep their old limit (drift) until a reload succeeds", .{sfail}) catch "config reloaded; storage quota limits not applied");
-        return .{ .ok = note };
-    }
-
-    /// Write the live-applicable settings of self.cfg: the host cpu.max,
-    /// pids.max and memory.swap.max on the tree base, and the per-instance
-    /// pids.max and memory.swap.max on every running instance (caps every
-    /// instance shares; a controller the instances lack is enabled in the
-    /// base's own subtree_control). Why a write failed is kept in
-    /// `reasons` for computeDrift.
-    fn applyLive(self: *Modules, a: std.mem.Allocator) !void {
-        var why: std.ArrayList(reload_mod.Item) = .empty;
-        defer self.reasons.set(self.gpa, why.items);
-        const c = self.cfg;
-        const t = self.tree orelse return;
-        const want: cgroup.HostLive = .{
-            .cpu = c.host.cpu,
-            .pids_max = if (c.host.pids_max == 0) null else c.host.pids_max,
-            .swap_max = if (c.host.swap == std.math.maxInt(u64)) null else c.host.swap,
-        };
-        for (try cgroup.applyHostLive(a, t, want)) |m| try why.append(a, .{ .key = m.key, .reason = m.reason, .kind = .failed });
-        // Instances: pids must be enabled for them (runtime/ shows what an
-        // instance gets).
-        if (!cgroup.fs.exists(t.runtime.fd, "pids.max")) {
-            if (try cgroup.enableForInstances(a, t, "pids")) |r| {
-                try why.append(a, .{ .key = "instance.pids_max", .reason = r, .kind = .failed });
-            } else {
-                self.tree.?.base.ctl.pids = true;
-                self.tree.?.runtime.ctl.pids = true;
-                var gi = self.groups.valueIterator();
-                while (gi.next()) |g| g.ctl.pids = true;
-            }
-        }
-        var fails = [2]u32{ 0, 0 };
-        var first = [2][]const u8{ "", "" };
-        var it = self.groups.iterator();
-        while (it.next()) |e| {
-            const g = e.value_ptr.*;
-            var b: [24]u8 = undefined;
-            const files = [2][]const u8{ "pids.max", "memory.swap.max" };
-            const vals = [2]u64{ instancePidsMax(c), instanceSwapMax(c) };
-            for (files, vals, 0..) |f, v, i| {
-                // A missing memory.swap.max is no swap accounting (computeDrift
-                // reports it as not enforceable); a missing pids.max a failure.
-                if (i == 1 and !cgroup.fs.exists(g.fd, f)) continue;
-                cgroup.fs.write(g.fd, f, fmtMax(&b, v)) catch |err| {
-                    if (fails[i] == 0) first[i] = try std.fmt.allocPrint(a, "{s}: {s}", .{ e.key_ptr.*, @errorName(err) });
-                    fails[i] += 1;
-                };
-            }
-        }
-        const keys = [2][]const u8{ "instance.pids_max", "instance.swap_max" };
-        for (fails, 0..) |n, i| if (n > 0) try why.append(a, .{
-            .key = keys[i],
-            .reason = try std.fmt.allocPrint(a, "not written on {d} running instance(s) (first: {s}); a reload retries", .{ n, first[i] }),
-            .kind = .failed,
-        });
-    }
-
-    /// Everything configured but not live, read from the live state (see
-    /// reload.zig for the kinds). A key leaves this list only when live.
-    fn computeDrift(self: *Modules, a: std.mem.Allocator) ![]reload_mod.Item {
-        var out: std.ArrayList(reload_mod.Item) = .empty;
-        const c = self.cfg;
-        const boot = if (self.boot.captured) self.boot else reload_mod.Boot.of(&c);
-        try out.appendSlice(a, try reload_mod.restartItems(a, boot, &c, &c));
-        if (self.tree) |t| {
-            const base = t.base.path;
-            var cb: [64]u8 = undefined;
-            var pb: [24]u8 = undefined;
-            var sb: [24]u8 = undefined;
-            const want = [3][]const u8{
-                cgroup.fmtCpuMax(&cb, c.host.cpu, 100_000) catch "?",
-                if (c.host.pids_max == 0) "max" else std.fmt.bufPrint(&pb, "{d}", .{c.host.pids_max}) catch "?",
-                fmtMax(&sb, c.host.swap),
-            };
-            const files = [3][]const u8{ "cpu.max", "pids.max", "memory.swap.max" };
-            const keys = [3][]const u8{ "host.cpu", "host.pids_max", "host.swap" };
-            for (want, files, keys) |w, f, k| {
-                var rb: [64]u8 = undefined;
-                const live: ?[]const u8 = if (cgroup.fs.read(t.base.fd, f, &rb)) |x| std.mem.trim(u8, x, " \n") else |_| null;
-                if (live) |l| {
-                    if (std.mem.eql(u8, l, w)) continue;
-                    try out.append(a, .{ .key = k, .kind = .failed, .reason = self.reasons.get(k) orelse
-                        try std.fmt.allocPrint(a, "{s}/{s} is '{s}', configured '{s}'; a reload retries", .{ base, f, l, w }) });
-                } else if (!std.mem.eql(u8, w, "max")) {
-                    if (std.mem.eql(u8, k, "host.swap")) {
-                        try out.append(a, .{ .key = k, .kind = .unenforced, .reason = try std.fmt.allocPrint(a, "{s} has no memory.swap.max (no swap accounting in this kernel)", .{base}) });
-                    } else try out.append(a, .{ .key = k, .kind = .failed, .reason = self.reasons.get(k) orelse
-                        try std.fmt.allocPrint(a, "{s} has no {s}: the controller is not enabled on its parent; see INSTALL.md \"cgroup delegation\"", .{ base, f }) });
-                }
-            }
-            // host.memory: the governor writes pool = host.memory minus the
-            // runtime reserve.
-            const pool = self.budget().pool();
-            const live_max = readMax(t.base.fd, "memory.max") orelse std.math.maxInt(u64);
-            if (live_max != pool) {
-                if (self.mem_err_len > 0) {
-                    try out.append(a, .{ .key = "host.memory", .kind = .failed, .reason = try std.fmt.allocPrint(a, "governor: {s}", .{self.mem_err[0..self.mem_err_len]}) });
-                } else if (pool < live_max) {
-                    const cur = readMax(t.base.fd, "memory.current") orelse 0;
-                    try out.append(a, .{ .key = "host.memory", .kind = .pending, .reason = try std.fmt.allocPrint(a, "the governor lowers {s}/memory.max to {d} MiB when usage (now {d} MiB) fits under it", .{ base, pool >> 20, cur >> 20 }) });
-                } else try out.append(a, .{ .key = "host.memory", .kind = .pending, .reason = try std.fmt.allocPrint(a, "the governor raises {s}/memory.max to {d} MiB on its next plan", .{ base, pool >> 20 }) });
-            }
-            if (!cgroup.fs.exists(t.runtime.fd, "pids.max")) {
-                try out.append(a, .{ .key = "instance.pids_max", .kind = .failed, .reason = self.reasons.get("instance.pids_max") orelse
-                    try std.fmt.allocPrint(a, "pids controller not enabled for instances in {s}; a reload enables it when the parent offers it", .{base}) });
-            } else if (self.reasons.get("instance.pids_max")) |r| try out.append(a, .{ .key = "instance.pids_max", .kind = .failed, .reason = r });
-            if (!cgroup.fs.exists(t.runtime.fd, "memory.swap.max")) {
-                try out.append(a, .{ .key = "instance.swap_max", .kind = .unenforced, .reason = "instances have no memory.swap.max (no swap accounting in this kernel)" });
-            } else if (self.reasons.get("instance.swap_max")) |r| try out.append(a, .{ .key = "instance.swap_max", .kind = .failed, .reason = r });
-        } else {
-            const no_tree = "this daemon runs without a cgroup tree (see degraded in `pelican status`), so it enforces no cgroup limit; see INSTALL.md \"cgroup delegation\"";
-            for ([_][]const u8{ "host.memory", "host.cpu", "host.pids_max", "host.swap", "instance.pids_max", "instance.swap_max" }) |k| {
-                if (std.mem.eql(u8, k, "host.pids_max") and c.host.pids_max == 0) continue;
-                try out.append(a, .{ .key = k, .kind = .unenforced, .reason = no_tree });
-            }
-        }
-        // Launch-time settings: running instances launched with another
-        // value than the current one (a change reverted later drifts no
-        // more). Re-adopted ones: their launch record (else the value at
-        // daemon start).
-        const now_h = reload_mod.launchHashes(&c);
-        inline for (reload_mod.launch_keys, 0..) |k, i| {
-            var names: std.ArrayList(u8) = .empty;
-            var n: u32 = 0;
-            var pi = self.procs.iterator();
-            while (pi.next()) |e| if (e.value_ptr.launch_h[i] != now_h[i]) {
-                if (n < 5) try names.print(a, "{s}{s}", .{ if (n > 0) ", " else "", e.key_ptr.* });
-                n += 1;
-            };
-            var ai = self.adopted.keyIterator();
-            while (ai.next()) |name| if ((self.adopt_h.get(name.*) orelse boot.launch)[i] != now_h[i] and !self.procs.contains(name.*)) {
-                if (n < 5) try names.print(a, "{s}{s}", .{ if (n > 0) ", " else "", name.* });
-                n += 1;
-            };
-            if (n > 0) try out.append(a, .{ .key = k, .kind = .pending, .reason = try std.fmt.allocPrint(a, "applies to instances {s} after the change; {d} running instance(s) keep the old value: {s}{s}", .{
-                if (comptime !std.mem.startsWith(u8, k, "instance.")) "launched (spawn, resume)" else "spawned",
-                n,
-                names.items,
-                if (n > 5) ", ..." else "",
-            }) });
-        }
-        // Turn-time settings: a running turn's gateway and egress proxy keep
-        // what they started with until the turn ends.
-        const turn_h = reload_mod.turnHashes(&c);
-        inline for (reload_mod.turn_keys, 0..) |k, i| {
-            var names: std.ArrayList(u8) = .empty;
-            var n: u32 = 0;
-            var ti = self.turns.map.iterator();
-            while (ti.next()) |e| if (e.value_ptr.*.cfg_h[i] != turn_h[i]) {
-                if (n < 5) try names.print(a, "{s}{s}", .{ if (n > 0) ", " else "", e.key_ptr.* });
-                n += 1;
-            };
-            if (n > 0) try out.append(a, .{ .key = k, .kind = .pending, .reason = try std.fmt.allocPrint(a, "applies to agent turns started after the change; {d} running turn(s) keep the old value until they end: {s}{s}", .{ n, names.items, if (n > 5) ", ..." else "" }) });
-        }
-        return out.items;
-    }
-
-    /// Write `<run dir>/drift.json` (0644, atomic) when the drift changed;
-    /// `pelican doctor` reads it.
-    fn syncDrift(self: *Modules, a: std.mem.Allocator) void {
+    /// Write `<run dir>/notices.json` (0644, atomic) when it changed;
+    /// `pelican doctor` reads it: instances still on a legacy shared uid.
+    fn syncNotices(self: *Modules, a: std.mem.Allocator) void {
         if (self.run_fd < 0) return;
-        const drift = self.computeDrift(a) catch return;
-        // Plus notices for doctor (not part of a reload's outcome):
-        // instances still on a legacy shared uid.
-        var items: std.ArrayList(reload_mod.Item) = .empty;
-        items.appendSlice(a, drift) catch return;
+        const Item = struct { key: []const u8, reason: []const u8 };
+        var items: std.ArrayList(Item) = .empty;
         var hi = self.host_ids.keyIterator();
         while (hi.next()) |k| if (self.legacySharedUid(k.*)) |h| {
-            items.append(a, .{ .key = "security.uid_range", .kind = .notice, .reason = std.fmt.allocPrint(a, "instance {s}: " ++ legacy_uid_note ++ " (runs as host uid {d} gid {d}, shared with other instances)", .{ k.*, h.uid, h.gid }) catch continue }) catch {};
+            items.append(a, .{ .key = "security.uid_range", .reason = std.fmt.allocPrint(a, "instance {s}: " ++ legacy_uid_note ++ " (runs as host uid {d} gid {d}, shared with other instances)", .{ k.*, h.uid, h.gid }) catch continue }) catch {};
         };
-        const text = reload_mod.driftJson(a, items.items) catch return;
+        const text = std.json.Stringify.valueAlloc(a, .{ .items = items.items }, .{}) catch return;
         const h = std.hash.Wyhash.hash(1, text);
-        if (h == self.drift_hash) return;
-        const tmp = ".tmp-" ++ drift_file;
+        if (h == self.notices_hash) return;
+        const tmp = ".tmp-" ++ notices_file;
         _ = linux.unlinkat(self.run_fd, tmp, 0);
         const r = linux.openat(self.run_fd, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o644);
         if (linux.errno(r) != .SUCCESS) return;
@@ -4426,14 +4126,14 @@ pub const Modules = struct {
         const w = linux.write(fd, text.ptr, text.len);
         const ok = linux.errno(w) == .SUCCESS and w == text.len and linux.errno(linux.fsync(fd)) == .SUCCESS;
         _ = linux.close(fd);
-        if (!ok or linux.errno(linux.renameat(self.run_fd, tmp, self.run_fd, drift_file)) != .SUCCESS) {
+        if (!ok or linux.errno(linux.renameat(self.run_fd, tmp, self.run_fd, notices_file)) != .SUCCESS) {
             _ = linux.unlinkat(self.run_fd, tmp, 0);
             return;
         }
-        self.drift_hash = h;
+        self.notices_hash = h;
     }
 
-    pub const drift_file = "drift.json";
+    pub const notices_file = "notices.json";
 
     // ---- no-cgroup crash recovery: pid records in the pinned run dir ----
 
@@ -4640,7 +4340,7 @@ pub const Modules = struct {
 
     // ---- storage quota (storage.zig) ----
 
-    /// The per-instance limits in force (live; a reload changes them).
+    /// The per-instance limits in force.
     fn storageLimit(self: *Modules) u64 {
         return self.cfg.instance.storage_max;
     }
@@ -5051,7 +4751,7 @@ pub const Modules = struct {
     pub fn storageRefusal(self: *Modules, a: std.mem.Allocator, name: []const u8, what: []const u8) ?[]const u8 {
         const i = self.stor.blocks(name) orelse return null;
         if (!i.exceeded and i.host_over)
-            return std.fmt.allocPrint(a, "{s} refused: instance '{s}' is stopped because host.storage is exceeded (instances use {f} of {f}) and it grew most past its reservation. Free space in it or other instances, or raise host.storage and run `pelican config reload`", .{ what, name, storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage } }) catch "refused: host.storage exceeded";
+            return std.fmt.allocPrint(a, "{s} refused: instance '{s}' is stopped because host.storage is exceeded (instances use {f} of {f}) and it grew most past its reservation. Free space in it or other instances, or raise host.storage and restart the daemon", .{ what, name, storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage } }) catch "refused: host.storage exceeded";
         return std.fmt.allocPrint(a, "{s} refused: instance '{s}' is over its storage limit ({f} used of {f}, {d} inodes of {d}; {s}) and is {s} until usage drops. Ways out: {s}", .{
             what,                         name,
             storage.Human{ .b = i.used }, storage.Human{ .b = self.storageLimit() },
@@ -5066,7 +4766,7 @@ pub const Modules = struct {
     /// the agent home, so `write --home` is listed first there.
     fn storageWaysOut(self: *Modules, a: std.mem.Allocator, name: []const u8) []const u8 {
         const agent = !self.hasProgram(name) and turn_mod.readMeta(self, a, name) != null;
-        const raise = "raise instance.storage_max / instance.inodes_max in the config and run `pelican config reload` (the verdict follows at once)";
+        const raise = "raise instance.storage_max / instance.inodes_max in the config and restart the daemon";
         if (agent)
             return std.fmt.allocPrint(a, "(1) empty files its turns wrote in the agent home: `pelican write {s} --home <path> < /dev/null` (path relative to the turn's $HOME; `pelican status {s}` shows the usage); (2) empty workspace files: `pelican write {s} <path> < /dev/null`; (3) {s}; (4) `pelican destroy {s}` if it is disposable", .{ name, name, name, raise, name }) catch raise;
         return std.fmt.allocPrint(a, "(1) empty workspace files: `pelican write {s} <path> < /dev/null` (a stopped exec's processes were killed, so their files are no longer held open); (2) {s}; (3) `pelican destroy {s}` if it is disposable", .{ name, raise, name }) catch raise;
@@ -5079,47 +4779,7 @@ pub const Modules = struct {
         if (cap == 0) return null;
         const used = self.stor.hostUsed();
         if (if (at_cap) used < cap else used <= cap) return null;
-        return std.fmt.allocPrint(a, "{s} refused: host.storage reached (instances use {f} of {f}, measured). Destroy or clean up instances, or raise host.storage and run `pelican config reload`", .{ what, storage.Human{ .b = used }, storage.Human{ .b = cap } }) catch "refused: host.storage reached";
-    }
-
-    /// Reload: new limits at once (hard: quotactl; running processes:
-    /// RLIMIT_FSIZE), every instance re-judged on the next scans. Returns
-    /// the instances whose project limit could not be applied ("" = all).
-    fn storageReload(self: *Modules, a: std.mem.Allocator) []const u8 {
-        var failed: std.ArrayList(u8) = .empty;
-        var it = self.stor.insts.iterator();
-        while (it.next()) |e| {
-            const l = self.storageLimits();
-            e.value_ptr.dirty = true;
-            if (e.value_ptr.projid != 0) {
-                if (store.quota.setLimit(self.data_fd, e.value_ptr.projid, l.bytes, l.inodes)) |_| {
-                    storage.rebaseLimit(e.value_ptr, l);
-                } else |er| {
-                    // The old kernel limit stays in force and in the verdict.
-                    self.say("storage: {s}: project quota limit not applied: {s}", .{ e.key_ptr.*, @errorName(er) });
-                    failed.print(a, "{s}{s} ({s})", .{ if (failed.items.len > 0) ", " else "", e.key_ptr.*, @errorName(er) }) catch {};
-                }
-            } else if (self.groupFor(e.key_ptr.*)) |g| setFsizeAll(g.fd, l.bytes);
-        }
-        // The verdict follows the new limits at once from the last
-        // measurement (a raise used to read "64MiB used of 512MiB ... over
-        // its storage limit" until the next scan, jf2-root2); the rescan
-        // above still confirms it.
-        self.storageRejudge(a);
-        return failed.items;
-    }
-
-    /// Judge every measured instance again against the limits in force and
-    /// make the stops match (thaw / freeze) without waiting for a tick.
-    fn storageRejudge(self: *Modules, a: std.mem.Allocator) void {
-        var it = self.stor.insts.iterator();
-        while (it.next()) |e| {
-            const l = self.storageLimits();
-            const i = e.value_ptr;
-            if (!storage.rejudgeable(i)) continue;
-            self.storageVerdict(e.key_ptr.*, storage.judge(i, storage.effective(i, l)));
-        }
-        self.storageSettle(a);
+        return std.fmt.allocPrint(a, "{s} refused: host.storage reached (instances use {f} of {f}, measured). Destroy or clean up instances, or raise host.storage and restart the daemon", .{ what, storage.Human{ .b = used }, storage.Human{ .b = cap } }) catch "refused: host.storage reached";
     }
 
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
@@ -5144,12 +4804,10 @@ pub const Modules = struct {
             return;
         };
         _ = self.apply(a, plan, null);
-        // c4-gc: periodic disk GC of agent session transcripts.
-        gc_mod.tick(self, a);
         const now = loop_mod.wallMs();
-        if (now >= self.drift_next_ms) {
-            self.drift_next_ms = now + 2000;
-            self.syncDrift(a);
+        if (now >= self.notices_next_ms) {
+            self.notices_next_ms = now + 2000;
+            self.syncNotices(a);
         }
     }
 
@@ -5465,7 +5123,7 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
     // start; the daemon never rewrites the operator's file.
     if (log_to) |lm| for (d.warnings) |w| if (std.mem.indexOf(u8, w, "is deprecated") != null)
         lm.say("config: {s}:{s}", .{ file, w });
-    // d5-mcp r1: the hooks file is part of the config: a reload (or start)
+    // d5-mcp r1: the hooks file is part of the config: a start
     // with one that a turn could not use is refused with the reason.
     if (turn_mod.checkHooksFile(why_a, cfg.agents.hooks_file)) |msg| {
         why.* = msg;
@@ -6125,7 +5783,7 @@ fn fmtMax(buf: []u8, v: u64) []const u8 {
 
 /// RLIMIT_FSIZE for instance processes (a backstop between scans, not the
 /// enforcement itself). Root: soft = hard = storage_max, so the instance
-/// cannot raise it (the daemon raises it on reload with prlimit as root).
+/// cannot raise it.
 /// Rootless: soft only, hard stays the daemon's, since raising a hard limit
 /// needs CAP_SYS_RESOURCE.
 fn fsizeRlimit(a: std.mem.Allocator, limit: u64) ![]const isolation.Rlimit {
@@ -6146,19 +5804,6 @@ fn fsizeValues(limit: u64) linux.rlimit {
 fn reasonText(a: std.mem.Allocator, i: *const storage.Inst) []const u8 {
     if (i.reason == .scan_failed) return std.fmt.allocPrint(a, "scan failed: {s}", .{i.last_error}) catch "scan failed";
     return i.reason.text();
-}
-
-/// RLIMIT_FSIZE soft = `limit` (0 = unlimited) for every process in the cgroup
-/// `cg_fd` (best effort: a process may exit or refuse meanwhile).
-fn setFsizeAll(cg_fd: i32, limit: u64) void {
-    const Each = struct {
-        lim: linux.rlimit,
-        fn each(c: @This(), line: []const u8) void {
-            const pid = std.fmt.parseInt(linux.pid_t, line, 10) catch return;
-            _ = linux.prlimit(pid, .FSIZE, &c.lim, null);
-        }
-    };
-    cgroup.eachProcTree(cg_fd, Each{ .lim = fsizeValues(limit) }, Each.each);
 }
 
 /// The handle of a child just launched. Its descriptors move to the handle
@@ -6304,75 +5949,6 @@ test "a second daemon on the same data dir is refused by the store lock" {
     try std.testing.expectError(error.StoreUnavailable, Modules.init(gpa, std.testing.io, paths, .rootless, null, .{ .probe_rung = false, .use_cgroup = false }));
 }
 
-test "jf-judge: a reload that changes security.socket_group says it needs a restart" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const cfg_path = try std.fs.path.join(a, &.{ m.paths.config_dir, config.file_name });
-    try std.testing.expect(m.backend().reload(a) == .ok);
-    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[security]\nsocket_group = \"pelican\"\n" });
-    // f-reload: a restart-only setting is pending, never a clean success.
-    const r1 = m.backend().reload(a);
-    try std.testing.expectEqualStrings(protocol.code.apply_pending, r1.fail.code);
-    try std.testing.expect(std.mem.indexOf(u8, r1.fail.message, "security.socket_group: needs a daemon restart") != null);
-    try std.testing.expectEqualStrings("pelican", m.cfg.security.socket_group.?); // loaded all the same
-    // Still pending on a reload that changes nothing; status says so.
-    try std.testing.expectEqualStrings(protocol.code.apply_pending, m.backend().reload(a).fail.code);
-    const st = m.backend().status(a).ok;
-    var seen = false;
-    for (st.details) |d| seen = seen or std.mem.indexOf(u8, d, "pending: security.socket_group") != null;
-    try std.testing.expect(seen);
-    // Back to the startup value: nothing pending.
-    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "" });
-    try std.testing.expect(m.backend().reload(a) == .ok);
-}
-
-test "f-reload: without a cgroup tree a changed host cpu/pids fails the reload with the field named" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const cfg_path = try std.fs.path.join(a, &.{ m.paths.config_dir, config.file_name });
-    // Unrelated change: reloaded; the note names what this host never
-    // enforces (no cgroup tree, no bandwidth limiter).
-    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[hibernation]\nidle_timeout = \"10m\"\n" });
-    const r0 = m.backend().reload(a);
-    try std.testing.expect(std.mem.indexOf(u8, r0.ok, "host.cpu: this daemon runs without a cgroup tree") != null);
-    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[hibernation]\nidle_timeout = \"10m\"\n[host]\ncpu = 1.5\npids_max = 900\nmemory = \"5GiB\"\n" });
-    const r = m.backend().reload(a);
-    try std.testing.expectEqualStrings(protocol.code.not_applied, r.fail.code);
-    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "host.cpu: this daemon runs without a cgroup tree") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "host.pids_max:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "host.memory: this daemon runs without a cgroup tree") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "config reloaded") == null);
-    try std.testing.expectEqual(@as(f64, 1.5), m.cfg.host.cpu);
-    // drift.json in the run dir carries the same.
-    const dj = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(a, &.{ m.paths.run_dir, Modules.drift_file }), a, .limited(1 << 20));
-    try std.testing.expect(std.mem.indexOf(u8, dj, "\"key\":\"host.cpu\"") != null);
-}
-
-test "f-reload: a changed launch-time setting is pending while instances launched before it run" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const cfg_path = try std.fs.path.join(a, &.{ m.paths.config_dir, config.file_name });
-    try m.adopted.put(m.gpa, "web", null);
-    defer _ = m.adopted.remove("web");
-    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[security]\nnetwork = \"allow\"\n[instance]\ncpu_weight = 300\n" });
-    const r = m.backend().reload(a);
-    try std.testing.expectEqualStrings(protocol.code.apply_pending, r.fail.code);
-    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "security.network: applies to instances launched (spawn, resume) after the change; 1 running instance(s) keep the old value: web") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "instance.cpu_weight: applies to instances spawned after the change") != null);
-    // Once nothing launched before the change runs, it is live.
-    _ = m.adopted.remove("web");
-    try std.testing.expect(m.backend().reload(a) == .ok);
-}
-
 test "jf2-quota: a v0.1 instance on the shared sandbox uid is flagged for status and doctor" {
     if (linux.geteuid() != 0) return error.SkipZigTest;
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -6390,40 +5966,13 @@ test "jf2-quota: a v0.1 instance on the shared sandbox uid is flagged for status
     try std.testing.expectEqual(@as(u32, 998), m.legacySharedUid("old").?.uid);
     try std.testing.expect(m.legacySharedUid("new") == null);
     try std.testing.expect(m.legacySharedUid("none") == null);
-    m.syncDrift(a);
-    const dj = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(a, &.{ m.paths.run_dir, Modules.drift_file }), a, .limited(1 << 20));
-    try std.testing.expect(std.mem.indexOf(u8, dj, "\"kind\":\"notice\"") != null);
+    m.syncNotices(a);
+    const dj = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(a, &.{ m.paths.run_dir, Modules.notices_file }), a, .limited(1 << 20));
     try std.testing.expect(std.mem.indexOf(u8, dj, "instance old: legacy shared uid: respawn to move to the uid pool") != null);
     try std.testing.expect(std.mem.indexOf(u8, dj, "instance new") == null);
-    // A reload is not held up by it.
-    try std.testing.expect(reload_mod.outcome(&.{.{ .key = "k", .reason = "r", .kind = .notice }}) == .ok);
 }
 
-test "jf2-quota: drift compares the launch-time value with the current one (deny -> allow -> host -> deny clears it)" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const cfg_path = try std.fs.path.join(a, &.{ m.paths.config_dir, config.file_name });
-    // "web" was re-adopted (runs with the startup value, deny); "job" was
-    // launched by this daemon under deny too.
-    try m.adopted.put(m.gpa, "web", null);
-    defer _ = m.adopted.remove("web");
-    for ([_][]const u8{ "allow", "host" }) |net| {
-        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = try std.fmt.allocPrint(a, "[security]\nnetwork = \"{s}\"\n", .{net}) });
-        const r = m.backend().reload(a);
-        try std.testing.expectEqualStrings(protocol.code.apply_pending, r.fail.code);
-        try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "keep the old value: web") != null);
-    }
-    // Back to deny: what "web" runs with is current again; no drift.
-    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[security]\nnetwork = \"deny\"\n" });
-    const r = m.backend().reload(a);
-    try std.testing.expect(r == .ok);
-    for (try m.computeDrift(a)) |it| try std.testing.expect(!std.mem.eql(u8, it.key, "security.network"));
-}
-
-test "a removed setting stops the daemon starting and fails a reload, keeping the running config" {
+test "a removed setting stops the daemon starting" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -6433,45 +5982,6 @@ test "a removed setting stops the daemon starting and fails a reload, keeping th
         dropTestModules(m);
         return error.TestUnexpectedResult;
     } else |_| {}
-    const m = try testModules(a, "[instance]\npids_max = 64\n", s);
-    defer dropTestModules(m);
-    const path = try std.fs.path.join(a, &.{ m.paths.config_dir, config.file_name });
-    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = bad });
-    const r = m.backend().reload(a);
-    try std.testing.expect(r == .fail);
-    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "instance.profile") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "old config kept") != null);
-    try std.testing.expectEqual(@as(u32, 64), m.cfg.instance.pids_max);
-    try std.testing.expect(m.cfg.security.network == .deny);
-}
-
-test "jf-judge B1: a big invalid config fails a reload with its line, after the parse arena is gone" {
-    const gpa = std.testing.allocator;
-    var ar = std.heap.ArenaAllocator.init(gpa);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const root = try tmpRoot(a);
-    defer std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
-    const paths = try testPaths(a, root);
-    const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(std.testing.io, paths.config_dir);
-    const cfg_path = try std.fs.path.join(a, &.{ paths.config_dir, config.file_name });
-    try cwd.writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[host]\n" });
-    const m = try Modules.init(gpa, std.testing.io, paths, .rootless, null, .{ .probe_rung = false, .use_cgroup = false });
-    defer m.deinit();
-    // ~9 KB of comments, then a bad value: the diag lands in a large
-    // arena block that the old code read after freeing it.
-    var big: std.ArrayList(u8) = .empty;
-    for (0..300) |_| try big.appendSlice(a, "# padding padding padding padding\n");
-    try big.appendSlice(a, "[host]\nmemory = \"lots\"\n");
-    try cwd.writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = big.items });
-    for (0..2) |_| {
-        const r = m.backend().reload(a);
-        try std.testing.expect(r == .fail);
-        try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "old config kept") != null);
-        try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "line 302") != null);
-        try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "memory") != null);
-    }
 }
 
 pub fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {
@@ -6597,6 +6107,35 @@ test "jf2-chaos2: a completed spawn has no marker; an interrupted one is rolled 
     try std.testing.expect(std.mem.indexOf(u8, b.turnCheck(a, "ok1").?.err.?.message, msg) != null);
     try std.testing.expect(b.lifecycle(a, "ok1", .destroy) == .ok);
     try std.testing.expect(!m.broken.contains("ok1"));
+}
+
+test "round2-services: an unfinished old restore refuses the start and stays as it was" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = std.testing.io;
+    const settings: Settings = .{ .probe_rung = false, .use_cgroup = false };
+    var m = try testModules(a, "", settings);
+    const paths = m.paths;
+    defer std.Io.Dir.cwd().deleteTree(io, std.fs.path.dirname(paths.data_dir).?) catch {};
+    try m.birthPeck(a, makeMeta("peck-a", "host", 64 << 20, 100).?, &.{}, 4242, "0011223344556677");
+    const files = [_]struct { p: []const u8, d: []const u8 }{
+        .{ .p = "checkpoints/.restore/marker.json", .d = "{\"pelican_restore\":1}\n" },
+        .{ .p = "checkpoints/.restore/new-workspace/f", .d = "restored" },
+        .{ .p = "workspace/f", .d = "live" },
+    };
+    {
+        var d = try m.st.openInstance("peck-a");
+        defer d.close(io);
+        try d.createDirPath(io, "checkpoints/.restore/new-workspace");
+        for (files) |f| try d.writeFile(io, .{ .sub_path = f.p, .data = f.d });
+    }
+    m.deinit();
+    try std.testing.expectError(error.OldCheckpoints, Modules.init(std.testing.allocator, io, paths, .rootless, null, settings));
+    for (files) |f| {
+        const path = try std.fs.path.join(a, &.{ paths.data_dir, "instances/peck-a", f.p });
+        try std.testing.expectEqualStrings(f.d, try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024)));
+    }
 }
 
 test "speed birth: a plain peck reopens with its launch identity and no initial checkpoint; an interrupted birth is rolled back" {
@@ -6842,7 +6381,7 @@ test "i2: a stop that cannot be verified keeps the process tracked and charged" 
     const pa = try m.gpa.create(std.heap.ArenaAllocator);
     pa.* = .init(m.gpa);
     const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
-    try m.procs.put(m.gpa, try (try m.instAlloc("s")).dupe(u8, "s"), .{ .child = child, .arena = pa, .launch_h = reload_mod.launchHashes(&m.cfg) });
+    try m.procs.put(m.gpa, try (try m.instAlloc("s")).dupe(u8, "s"), .{ .child = child, .arena = pa });
     m.fail_kill = true;
     try std.testing.expect(b.lifecycle(a, "s", .hibernate) == .fail);
     try std.testing.expect(m.procs.contains("s"));
@@ -7818,7 +7357,7 @@ test "i2: a busy instance is marked active by its CPU, not only by API calls" {
     const pa = try m.gpa.create(std.heap.ArenaAllocator);
     pa.* = .init(m.gpa);
     const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
-    try m.procs.put(m.gpa, try (try m.instAlloc("cpu")).dupe(u8, "cpu"), .{ .child = child, .arena = pa, .launch_h = reload_mod.launchHashes(&m.cfg) });
+    try m.procs.put(m.gpa, try (try m.instAlloc("cpu")).dupe(u8, "cpu"), .{ .child = child, .arena = pa });
     defer _ = m.stopProc("cpu");
     const meta = try m.st.get("cpu");
     meta.last_active_ms = 0;
@@ -7872,33 +7411,6 @@ test "jf2-root2: runtime.data_dir moves the data dir only without flag/env; stra
     // --data-dir / PELICAN_DATA_DIR win over the config.
     p.data_dir_from_default = false;
     try std.testing.expect(pickDataDir(io, p, new) == .keep);
-}
-
-test "jf2-root2: a limit raised by reload clears the storage verdict at once, a cut sets it" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "[instance]\nstorage_max = \"64MiB\"\n", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const used: u64 = 70 << 20;
-    _ = try m.stor.record("q1", used, 10, m.storageLimits(), 1000);
-    const msg = m.storageRefusal(a, "q1", "exec").?;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "`pelican write q1 <path> < /dev/null`") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "pelican config reload") != null);
-    // What a reload to 512MiB does (storageReload), no rescan in between.
-    m.cfg.instance.storage_max = 512 << 20;
-    _ = m.storageReload(a);
-    try std.testing.expect(m.storageRefusal(a, "q1", "exec") == null);
-    try std.testing.expect(!m.stor.get("q1").?.exceeded);
-    m.cfg.instance.storage_max = 32 << 20;
-    _ = m.storageReload(a);
-    try std.testing.expect(m.storageRefusal(a, "q1", "exec") != null);
-    // A failed scan's verdict is not overruled by a limit change.
-    const i = m.stor.get("q1").?;
-    _ = storage.scanFailed(i, error.TooDeep, 3);
-    m.cfg.instance.storage_max = 512 << 20;
-    _ = m.storageReload(a);
-    try std.testing.expect(m.stor.get("q1").?.exceeded);
 }
 
 test "jf2-root2: the daemon opens runtime.data_dir from the config and status shows it" {

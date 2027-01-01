@@ -396,11 +396,6 @@ test "validation rules" {
     try f.bad("[instance]\nstorage_max = \"100GiB\"\n", 2, "exceeds host.storage");
     try f.bad("[hibernation]\nidle_timeout = \"0s\"\n", 2, "idle_timeout must be greater");
     // c4-top r1: per-instance series over HTTP need a token.
-    try f.bad("[metrics]\nlisten = \"127.0.0.1:9464\"\nper_instance = true\n", 3, "set metrics.token_file");
-    try f.bad("[metrics]\ntoken_file = \"rel/tok\"\n", 2, "absolute path");
-    try f.bad("[metrics]\nlisten = \"127.0.0.1:9_464\"\n", 2, "numeric host:port");
-    _ = try f.ok("[metrics]\nlisten = \"127.0.0.1:9464\"\nper_instance = true\ntoken_file = \"/etc/pelican/metrics.token\"\n");
-    _ = try f.ok("[metrics]\nper_instance = true\nhost_totals_for_owners = false\n");
     // Disabled hibernation may have a zero timeout.
     _ = try f.ok("[hibernation]\nenabled = false\nidle_timeout = \"0ms\"\n");
 }
@@ -1133,38 +1128,4 @@ test "a host-mode named network is refused without mentioning removed profiles" 
     try t.expectError(error.InvalidConfig, c.parseDiag(ar.allocator(), "[networks.lan]\nmode = \"host\"\n", &d));
     try t.expect(std.mem.indexOf(u8, d.msg, "spawn may not reach the host") != null);
     try t.expect(std.mem.indexOf(u8, d.msg, "profile") == null);
-}
-
-test "c4-gc: [gc] defaults, parse, validation, round trip" {
-    var f = Fx.init();
-    defer f.deinit();
-    const d: c.Config = .{};
-    try t.expect(d.gc.enabled);
-    try t.expectEqual(@as(u32, 30), d.gc.transcript_keep_days);
-    try t.expectEqual(@as(u64, 256 * MiB), d.gc.transcript_max_bytes_per_instance);
-    try t.expectEqual(@as(u32, 7), d.gc.closed_session_keep_days);
-    try t.expectEqual(@as(u64, 3_600_000), d.gc.interval_ms);
-    const cfg = try f.ok(
-        \\[gc]
-        \\enabled = false
-        \\transcript_keep_days = 3
-        \\transcript_max_bytes_per_instance = "64MiB"
-        \\closed_session_keep_days = 1
-        \\interval = "5m"
-        \\
-    );
-    try t.expect(!cfg.gc.enabled);
-    try t.expectEqual(@as(u32, 3), cfg.gc.transcript_keep_days);
-    try t.expectEqual(@as(u64, 64 * MiB), cfg.gc.transcript_max_bytes_per_instance);
-    try t.expectEqual(@as(u32, 1), cfg.gc.closed_session_keep_days);
-    try t.expectEqual(@as(u64, 300_000), cfg.gc.interval_ms);
-    try t.expect(c.diff(&d, &cfg).gc);
-    var aw: std.Io.Writer.Allocating = .init(f.a());
-    try c.writeToml(&cfg, &aw.writer);
-    const again = try f.ok(aw.written());
-    try t.expect(!c.diff(&cfg, &again).any());
-    try f.bad("[gc]\ninterval = \"500ms\"\n", 2, "gc.interval must be at least 1s");
-    try f.bad("[gc]\ntranscript_keep_days = -1\n", 2, "transcript_keep_days");
-    _ = try f.ok("[gc]\ncompress = true\n");
-    try t.expectEqual(@as(usize, 1), f.d.warnings.len);
 }

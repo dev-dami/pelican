@@ -9,7 +9,6 @@ const cli_version = @import("../cli/root.zig").version;
 const help = @import("../cli/root.zig").help;
 const cfg_units = @import("../config/root.zig").units;
 
-pub const top = @import("top.zig");
 pub const term = @import("term.zig");
 
 pub const Client = struct {
@@ -446,7 +445,7 @@ pub fn explainNoDaemon(ctx: anytype, a: std.mem.Allocator, own: []const u8, deni
         const ge = groupEntry(a, ctx.io, gid, user);
         const gname = if (ge.name.len > 0) ge.name else std.fmt.allocPrint(a, "{d}", .{gid}) catch "?";
         switch (groupStanding(gid, linux.getegid(), groups, ge.listed)) {
-            .in_session => try ctx.err.print(" You are in group '{s}', so the socket's mode refuses the group: set security.socket_group = \"{s}\" and restart the daemon (a reload does not change the socket).\n", .{ gname, gname }),
+            .in_session => try ctx.err.print(" You are in group '{s}', so the socket's mode refuses the group: set security.socket_group = \"{s}\" and restart the daemon.\n", .{ gname, gname }),
             .listed_not_in_session => try ctx.err.print(" You were added to group '{s}' after this login: log out and back in (or run `newgrp {s}`).\n", .{ gname, gname }),
             .not_member => try ctx.err.print(" You are not in group '{s}': run as root, or have an admin run `usermod -aG {s} {s}` and log in again.\n", .{ gname, gname, if (user.len > 0) user else "<user>" }),
         }
@@ -571,7 +570,6 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
         .upload_begin => .{ .valued = &.{"resume"} },
         .proc_start => .{ .valued = &.{ "restart", "cwd", "env", "rows", "cols" }, .booleans = &.{"tty"} },
         .proc_list, .session_list => .{ .booleans = &.{"json"} },
-        .gc => .{ .booleans = &.{ "dry-run", "json" } },
         .proc_attach => .{ .valued = &.{"since"} },
         .proc_input => .{ .booleans = &.{"eof"} },
         .proc_signal => .{ .valued = &.{"signal"} },
@@ -581,8 +579,6 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
         .emit => .{},
         .await => .{ .valued = &.{ "timeout", "count", "until" }, .booleans = &.{"json"} },
         .list, .status => .{ .booleans = &.{"json"} },
-        .checkpoint => .{ .booleans = &.{"json"} },
-        .fork => .{ .valued = &.{"from"} },
         .port_forward => .{ .valued = &.{"auth"}, .booleans = &.{ "private", "json" } },
         .port_close => .{},
         .port_list => .{ .booleans = &.{"json"} },
@@ -697,12 +693,6 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             const p = try parseFor(a, method, args);
             if (p.pos.items.len != 1) return error.BadArgs;
             try o.str(a, "instance", p.pos.items[0]);
-        },
-        .gc => {
-            const p = try parseFor(a, method, args);
-            if (p.pos.items.len > 1) return error.BadArgs;
-            if (p.pos.items.len == 1) try o.str(a, "instance", p.pos.items[0]);
-            if (p.get("dry-run") != null) try o.boolean(a, "dry_run", true);
         },
         .proc_attach => {
             const p = try parseFor(a, method, args);
@@ -832,45 +822,6 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.pos.items.len != 1) return error.BadArgs;
             try o.str(a, "name", p.pos.items[0]);
         },
-        // checkpoint create <name> [<ck>] | checkpoint list|ls <name> |
-        // checkpoint rm <name> <ck> | checkpoint <name> [<ck>] (the short
-        // form creates). The short form takes any instance name; for an
-        // instance named list, ls, rm or create, use
-        // `checkpoint create <name> [<ck>]`.
-        .checkpoint => {
-            const p = try parseFor(a, method, args);
-            const pos = p.pos.items;
-            if (pos.len >= 1 and std.mem.eql(u8, pos[0], "create")) {
-                if (pos.len < 2 or pos.len > 3) return error.BadArgs;
-                try o.str(a, "op", "create");
-                try o.str(a, "name", pos[1]);
-                if (pos.len == 3) try o.str(a, "checkpoint", pos[2]);
-            } else if (pos.len == 2 and (std.mem.eql(u8, pos[0], "list") or std.mem.eql(u8, pos[0], "ls"))) {
-                try o.str(a, "op", "list");
-                try o.str(a, "name", pos[1]);
-            } else if (pos.len == 3 and std.mem.eql(u8, pos[0], "rm")) {
-                try o.str(a, "op", "rm");
-                try o.str(a, "name", pos[1]);
-                try o.str(a, "checkpoint", pos[2]);
-            } else if (pos.len == 1 or pos.len == 2) {
-                try o.str(a, "op", "create");
-                try o.str(a, "name", pos[0]);
-                if (pos.len == 2) try o.str(a, "checkpoint", pos[1]);
-            } else return error.BadArgs;
-        },
-        .restore => {
-            const p = try parseFor(a, method, args);
-            if (p.pos.items.len != 2) return error.BadArgs;
-            try o.str(a, "name", p.pos.items[0]);
-            try o.str(a, "checkpoint", p.pos.items[1]);
-        },
-        .fork => {
-            const p = try parseFor(a, method, args);
-            if (p.pos.items.len != 2) return error.BadArgs;
-            try o.str(a, "name", p.pos.items[0]);
-            try o.str(a, "new", p.pos.items[1]);
-            if (p.get("from")) |v| try o.str(a, "checkpoint", v);
-        },
         .list => {
             const p = try parseFor(a, method, args);
             if (p.pos.items.len != 0) return error.BadArgs;
@@ -884,7 +835,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.pos.items.len == 1) try o.str(a, "name", p.pos.items[0]) else if (p.rest.len == 1) try o.str(a, "name", p.rest[0]) else return null;
             return o.value();
         },
-        .config_reload, .ping, .shutdown, .hello, .metrics, .proc_resize => {
+        .ping, .shutdown, .hello, .proc_resize => {
             if (args.len != 0) return error.BadArgs;
             return null;
         },
@@ -897,7 +848,6 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
 /// The CLI words of a method (`proc.list` is `proc ls`).
 pub fn cliName(method: protocol.Method) []const u8 {
     return switch (method) {
-        .config_reload => "config reload",
         .proc_start => "proc start",
         .proc_list => "proc ls",
         .proc_attach => "proc attach",
@@ -916,7 +866,6 @@ pub fn cliName(method: protocol.Method) []const u8 {
 /// error and `pelican help <cmd>` print the same text.
 fn usageFor(method: protocol.Method) []const u8 {
     const name: []const u8 = switch (method) {
-        .config_reload => "config reload",
         .shutdown => "daemon",
         .ping, .hello => "help",
         else => cliName(method),
@@ -1067,10 +1016,6 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         const ns = protocol.getU64(row, "sessions") orelse 0;
         if (np > 0 or ns > 1 or protocol.getBool(row, "anchor") != null)
             try w.print("env:     {d} process(es){s}, {d} session(s) (pelican proc ls / session ls {s})\n", .{ np, if (protocol.getBool(row, "anchor") orelse false) " + namespace anchor" else "", ns, protocol.getStr(row, "name") orelse "?" });
-    }
-    if (protocol.getU64(row, "checkpoints")) |n| {
-        var b7: [32]u8 = undefined;
-        try w.print("checkpoints: {d} ({s}; pelican checkpoint list {s})\n", .{ n, fmtBytes(&b7, protocol.getU64(row, "checkpoint_bytes") orelse 0), protocol.getStr(row, "name") orelse "?" });
     }
     if (protocol.getStr(row, "agent")) |ag| {
         const u = protocol.getField(row, "agent_usage");
@@ -1576,31 +1521,6 @@ fn onStream(p: ?*anyopaque, m: protocol.Message) void {
 }
 
 /// Entry for every CLI primitive routed through the daemon.
-/// After `config set` wrote `args[0]`: reload a running daemon (its
-/// outcome and exit code) when that is the file the daemon reads (status
-/// `config_path`). Exit 1 when it reads another file (not reloaded); 0
-/// with a note when no daemon runs.
-pub fn reloadAfterSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
-    const written = if (args.len > 0) args[0] else "";
-    const socks = try socketCandidates(ctx.arena, ctx.env);
-    for (socks) |s| {
-        var c = Client.connectWith(ctx.io, s, null) catch |e| switch (e) {
-            error.DaemonNotRunning => continue,
-            else => return cmd(ctx, .config_reload, &.{}), // let `cmd` explain it
-        };
-        defer c.close();
-        const resp = c.call(ctx.arena, .status, null) catch return cmd(ctx, .config_reload, &.{});
-        const daemon_path = if (resp.result) |r| protocol.getStr(r, "config_path") orelse "" else "";
-        if (daemon_path.len > 0 and !samePath(ctx.arena, daemon_path, written)) {
-            try ctx.err.print("pelican: config set: saved {s}, but the daemon reads {s}: not reloaded\n", .{ written, daemon_path });
-            return 1;
-        }
-        return cmd(ctx, .config_reload, &.{});
-    }
-    try ctx.err.writeAll("pelican: config set: saved; the daemon is not running, so the new config applies when it starts\n");
-    return 0;
-}
-
 /// Same file: equal strings, or equal after resolving both.
 fn samePath(a: std.mem.Allocator, x: []const u8, y: []const u8) bool {
     if (std.mem.eql(u8, x, y)) return true;
@@ -1858,8 +1778,6 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         try ctx.err.print("pelican {s}: {s} ({s})\n", .{ cmd_name, try humanizeBytes(a, e.message), e.code });
         if (std.mem.eql(u8, e.code, protocol.code.not_implemented)) return 2;
         if (method == .turn and std.mem.eql(u8, e.code, protocol.code.timeout)) return exit_timeout;
-        // A reload whose settings are pending (nothing failed): 3.
-        if (std.mem.eql(u8, e.code, protocol.code.apply_pending)) return 3;
         return 1;
     }
     const r = resp.result orelse std.json.Value.null;
@@ -1992,27 +1910,6 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 try ctx.out.print("wrote {s} ({d} bytes)\n", .{ file, data.len });
             }
         },
-        .checkpoint => if (json_out) try writeJson(ctx.out, r) else if (protocol.getField(r, "checkpoints")) |cks| {
-            var b1: [32]u8 = undefined;
-            var b2: [32]u8 = undefined;
-            const items = if (cks == .array) cks.array.items else &.{};
-            if (items.len == 0) try ctx.out.print("{s}: no checkpoints\n", .{protocol.getStr(r, "name") orelse "?"});
-            if (items.len > 0) try ctx.out.print("{s:<24} {s:>10} {s:>10}  {s}\n", .{ "CHECKPOINT", "BYTES", "CREATED", "SESSION" });
-            for (items) |it| {
-                const at: i64 = if (protocol.getField(it, "created_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
-                try ctx.out.print("{s:<24} {s:>10} {s:>10}  {s}\n", .{ protocol.getStr(it, "checkpoint") orelse "?", fmtBytes(&b1, protocol.getU64(it, "bytes") orelse 0), fmtAgo(&b2, at, wallMs()), protocol.getStr(it, "session") orelse "-" });
-            }
-        } else {
-            var b1: [32]u8 = undefined;
-            try ctx.out.print("{s} {s}", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
-            if (protocol.getU64(r, "bytes")) |n| try ctx.out.print(" ({s})", .{fmtBytes(&b1, n)});
-            try ctx.out.writeAll("\n");
-        },
-        .restore => try ctx.out.print("{s} restored to {s}; {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "checkpoint") orelse "?", protocol.getStr(r, "state") orelse "?" }),
-        .fork => {
-            try ctx.out.print("{s} forked from {s}{s}{s}; {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "from") orelse "?", if (protocol.getStr(r, "checkpoint") != null) " checkpoint " else "", protocol.getStr(r, "checkpoint") orelse "", protocol.getStr(r, "state") orelse "?" });
-            if (protocol.getStr(r, "session_fork")) |sf| try ctx.err.print("pelican fork: its next turn forks the copied session ({s}): a new session id\n", .{sf});
-        },
         .hibernate, .@"resume", .destroy => {
             try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
             if (method == .@"resume") if (protocol.getBool(r, "has_program")) |hp| if (!hp) {
@@ -2044,30 +1941,6 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         },
         .proc_input => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
         .proc_signal, .session_close => {},
-        .gc => if (json_out) try writeJson(ctx.out, r) else {
-            const dry = protocol.getBool(r, "dry_run") orelse false;
-            const items = if (protocol.getField(r, "instances")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
-            for (items) |row| {
-                const inst = protocol.getStr(row, "instance") orelse "?";
-                if (protocol.getStr(row, "skipped")) |why| {
-                    try ctx.out.print("{s}: skipped ({s})\n", .{ inst, why });
-                    continue;
-                }
-                const nf = protocol.getU64(row, "files") orelse 0;
-                try ctx.out.print("{s}: {s} {d} file(s), {d} bytes ({d} transcript(s) seen, {d} live kept)\n", .{ inst, if (dry) "would remove" else "removed", nf, protocol.getU64(row, "bytes") orelse 0, protocol.getU64(row, "seen") orelse 0, protocol.getU64(row, "live") orelse 0 });
-                var listed: u64 = 0;
-                if (protocol.getField(row, "removed")) |rv| if (rv == .array) for (rv.array.items) |x| {
-                    listed += 1;
-                    try ctx.out.print("  {s} {s} ({d} bytes; {s})\n", .{ if (dry) "would remove" else "removed", protocol.getStr(x, "path") orelse "?", protocol.getU64(x, "bytes") orelse 0, protocol.getStr(x, "reason") orelse "?" });
-                };
-                if (nf > listed) try ctx.out.print("  ... and {d} more\n", .{nf - listed});
-                if (protocol.getBool(row, "truncated") orelse false)
-                    try ctx.err.print("pelican gc: {s}: very large session tree; only part was read (the byte cap was not applied)\n", .{inst});
-                if (protocol.getU64(row, "failed")) |nfail| if (nfail > 0)
-                    try ctx.err.print("pelican gc: {s}: {d} file(s) could not be removed (changed or in use); run it again\n", .{ inst, nfail });
-            }
-            try ctx.out.print("{s} {d} file(s), {d} bytes {s}\n", .{ if (dry) "dry run: would remove" else "removed", protocol.getU64(r, "files") orelse 0, protocol.getU64(r, "bytes") orelse 0, if (dry) "(nothing was deleted)" else "freed" });
-        },
         .session_open => try ctx.out.print("{s}/{s} open\n", .{ protocol.getStr(r, "instance") orelse "?", protocol.getStr(r, "session") orelse "?" }),
         .session_list => if (json_out) try writeJson(ctx.out, r) else {
             const items = if (protocol.getField(r, "sessions")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
@@ -2094,10 +1967,6 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 if (!ok) try ctx.err.print("pelican turn: the agent reported an error: {s}\n", .{protocol.getStr(r, "message") orelse "?"});
             }
             return if (ok) 0 else 1;
-        },
-        .config_reload => {
-            try ctx.out.writeAll("config reloaded\n");
-            if (protocol.getStr(r, "note")) |n| try ctx.err.print("pelican config reload: note: {s}\n", .{n});
         },
         else => try writeJson(ctx.out, r),
     }
@@ -2140,20 +2009,6 @@ test "paramsFromArgs: exec, emit, await, read, list" {
     try testing.expectEqual(@as(u64, 4), protocol.getU64(rd, "offset").?);
     try testing.expect((try paramsFromArgs(a, .list, &.{"--json"})) == null);
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .list, &.{"x"}));
-    try testing.expectError(error.BadArgs, paramsFromArgs(a, .config_reload, &.{"x"}));
-    // d5-fork: checkpoint forms; an instance named "list" via `create`.
-    const cl = (try paramsFromArgs(a, .checkpoint, &.{ "ls", "web" })).?;
-    try testing.expectEqualStrings("list", protocol.getStr(cl, "op").?);
-    const cc = (try paramsFromArgs(a, .checkpoint, &.{ "create", "list", "c9" })).?;
-    try testing.expectEqualStrings("create", protocol.getStr(cc, "op").?);
-    try testing.expectEqualStrings("list", protocol.getStr(cc, "name").?);
-    try testing.expectEqualStrings("c9", protocol.getStr(cc, "checkpoint").?);
-    const cs = (try paramsFromArgs(a, .checkpoint, &.{ "web", "before" })).?;
-    try testing.expectEqualStrings("web", protocol.getStr(cs, "name").?);
-    try testing.expectEqualStrings("create", protocol.getStr(cs, "op").?);
-    const c1 = (try paramsFromArgs(a, .checkpoint, &.{"list"})).?;
-    try testing.expectEqualStrings("list", protocol.getStr(c1, "name").?);
-    try testing.expectError(error.BadArgs, paramsFromArgs(a, .checkpoint, &.{"create"}));
 }
 
 test "size and duration parsing" {
@@ -2499,26 +2354,20 @@ test "dx-limits CLI: upload, attach, exec --detach/--name/--wake, turn --prompt-
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .turn, &.{"c1"}));
 }
 
-test "round 1: --profile, --lifecycle, --deadline and checkpoint export/import are refused" {
+test "round 1: --profile, --lifecycle, --deadline are refused" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .spawn, &.{ "p1", "--profile", "small" }));
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .spawn, &.{ "p1", "--lifecycle", "persistent" }));
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .turn, &.{ "c1", "hi", "--deadline", "5m" }));
-    try testing.expectError(error.BadArgs, paramsFromArgs(a, .checkpoint, &.{ "export", "web", "c1" }));
-    try testing.expectError(error.BadArgs, paramsFromArgs(a, .checkpoint, &.{ "import", "web", "c1" }));
-    // The short form still creates.
-    const short = (try paramsFromArgs(a, .checkpoint, &.{ "web", "before" })).?;
-    try testing.expectEqualStrings("create", protocol.getStr(short, "op").?);
-    try testing.expectEqualStrings("before", protocol.getStr(short, "checkpoint").?);
 }
 
 test "every help usage line names exactly the flags the parser takes" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const methods = [_]protocol.Method{ .upload_begin, .proc_attach, .spawn, .exec, .turn, .read, .write, .emit, .await, .checkpoint, .restore, .fork, .hibernate, .@"resume", .destroy, .list, .status, .config_reload, .gc };
+    const methods = [_]protocol.Method{ .upload_begin, .proc_attach, .spawn, .exec, .turn, .read, .write, .emit, .await, .hibernate, .@"resume", .destroy, .list, .status };
     for (methods) |m| {
         const usage = usageFor(m);
         const spec = flagSpec(m);

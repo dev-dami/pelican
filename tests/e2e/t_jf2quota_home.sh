@@ -143,7 +143,7 @@ grep -Eq 'turn stopped: instance over its storage limit \([0-9.]+MiB of 64MiB\)'
   || { notok "soft: stopped turn message"; diag "$(tail -3 "$work/s1.t1.out")"; }
 out="$(P turn s1 "again" 2>&1)"; rc=$?
 [[ $rc -ne 0 ]] && grep -q 'storage limit' <<<"$out" && ok "soft: the next turn is refused with the storage reason" || { notok "soft: next turn refused"; diag "rc=$rc $out"; }
-grep -qF 'pelican write s1 --home <path> < /dev/null' <<<"$out" && grep -q 'config reload' <<<"$out" \
+grep -qF 'pelican write s1 --home <path> < /dev/null' <<<"$out" && grep -q 'restart the daemon' <<<"$out" \
   && ok "soft: the agent refusal lists write --home and raising the limit" || { notok "soft: agent ways out"; diag "$out"; }
 # The way out it names: empty the turn's files in the agent home.
 P await instance.storage_ok --timeout 40s >"$work/so.out" 2>&1 & ap=$!; sleep 0.3

@@ -264,9 +264,6 @@ qs=(
   'pelican turn helper "list the files and write a short README"'
   'pelican turn helper "now add a build section"'
   'pelican hibernate helper'
-  'pelican checkpoint helper before'
-  'pelican restore helper before'
-  'pelican fork helper helper-b'
 )
 check "agents quickstart list loaded (${#qs[@]} commands)" test "${#qs[@]}" -ge 5 || diag "$(printf '%s\n' "${qs[@]}")"
 pelican image rm agent >/dev/null 2>&1   # the quickstart builds it

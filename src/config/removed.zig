@@ -24,6 +24,8 @@ const settings = [_]Setting{
     .{ .path = "lifecycle", .table = true, .advice = "lifecycle policies were removed; delete the table (idle time is [hibernation] idle_timeout)" },
     .{ .path = "scheduler.policy", .same = &.{"fair-share"}, .advice = "fair-share is the only scheduling policy left; delete the line" },
     .{ .path = "scheduler.reserved", .table = true, .advice = "reservations were removed, so no memory is guaranteed to anyone; delete the table" },
+    .{ .path = "gc", .table = true, .advice = "transcript GC was removed, so no transcript is deleted for you and they count against instance.storage_max; delete the table" },
+    .{ .path = "metrics", .table = true, .advice = "the metrics endpoint was removed, so nothing serves it; delete the table" },
 };
 
 const Param = struct { method: protocol.Method, key: []const u8, advice: []const u8 };
@@ -51,7 +53,7 @@ pub fn inDoc(doc: toml.Doc) ?Found {
         }
         // A table header alone (no keys) still names a definition.
         if (s.table) for (doc.tables) |t| {
-            if (under(t.path, s.path)) return .{ .path = t.path, .line = t.line, .col = 1, .advice = s.advice };
+            if (std.mem.eql(u8, t.path, s.path) or under(t.path, s.path)) return .{ .path = t.path, .line = t.line, .col = 1, .advice = s.advice };
         };
     }
     return null;
@@ -78,6 +80,9 @@ test "removed settings are refused by name; today's values and other unknown key
         .{ "[isolation]\nbackend = \"extension:fc-vm\"\n", "isolation.backend" },
         .{ "isolation.backend = \"vm\"\n", "isolation.backend" },
         .{ "[instance]\nprofile = \"restricted\"\n", "instance.profile" },
+        .{ "[gc]\nenabled = false\n", "gc.enabled" },
+        .{ "[gc]\n", "gc" },
+        .{ "[metrics]\n", "metrics" },
         .{ "instance.profile = \"restricted\"\n", "instance.profile" },
         .{ "instance = { profile = \"restricted\" }\n", "instance.profile" },
         .{ "[instance]\nlifecycle = \"manual\"\n", "instance.lifecycle" },

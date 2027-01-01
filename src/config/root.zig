@@ -1,6 +1,5 @@
 //! config: pelican.toml schema (ARCHITECTURE.md §2 and §5), loading, and the
-//! `config get` / `config set` / `config init` commands. `config reload` is a
-//! daemon request; the daemon uses `diff` to see which sections changed.
+//! `config get` / `config set` / `config init` commands.
 //! After parsing: sizes are bytes, rates are bits/s, durations are
 //! milliseconds (field names end in `_ms`; the TOML key drops the suffix).
 //! File: root /etc/pelican/pelican.toml, rootless
@@ -12,7 +11,6 @@ const exit = @import("../ctx.zig").exit;
 const platform = @import("../platform/root.zig");
 pub const toml = @import("toml.zig");
 pub const units = @import("units.zig");
-pub const listen = @import("listen.zig");
 /// dx-net: [networks.<name>], [instance.network], [instance.ports], [network].
 pub const net = @import("net.zig");
 pub const edit = @import("edit.zig");
@@ -125,26 +123,6 @@ pub const Scheduler = struct {
 };
 
 pub const Compression = enum { none, lz4 };
-
-/// `[gc]` (card c4-gc): disk GC of agent CLI session transcripts. All
-/// values are operator ceilings, read live (a reload applies at the next
-/// run). Only transcripts the CLI would resume from are ever removed, and
-/// only whole (never compressed); a live session's current one never.
-pub const Gc = struct {
-    /// false: no periodic run (`pelican gc` still works).
-    enabled: bool = true,
-    /// Transcripts of no live session older than this go (0 = keep none
-    /// beyond the closed-session rule and the byte cap).
-    transcript_keep_days: u32 = 30,
-    /// Per instance: transcripts together above this lose their oldest
-    /// non-live files first (0 = no cap).
-    transcript_max_bytes_per_instance: u64 = 256 * 1024 * 1024,
-    /// Transcripts of a closed session go after this many days.
-    closed_session_keep_days: u32 = 7,
-    /// How often the periodic run starts (it works through the instances
-    /// a few per governor tick).
-    interval_ms: u64 = 60 * 60_000,
-};
 
 pub const Hibernation = struct {
     enabled: bool = true,
@@ -291,25 +269,6 @@ pub const Governor = struct {
     no_park: []const []const u8 = &.{},
 };
 
-/// `[metrics]` (card c4-top): the optional Prometheus text endpoint.
-pub const Metrics = struct {
-    /// "host:port" (numeric); "" = off. Loopback unless explicitly set
-    /// otherwise (`pelican doctor` warns). Read at daemon start.
-    listen: []const u8 = "",
-    /// Add instance/owner labelled series (one per instance each). On the
-    /// HTTP endpoint only with `token_file` (refused at validation without
-    /// one); `pelican metrics` over the socket shows a caller its own.
-    per_instance: bool = false,
-    /// Absolute path of a file holding the bearer token the endpoint
-    /// requires (0600, owned by the daemon user); "" = no token. Read at
-    /// daemon start.
-    token_file: []const u8 = "",
-    /// false: non-admin callers of `metrics` / `pelican top` get only their
-    /// own instances' totals, not the host-wide ones (other owners'
-    /// instance counts, turn counters, queue waits, pool memory).
-    host_totals_for_owners: bool = true,
-};
-
 /// One `[agents.<name>]` table (card dx-harness, ADR 0002 §2): a harness
 /// adapter. Strings are checked by `problem` (agents/adapter.zig parses
 /// them at turn time). On `claude` / `codex` only `command` is allowed
@@ -336,8 +295,7 @@ pub const AgentAdapter = struct {
 /// `[limits]` (card dx-limits, ADR 0002 §7): protocol limits as operator
 /// ceilings. Each v0.2 constant is the default of a key here, so the
 /// defaults reproduce v0.2; a client asks per connection in `hello.limits`
-/// and gets `min(asked, ceiling)`. Read live on every request (a reload
-/// applies to new requests; requests in flight keep what they started with).
+/// and gets `min(asked, ceiling)`. Read on every request.
 pub const Limits = struct {
     /// Daemon connections open at once.
     max_connections: u32 = 4096,
@@ -393,12 +351,10 @@ pub const Config = struct {
     instance: Instance = .{},
     scheduler: Scheduler = .{},
     hibernation: Hibernation = .{},
-    gc: Gc = .{},
     security: Security = .{},
     agents: Agents = .{},
     governor: Governor = .{},
     limits: Limits = .{},
-    metrics: Metrics = .{},
     /// `[agents.<name>]` tables (dx-harness), in file order.
     agent_adapters: []const AgentAdapter = &.{},
     /// d5-mcp: `[agents.mcp.<name>]` tables (not settable with `config set`).
@@ -1159,8 +1115,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "security.socket_group", "security.socket_group must be a group name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"; leave the key out for no group access", .{g});
     if (c.hibernation.enabled and c.hibernation.idle_timeout_ms == 0)
         return P.mk(arena, "hibernation.idle_timeout", "hibernation.idle_timeout must be greater than 0 when hibernation is enabled", .{});
-    if (c.gc.interval_ms < 1000)
-        return P.mk(arena, "gc.interval", "gc.interval must be at least 1s", .{});
     {
         const l = c.limits;
         if (l.max_connections == 0) return P.mk(arena, "limits.max_connections", "limits.max_connections must be at least 1", .{});
@@ -1184,12 +1138,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "governor.no_park", "governor.no_park: entries are an instance name (a-z, 0-9, '-'; 1-64 chars) or a name prefix followed by one trailing '*' (\"web-*\"; \"*\" = every instance); no other glob syntax (?, [ ], a '*' elsewhere), got \"{s}\"", .{e});
     if (try adapterProblem(arena, c)) |p| return p;
     if (try egress_secrets.problem(arena, c)) |p| return .{ .key = p.key, .msg = p.msg };
-    if (c.metrics.listen.len > 0 and listen.parse(c.metrics.listen) == null)
-        return P.mk(arena, "metrics.listen", "metrics.listen must be \"\" (off) or a numeric host:port such as \"127.0.0.1:9464\" or \"[::1]:9464\", got \"{s}\"", .{c.metrics.listen});
-    if (c.metrics.token_file.len > 0 and c.metrics.token_file[0] != '/')
-        return P.mk(arena, "metrics.token_file", "metrics.token_file must be an absolute path, got '{s}'", .{c.metrics.token_file});
-    if (c.metrics.listen.len > 0 and c.metrics.per_instance and c.metrics.token_file.len == 0)
-        return P.mk(arena, "metrics.per_instance", "metrics.per_instance with metrics.listen exposes every owner's instance names, owners, states and usage over HTTP: set metrics.token_file (a 0600 file holding a bearer token) or turn per_instance off (owners still see their own over `pelican metrics --per-instance`)", .{});
     const g = c.governor;
     if (g.max_live_turns > 4096) return P.mk(arena, "governor.max_live_turns", "governor.max_live_turns must be 0 (auto) or 1..4096, got {d}", .{g.max_live_turns});
     if (g.turn_memory_estimate != 0 and (g.turn_memory_estimate < 4 << 20 or g.turn_memory_estimate > h.memory))
@@ -1525,21 +1473,18 @@ fn writeKeySeg(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
 
 // ------------------------------------------------------------ diff
 
-/// Which sections differ between two configs, for live reconcile on reload.
+/// Which sections differ between two configs.
 pub const Changes = struct {
     host: bool = false,
     runtime: bool = false,
     instance: bool = false,
     scheduler: bool = false,
     hibernation: bool = false,
-    /// Live: read on every run.
-    gc: bool = false,
     security: bool = false,
     agents: bool = false,
     governor: bool = false,
     /// Live: read per request (server.zig).
     limits: bool = false,
-    metrics: bool = false,
     agent_adapters: bool = false,
     agent_mcp: bool = false,
     providers: bool = false,
@@ -1617,9 +1562,7 @@ pub const default_template =
     \\#   So "512M" = "512MiB" = 536870912 bytes, but "512MB" = 512000000 bytes.
     \\# Rates: bps, Kbps, Mbps, Gbps.
     \\# Change values with `pelican config set key=value [key=value ...]`: it checks the
-    \\# whole result, writes the file, and reloads the daemon (--no-reload to skip).
-    \\# After editing by hand run `pelican config reload`. Both say which settings did not
-    \\# take effect live and why (some need a daemon restart); `pelican status` shows them.
+    \\# whole result and writes the file. Config changes need a daemon restart.
     \\
     \\[host]
     \\# The share of this machine Pelican may use. It never assumes it owns the host.
@@ -1669,13 +1612,6 @@ pub const default_template =
     \\compression = "lz4"        # "lz4" or "none"
     \\lazy_restore = true
     \\suspend_enabled = false    # freeze idle instances in memory before hibernating
-    \\
-    \\[gc]
-    \\enabled = true                       # periodic disk GC of agent session transcripts (pelican gc runs it now)
-    \\transcript_keep_days = 30            # transcripts of no live session older than this are deleted
-    \\transcript_max_bytes_per_instance = "256MiB"   # over this, the oldest non-live transcripts go first
-    \\closed_session_keep_days = 7         # transcripts of a closed session are deleted after this many days
-    \\interval = "1h"                      # how often the periodic run starts
     \\
     \\[security]
     \\network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
@@ -1731,13 +1667,6 @@ pub const default_template =
     \\# Park ladder for instances with a live program (dev server, interactive session).
     \\park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
     \\no_park = []               # instances never parked: names, or "prefix*"
-    \\
-    \\[metrics]
-    \\# Prometheus text endpoint (GET /metrics): keep it on loopback. Read at daemon start.
-    \\listen = ""                # "" = off; e.g. "127.0.0.1:9464"
-    \\token_file = ""            # absolute path, 0600 file with a bearer token; "" = no auth
-    \\per_instance = false       # instance/owner series; over HTTP only with token_file
-    \\host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
     \\
     \\[limits]
     \\# Protocol limits are operator ceilings: a client asks per connection (hello.limits)
@@ -1843,7 +1772,6 @@ pub const default_template =
 const Args = struct {
     config: ?[]const u8 = null,
     force: bool = false,
-    no_reload: bool = false,
     pos: []const []const u8 = &.{},
 };
 
@@ -1864,8 +1792,6 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, err: *std.Io.Wr
             out.config = a["--config=".len..];
         } else if (std.mem.eql(u8, a, "--force")) {
             out.force = true;
-        } else if (std.mem.eql(u8, a, "--no-reload") and std.mem.eql(u8, cmd, "set")) {
-            out.no_reload = true;
         } else if (std.mem.eql(u8, a, "--")) {
             try pos.appendSlice(arena, args[i + 1 ..]);
             break;
@@ -1982,20 +1908,10 @@ pub fn cmdGet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     return exit.ok;
 }
 
-/// `pelican config set [--config PATH] [--no-reload] key=value [key=value ...]`
-/// (or the older `<key> <value>`): applies every pair, validates the whole
-/// result, rewrites only those values in pelican.toml, atomically, keeping
-/// comments. No reload: `cmdSetWith` adds it.
+/// `pelican config set [--config PATH] key=value [key=value ...]` (or the
+/// older `key value`): edits the file atomically, keeping comments. The
+/// daemon reads it when it starts.
 pub fn cmdSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
-    return cmdSetWith(ctx, args, null);
-}
-
-pub const ReloadFn = *const fn (*Ctx, []const []const u8) anyerror!u8;
-
-/// `cmdSet`, then `reload` (the daemon's config.reload) unless --no-reload
-/// was given or --config names another file than the one the daemon
-/// reads. The exit code is the reload's when it ran.
-pub fn cmdSetWith(ctx: *Ctx, args: []const []const u8, reload: ?ReloadFn) anyerror!u8 {
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2026,14 +1942,8 @@ pub fn cmdSetWith(ctx: *Ctx, args: []const []const u8, reload: ?ReloadFn) anyerr
         try printWarnings(ctx.err, path, d);
         tg.write(arena, r, &f) catch |e| return fileFail(ctx, "set", path, e, f);
     }
-    const run = reload orelse return exit.ok;
-    if (a.no_reload) {
-        try ctx.err.print("pelican: config set: saved {s}; not reloaded (--no-reload): run `pelican config reload` to apply it\n", .{path});
-        return exit.ok;
-    }
-    // The reload asks the daemon which file it reads and reloads only
-    // when that is `path`.
-    return run(ctx, &.{path});
+    try ctx.err.print("pelican: config set: saved {s}; restart the daemon to apply it\n", .{path});
+    return exit.ok;
 }
 
 /// Report a safefile error. "written but not durable" is its own case: the

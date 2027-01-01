@@ -357,11 +357,10 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     r.checks = try agentImageCheck(arena, ctx, r.checks, dd.dir);
     r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
     r.checks = try credsCheck(arena, r.checks, configAgents(arena, ctx));
-    r.checks = try metricsCheck(arena, r.checks, configMetrics(arena, ctx));
     r.checks = try mcpCheck(arena, r.checks, configFull(arena, ctx));
     r.checks = try isolationCheck(arena, r.checks, r.rung);
     r.checks = try keyFileChecks(arena, r.checks, configAgents(arena, ctx), daemonUid(arena, ctx.env) orelse std.os.linux.geteuid());
-    r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
+    r.checks = try withNotices(arena, ctx.io, ctx.env, r.checks);
     if (dd.problem) |c| {
         r.checks = try std.mem.concat(arena, Check, &.{ r.checks, &.{c} });
         r.usable = false;
@@ -637,34 +636,6 @@ fn configNetwork(arena: std.mem.Allocator, ctx: *Ctx) ?config.Network {
     return cfg.security.network;
 }
 
-fn configMetrics(arena: std.mem.Allocator, ctx: *Ctx) ?config.Metrics {
-    const path = config.resolvePath(arena, ctx.env, null) catch return null;
-    var d: config.Diag = .{};
-    const cfg = config.loadFile(arena, ctx.io, path, &d) catch return null;
-    return cfg.metrics;
-}
-
-/// c4-top: the Prometheus endpoint has no auth; warn unless it listens on
-/// loopback only.
-fn metricsCheck(arena: std.mem.Allocator, checks: []const Check, m: ?config.Metrics) error{OutOfMemory}![]const Check {
-    const mc = m orelse return checks;
-    if (mc.listen.len == 0) return checks;
-    const addr = config.listen.parse(mc.listen);
-    if (addr != null and addr.?.loopback()) return checks;
-    const out = try arena.alloc(Check, checks.len + 1);
-    @memcpy(out[0..checks.len], checks);
-    out[checks.len] = .{
-        .name = "metrics",
-        .status = .warn,
-        .detail = if (mc.token_file.len > 0)
-            try std.fmt.allocPrint(arena, "metrics.listen = \"{s}\" is not loopback: the bearer token (metrics.token_file) travels in clear over plain HTTP{s}", .{ mc.listen, if (mc.per_instance) "; with it a scraper reads every owner's instance names and usage" else "" })
-        else
-            try std.fmt.allocPrint(arena, "metrics.listen = \"{s}\" is not loopback and has no metrics.token_file: anyone who can reach it reads host-wide totals (instance counts, turns, queue waits, memory)", .{mc.listen}),
-        .hint = "listen on 127.0.0.1 (or ::1) and scrape through an ssh tunnel or a local agent",
-    };
-    return out;
-}
-
 /// The namespaces the daemon's instances get on this host.
 fn isolationCheck(arena: std.mem.Allocator, checks: []const Check, rung: Rung) error{OutOfMemory}![]const Check {
     const iso_backend = @import("../isolation/backend.zig");
@@ -734,7 +705,7 @@ pub fn keyFileChecks(arena: std.mem.Allocator, checks: []const Check, ag_opt: ?c
         const i = idx orelse {
             if (it.base_url.len > 0) {
                 try l.append(arena, .{ .name = name, .status = .ok, .detail = try f(arena, "no key file; agents.{s}_base_url is set (the endpoint there must hold the key)", .{it.agent}) });
-            } else try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "no API key configured for {s}: its turns are refused", .{it.agent}), .hint = try f(arena, "set [agents.creds] {s} = \"/path/to/key\" (mode 0600, owned by the daemon user) in pelican.toml, then pelican config reload", .{it.keys[0]}) });
+            } else try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "no API key configured for {s}: its turns are refused", .{it.agent}), .hint = try f(arena, "set [agents.creds] {s} = \"/path/to/key\" (mode 0600, owned by the daemon user) in pelican.toml, then restart the daemon", .{it.keys[0]}) });
             continue;
         };
         const key = it.keys[i];
@@ -817,29 +788,28 @@ test "credsCheck: warns only for a codex ChatGPT login without an API key" {
     try testing.expect(warned[0].status == .warn);
 }
 
-/// Append a "not live" (or "pending") warning per entry of a running
-/// daemon's `<run dir>/drift.json` (settings configured but not live; see
-/// daemon/reload.zig). No daemon or no file: `checks` unchanged.
-fn withDrift(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, checks: []const Check) ![]const Check {
+/// Append a warning per entry of a running daemon's
+/// `<run dir>/notices.json`. No daemon or no file: `checks` unchanged.
+fn withNotices(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, checks: []const Check) ![]const Check {
     const socks = client.socketCandidates(arena, env) catch return checks;
     for (socks) |s| {
         const dir = std.fs.path.dirname(s) orelse continue;
-        const path = try std.fs.path.join(arena, &.{ dir, "drift.json" });
+        const path = try std.fs.path.join(arena, &.{ dir, "notices.json" });
         const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch continue;
-        return try driftChecks(arena, checks, text, path);
+        return try noticeChecks(arena, checks, text, path);
     }
     return checks;
 }
 
-fn driftChecks(arena: std.mem.Allocator, checks: []const Check, text: []const u8, path: []const u8) ![]const Check {
-    const Entry = struct { key: []const u8, kind: []const u8, reason: []const u8 };
+fn noticeChecks(arena: std.mem.Allocator, checks: []const Check, text: []const u8, path: []const u8) ![]const Check {
+    const Entry = struct { key: []const u8, reason: []const u8 };
     const Doc = struct { items: []const Entry };
     const doc = std.json.parseFromSliceLeaky(Doc, arena, text, .{ .ignore_unknown_fields = true }) catch
-        return try std.mem.concat(arena, Check, &.{ checks, &.{.{ .name = "config drift", .status = .warn, .detail = try std.fmt.allocPrint(arena, "{s} is not valid JSON", .{path}) }} });
+        return try std.mem.concat(arena, Check, &.{ checks, &.{.{ .name = "instance", .status = .warn, .detail = try std.fmt.allocPrint(arena, "{s} is not valid JSON", .{path}) }} });
     var l: std.ArrayList(Check) = .empty;
     try l.appendSlice(arena, checks);
     for (doc.items) |it| try l.append(arena, .{
-        .name = if (std.mem.eql(u8, it.kind, "pending")) "pending" else if (std.mem.eql(u8, it.kind, "notice")) "instance" else "not live",
+        .name = "instance",
         .status = .warn,
         .detail = try std.fmt.allocPrint(arena, "{s}: {s}", .{ it.key, it.reason }),
         .hint = "reported by the running daemon (pelican status lists the same)",
@@ -847,33 +817,17 @@ fn driftChecks(arena: std.mem.Allocator, checks: []const Check, text: []const u8
     return l.items;
 }
 
-test "f-reload: doctor turns drift.json into not-live warnings" {
+test "doctor turns notices.json into warnings" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const out = try driftChecks(a, &.{}, "{\"items\":[{\"key\":\"host.cpu\",\"kind\":\"failed\",\"reason\":\"not delegated\"},{\"key\":\"host.memory\",\"kind\":\"pending\",\"reason\":\"later\"}]}", "x");
-    try std.testing.expectEqual(@as(usize, 2), out.len);
-    try std.testing.expectEqualStrings("not live", out[0].name);
-    try std.testing.expectEqualStrings("host.cpu: not delegated", out[0].detail);
-    try std.testing.expectEqualStrings("pending", out[1].name);
-    try std.testing.expectEqual(@as(usize, 1), (try driftChecks(a, &.{}, "nope", "x")).len);
+    const out = try noticeChecks(a, &.{}, "{\"items\":[{\"key\":\"security.uid_range\",\"reason\":\"legacy\"}]}", "x");
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    try std.testing.expectEqualStrings("security.uid_range: legacy", out[0].detail);
+    try std.testing.expectEqual(@as(usize, 1), (try noticeChecks(a, &.{}, "nope", "x")).len);
 }
 
 // ---------------------------------------------------------------- tests
-
-test "doctor warns when metrics.listen is not loopback" {
-    var a = std.heap.ArenaAllocator.init(testing.allocator);
-    defer a.deinit();
-    try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, null)).len);
-    try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, .{})).len);
-    try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, .{ .listen = "127.0.0.1:9464" })).len);
-    try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, .{ .listen = "[::1]:9464" })).len);
-    const w = try metricsCheck(a.allocator(), &.{}, .{ .listen = "0.0.0.0:9464" });
-    try testing.expectEqual(Status.warn, w[0].status);
-    try testing.expect(std.mem.indexOf(u8, w[0].detail, "no metrics.token_file") != null);
-    const t = try metricsCheck(a.allocator(), &.{}, .{ .listen = "0.0.0.0:9464", .per_instance = true, .token_file = "/etc/pelican/metrics.token" });
-    try testing.expect(std.mem.indexOf(u8, t[0].detail, "in clear") != null);
-}
 
 test "doctor warns when security.network = host" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
