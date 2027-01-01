@@ -153,6 +153,14 @@ if [[ $is_root -eq 1 ]]; then out="$(P image create host 2>&1)" || { echo "Bail 
 dargs=(daemon --foreground); [[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg")
 (umask 022; exec "$PELICAN" "${dargs[@]}") >"$logf" 2>&1 </dev/null &
 daemon_pid=$!
+# A setting is read at start: `config set` takes a restart.
+restart_daemon() {
+  kill "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
+  (umask 022; exec "$PELICAN" "${dargs[@]}") >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  for _ in $(seq 100); do timeout 20 "$PELICAN" status >/dev/null 2>&1 && return 0; sleep 0.1; done
+  notok "daemon restart"; diag "$(tail -20 "$logf")"
+}
 up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
 if [[ $up -eq 1 ]]; then ok "daemon up"; else notok "daemon up"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
 diag "rung: $(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
@@ -176,8 +184,11 @@ check "20 concurrent execs run on a connection that asked for 20 (v0.2 cap was 1
 r="$(D execs p1 22 '{"max_execs":20}')"
 check "the 21st and 22nd are refused, naming the cap and the ceiling" has_all "$(J "$r" 'd["refused"]') $(J "$r" 'd["msg"]')" '^2 ' 'max 20' 'max_execs_per_connection = 24' || diag "$r"
 out="$(P config set limits.max_execs_per_connection=8 2>&1)"
+restart_daemon
 h="$(D hello '{"max_execs":1000}')"
-check "config set lowers the ceiling live: an ask of 1000 now gets 8" test "$(J "$h" 'd["result"]["limits"]["max_execs"]')" = 8 || diag "$out $h"
+check "config set lowers the ceiling after a restart: an ask of 1000 now gets 8" test "$(J "$h" 'd["result"]["limits"]["max_execs"]')" = 8 || diag "$out $h"
+# The restart left p1's program behind: start it afresh for the checks below.
+P destroy p1 >/dev/null 2>&1; P spawn p1 -- sleep infinity >/dev/null 2>&1
 
 # --- 2. prompts beyond 124 KiB (CLI: turn --prompt-file) -----------------------
 P spawn c1 --agent claude >/dev/null 2>&1

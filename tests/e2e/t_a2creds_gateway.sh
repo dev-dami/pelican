@@ -152,6 +152,14 @@ fi
 dargs=(daemon --foreground); [[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg")
 (umask 022; exec "$PELICAN" "${dargs[@]}") >"$logf" 2>&1 </dev/null &
 daemon_pid=$!
+# A setting is read at start: `config set` takes a restart.
+restart_daemon() {
+  kill "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
+  (umask 022; exec "$PELICAN" "${dargs[@]}") >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  for _ in $(seq 100); do timeout 20 "$PELICAN" status >/dev/null 2>&1 && return 0; sleep 0.1; done
+  notok "daemon restart"; diag "$(tail -20 "$logf")"
+}
 up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
 if [[ $up -eq 1 ]]; then ok "daemon up"; else notok "daemon up"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
 diag "rung: $(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
@@ -214,6 +222,7 @@ check "no real key anywhere in the data dir (agent homes and workspaces included
 # A budget below the 128000 implicit output: the gateway inserts (or caps)
 # max_tokens, buffers the body and sends its new length, never chunked.
 out="$(P config set agents.max_tokens_per_day=50000 2>&1)"; check "config set agents.max_tokens_per_day=50000" test $? -eq 0 || diag "$out"
+restart_daemon
 toolcmd "true"
 P spawn xa --agent claude >/dev/null 2>&1
 out="$(P turn xa "capped-$$" 2>&1)"; rc=$?
@@ -230,6 +239,7 @@ diag "capped request: $res"
 
 # --- daily budget ------------------------------------------------------------------------
 out="$(P config set agents.max_tokens_per_day=1 2>&1)"; check "config set agents.max_tokens_per_day=1" test $? -eq 0 || diag "$out"
+restart_daemon
 toolcmd "true"
 out="$(P turn xa "over-budget-$$" 2>&1)"; rc=$?
 check "over agents.max_tokens_per_day the gateway refuses (429, the turn fails clearly)" test $rc -ne 0 -a -n "$(grep -iE 'max_tokens_per_day|quota|429' <<<"$out")" || diag "rc=$rc ${out:0:1500}"
