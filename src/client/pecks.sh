@@ -14,6 +14,10 @@ base_file=
 pending_file=
 trees_file=
 applied_file=
+lock_path=
+lock_file=
+claim_file=
+breaking=
 checked=
 format=
 control=
@@ -46,7 +50,7 @@ cleanup() {
 	[ -z "$tmp" ] || rm -rf -- "$tmp"
 	tmp=
 }
-trap cleanup EXIT
+trap 'unlock; cleanup' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -320,6 +324,57 @@ repo_id() {
 	# Every tree the peck is known to have held, and what `apply` last made.
 	trees_file=$state_dir/$key-$id.trees
 	applied_file=$state_dir/$key-$id.applied
+	lock_path=$state_dir/$key-$id.lock
+}
+
+# Runs overlap, so each step that reads a peck's records here and then writes or
+# deletes them holds the peck's lock. It is never held across ssh, a fetch or
+# Claude's screen. The lock is a file with its owner's pid, linked into place:
+# a link fails if the name is taken, and is never seen without the pid.
+lock() {
+	mkdir -p -- "$state_dir" && claim_file=$(mktemp "$state_dir/.new.XXXXXX") &&
+		printf '%s\n' "$$" >"$claim_file" || die "cannot write in $state_dir"
+	# Named before it is taken, so that a signal between the two leaves nothing.
+	lock_file=$lock_path
+	tries=0
+	until [ ! -d "$lock_file" ] && ln -- "$claim_file" "$lock_file" 2>/dev/null; do
+		# Only one waiter at a time may remove a dead owner's lock, and it looks
+		# again once it is that one: another may have taken the lock since.
+		if owner_gone && mkdir -- "$lock_file.break" 2>/dev/null; then
+			breaking=$lock_file.break
+			! owner_gone || rm -f -- "$lock_file"
+			rmdir -- "$breaking"
+			breaking=
+		fi
+		tries=$((tries + 1))
+		[ "$tries" -lt 300 ] ||
+			die "another pelican command is still using this peck's records. If none is running, remove $lock_file and $lock_file.break"
+		sleep 0.1 2>/dev/null || sleep 1
+	done
+	rm -f -- "$claim_file"
+	claim_file=
+}
+
+# Succeeds when the lock names a process that has ended.
+owner_gone() {
+	{ IFS= read -r owner <"$lock_file"; } 2>/dev/null || return 1
+	! kill -0 "$owner" 2>/dev/null || return 1
+	# It may have let go just before it ended: the lock must still name it.
+	{ IFS= read -r again <"$lock_file"; } 2>/dev/null && [ "$again" = "$owner" ]
+}
+
+# Removes the lock only if it is ours.
+unlock() {
+	[ -z "$breaking" ] || rmdir -- "$breaking" 2>/dev/null
+	breaking=
+	if [ -n "$lock_file" ]; then
+		owner=
+		{ IFS= read -r owner <"$lock_file"; } 2>/dev/null
+		[ "$owner" != "$$" ] || rm -f -- "$lock_file"
+		lock_file=
+	fi
+	[ -z "$claim_file" ] || rm -f -- "$claim_file"
+	claim_file=
 }
 
 # Writes one line to a file atomically.
@@ -438,34 +493,63 @@ snapshot() {
 # One line when the files here are neither what the peck was given nor a result
 # since brought back from it. Says nothing if that cannot be worked out.
 note_older_copy() {
-	[ -s "$trees_file" ] || [ -s "$pending_file" ] || return 0
+	[ -s "$pending_file" ] || [ -s "$trees_file" ] || return 0
 	(work_tree) >/dev/null 2>&1 || return 0
 	IFS= read -r tree <"$tmp/tree" || return 0
-	! grep -qxF "$tree" "$trees_file" 2>/dev/null || return 0
-	# An unsettled copy may be the one the peck has.
+	# An unsettled copy may be the one the peck has. Looked at first: a copy
+	# that is settled meanwhile is in the trees before it leaves this file.
 	! grep -q " $tree\$" "$pending_file" 2>/dev/null || return 0
+	! grep -qxF "$tree" "$trees_file" 2>/dev/null || return 0
 	say 'this peck still has the older copy of your files. For a fresh one: `pelican apply`, merge what you want, `pelican rm`, `pelican run`.'
 }
 
-# The peck's work builds on commit $1. If that is a copy we sent, it arrived and
-# every other unanswered attempt lost: record it and forget them.
-settle() {
+# Adds tree $1 to those the peck is known to have held. The lock is held.
+note_tree() {
+	grep -qxF "$1" "$trees_file" 2>/dev/null || printf '%s\n' "$1" >>"$trees_file" ||
+		die "cannot write $trees_file"
+}
+
+# The peck has the copy sent as commit $1 with tree $2, so every other unanswered
+# attempt lost. The lock is held.
+note_copy() {
+	sent=
+	[ ! -e "$base_file" ] || IFS= read -r sent <"$base_file" || sent=
+	if [ "$sent" != "$1" ]; then
+		save_line "$base_file" "$1" || die "cannot write $base_file"
+		# An older script noted no tree beside the commit.
+		[ -z "$2" ] || save_line "$trees_file" "$2" || die "cannot write $trees_file"
+	else
+		# The same copy: trees brought back from it since stay.
+		[ -z "$2" ] || note_tree "$2"
+	fi
+	rm -f -- "$pending_file" || die "cannot remove $pending_file"
+}
+
+# The peck's work builds on commit $1. If that is a copy noted as unanswered, it
+# arrived. The lock is held.
+settle_locked() {
 	[ -n "$1" ] && [ -e "$pending_file" ] || return 0
 	found=
 	sent_tree=
 	while IFS=' ' read -r sent tree; do
 		[ "$sent" != "$1" ] || { found=true sent_tree=$tree; }
 	done <"$pending_file"
-	if [ -n "$found" ]; then
-		save_line "$base_file" "$1" || die "cannot write $base_file"
-		# An older script noted no tree beside the commit.
-		[ -z "$sent_tree" ] || save_line "$trees_file" "$sent_tree" || die "cannot write $trees_file"
-	else
-		sent=
-		[ ! -e "$base_file" ] || IFS= read -r sent <"$base_file" || sent=
-		[ "$sent" = "$1" ] || return 0
-	fi
-	rm -f -- "$pending_file" || die "cannot remove $pending_file"
+	[ -z "$found" ] || note_copy "$1" "$sent_tree"
+}
+
+settle() {
+	[ -n "$1" ] || return 0
+	lock
+	settle_locked "$1"
+	unlock
+}
+
+# Succeeds when commit $1 is still the recorded copy: `rm`, or another copy,
+# may have changed that since it was read. The lock is held.
+is_base() {
+	sent=
+	[ ! -e "$base_file" ] || IFS= read -r sent <"$base_file" || sent=
+	[ "$sent" = "$1" ]
 }
 
 # Sets is_new and peck_base from the one-line answer of `peck open`, or fails.
@@ -524,17 +608,19 @@ cmd_run() {
 		snapshot
 		# Every commit we try to send is noted with its tree, so that the record
 		# survives a copy that arrives while the answer is lost.
-		mkdir -p -- "$state_dir" && printf '%s %s\n' "$snap" "$tree" >>"$pending_file" ||
-			die "cannot write $pending_file"
+		lock
+		printf '%s %s\n' "$snap" "$tree" >>"$pending_file" || die "cannot write $pending_file"
 		# A new peck holds none of what an earlier one of this name was given.
 		rm -f -- "$applied_file" || die "cannot remove $applied_file"
+		unlock
 		# The server's verdict is shown only if the peck ends up empty. Anything
 		# ssh itself says is shown at once, on the user's stderr kept as 4.
 		exec 4>&2
 		if remote put "$id" <"$tmp/send.bundle" >/dev/null 2>"$tmp/put.err"; then
-			save_line "$base_file" "$snap" || die "cannot write $base_file"
-			save_line "$trees_file" "$tree" || die "cannot write $trees_file"
-			rm -f -- "$pending_file" || die "cannot remove $pending_file"
+			# Without its note the copy was already settled, or removed by `rm`.
+			lock
+			settle_locked "$snap"
+			unlock
 		else
 			# The server keeps two copies from mixing. If the peck now has
 			# work, another run (or this one, unanswered) finished the copy.
@@ -546,7 +632,7 @@ cmd_run() {
 			fi
 			settle "$peck_base"
 		fi
-	elif [ ! -e "$base_file" ] && [ ! -e "$pending_file" ]; then
+	elif [ ! -e "$pending_file" ] && [ ! -e "$base_file" ]; then
 		say "no record of what was sent to peck $id; diff and apply will not work from here."
 	else
 		settle "$peck_base"
@@ -574,7 +660,7 @@ cmd_run() {
 # repo first; only then fetched into the user's.
 fetch_result() {
 	repo_id
-	[ -e "$base_file" ] || [ -e "$pending_file" ] ||
+	[ -e "$pending_file" ] || [ -e "$base_file" ] ||
 		die 'nothing was sent from this repo to this server; run `pelican run` first'
 	make_tmp
 	got=$tmp/result.bundle
@@ -605,7 +691,9 @@ fetch_result() {
 	kind=$(quiet_git --git-dir="$quarantine" cat-file -t "$tip") || die "$bad"
 	[ "$kind" = commit ] || die "$bad: not a commit"
 	# The recorded base, or else whichever unanswered copy the work builds on.
+	lock
 	cat -- "$base_file" "$pending_file" >"$tmp/bases" 2>/dev/null
+	unlock
 	base=
 	while IFS=' ' read -r sent _; do
 		case $sent in
@@ -626,13 +714,14 @@ fetch_result() {
 		die 'could not fetch the returned work'
 	fetched=$(g rev-parse -q --verify "refs/peck/$id") || die 'could not fetch the returned work'
 	[ "$fetched" = "$tip" ] || die 'could not fetch the returned work'
-	# Before the fetched tree is noted: settling later would drop it.
-	settle "$base"
-	if [ -s "$trees_file" ]; then
-		tree=$(g rev-parse -q --verify "$tip^{tree}") || die 'could not fetch the returned work'
-		grep -qxF "$tree" "$trees_file" || printf '%s\n' "$tree" >>"$trees_file" ||
-			die "cannot write $trees_file"
+	returned=$(g rev-parse -q --verify "$tip^{tree}") || die 'could not fetch the returned work'
+	lock
+	settle_locked "$base"
+	# The tree belongs to the records only while they are still of this copy.
+	if [ -s "$trees_file" ] && is_base "$base"; then
+		note_tree "$returned"
 	fi
+	unlock
 }
 
 # A terminal gets the diff with control characters replaced, in the user's
@@ -738,6 +827,9 @@ apply_result() {
 	if g symbolic-ref -q "$ref" >/dev/null; then
 		die "$exists"
 	fi
+	# From reading what the last apply made to writing what this one did.
+	lock
+	is_base "$base" || die 'the peck was removed or copied anew while its work was fetched; run `pelican apply` again'
 	work_to_apply
 	if old=$(g rev-parse -q --verify "$ref"); then
 		if [ "$old" != "$apply" ]; then
@@ -759,6 +851,7 @@ apply_result() {
 		fi
 	fi
 	save_line "$applied_file" "$apply" || die "cannot write $applied_file"
+	unlock
 	printf 'git switch %s\n' "$branch"
 }
 
@@ -810,8 +903,10 @@ main() {
 	rm)
 		repo_id
 		remote rm "$id" </dev/null || remote_failed $?
+		lock
 		rm -f -- "$base_file" "$pending_file" "$trees_file" "$applied_file" ||
 			die "cannot remove $base_file"
+		unlock
 		;;
 	allow)
 		repo_id

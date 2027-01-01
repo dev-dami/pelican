@@ -374,10 +374,10 @@ pub const Input = struct {
             }
             // Wakes in time for the next attempt, and no later than a ping.
             if (again_at) |t| wait = @intCast(@max(1, @min(wait, t - nowMs())));
-            // Piped input waits for room; typed input never does. While the
-            // daemon refuses it, though, what is held stays bounded (held_max).
+            // Piped input waits for room; typed input never does, so that
+            // Ctrl-] is always seen.
             const held = pending.items.len - off;
-            const room = !ended and (if (again_at != null) held < held_max else (in.tty or held < send_max));
+            const room = !ended and (in.tty or held < @as(usize, if (again_at != null) held_max else send_max));
             var pfd = [1]linux.pollfd{.{ .fd = if (room) in.in_fd else -1, .events = linux.POLL.IN, .revents = 0 }};
             const pr = linux.poll(&pfd, 1, wait);
             if (linux.errno(pr) != .SUCCESS or pr == 0) continue;
@@ -400,6 +400,13 @@ pub const Input = struct {
             if (!refused) pending.appendSlice(in.gpa, buf[0 .. typed orelse n]) catch return in.loseDaemon();
             if (typed != null) {
                 in.flush(pending.items[off..]);
+                return in.detach();
+            }
+            // While the daemon refuses it, what is typed cannot pile up without
+            // end, and leaving it unread would lose Ctrl-] too: the session
+            // ends, and says how much was not sent.
+            if (in.tty and again_at != null and pending.items.len - off >= held_max) {
+                in.unsent = pending.items.len - off;
                 return in.detach();
             }
         }
@@ -571,6 +578,7 @@ pub fn cmdTerm(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const r = res_ catch |e| {
         if (in.detached.load(.acquire) and !in.lost.load(.acquire)) {
             if (writable(2)) try ctx.err.print("\r\n[pelican term: detached; reattach with: pelican term {s} {s}]\n", .{ inst, proc });
+            if (in.unsent > 0 and writable(2)) try ctx.err.print("pelican term: the last {d} bytes you typed were not sent.\n", .{in.unsent});
             return 0;
         }
         try ctx.err.print("\r\npelican term: {s}\n", .{@errorName(e)});
@@ -750,6 +758,34 @@ test "pecks term: a not-found refusal still stops sending" {
     try std.testing.expectEqual(@as(usize, 1), d.data_requests);
     try std.testing.expectEqual(@as(usize, 0), d.got.items.len);
     try std.testing.expect(!in.lost.load(.acquire));
+}
+
+test "pecks term: typed input that cannot be held any longer ends the session" {
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)));
+    defer _ = linux.close(sv[1]);
+    // Refuses for about two seconds, then takes everything: a client that only
+    // stopped reading would send it all, and fail here instead of hanging.
+    var d: FakeInput = .{ .fd = sv[1], .refuse_code = protocol.code.invalid_state, .refusals = 400 };
+    defer d.got.deinit(std.testing.allocator);
+    const dh = try std.Thread.spawn(.{}, FakeInput.serve, .{&d});
+    defer dh.join();
+    var c: Client = .{ .io = std.testing.io, .fd = sv[0], .buf_gpa = std.testing.allocator };
+    defer c.close();
+    // A file is always readable, unlike a pipe, which would block the writer.
+    const rc = linux.memfd_create("typed", linux.MFD.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    for (0..(held_max + 2 * send_max) / 16) |_| writeAllTest(fd, "sixteen bytes..\n");
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)));
+    var in: Input = .{ .c = &c, .gpa = std.testing.allocator, .inst = "w", .proc = "claude", .serial = 7, .attach_fd = sv[0], .tty = true, .in_fd = fd };
+    in.retry_ms = 5;
+    Input.run(&in);
+    try std.testing.expect(in.detached.load(.acquire));
+    try std.testing.expect(!in.lost.load(.acquire));
+    try std.testing.expectEqual(@as(usize, held_max), in.unsent);
+    try std.testing.expectEqual(@as(usize, 0), d.got.items.len);
 }
 
 test "pecks term: an internal answer loses the connection, and nothing is sent twice" {
