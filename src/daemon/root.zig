@@ -14,7 +14,6 @@ const cli = @import("../cli/root.zig");
 const client = @import("../client/root.zig");
 const events = @import("../events/root.zig");
 const isolation = @import("../isolation/root.zig");
-const store = @import("../store/root.zig");
 
 pub const loop = @import("loop.zig");
 pub const backend = @import("backend.zig");
@@ -28,7 +27,6 @@ pub const anchor_arg = modules.anchor_arg;
 pub const upload = @import("upload.zig");
 pub const durable = @import("durable.zig");
 pub const metrics = @import("metrics.zig");
-pub const api = @import("api.zig");
 const config_listen = @import("../config/root.zig").listen;
 
 pub const Options = struct {
@@ -169,7 +167,7 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     defer _ = linux.close(sfd);
 
     // 3-8. config (trusted chain) -> store (lock + replay) -> cgroup tree
-    // (probe, setup, moveSelfToRuntime) -> images -> governor -> actions.
+    // (probe, setup, moveSelfToRuntime) -> images -> governor.
     var settings = opts.settings;
     if (paths.cgroup_root == null and mode == .root and nonEmpty(ctx.env.get("INVOCATION_ID")) != null and settings.cgroup_mode == null)
         settings.cgroup_mode = .delegated; // systemd unit with Delegate=yes
@@ -232,53 +230,6 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
             logLine(ctx.err, "metrics: serving Prometheus text on http://{s}/metrics{s}", .{ mc.listen, auth });
         } else |e| logLine(ctx.err, "metrics: cannot listen on {s} ({s}); endpoint off", .{ mc.listen, @errorName(e) });
     };
-    // p6-api: the Orchestration API. Never on without tokens it can check:
-    // an unreadable or unsafe tokens file turns it off (logged), the same
-    // fail-closed rule as the metrics token.
-    var api_fd: i32 = -1;
-    var api_spec: ?config_listen.ApiListen = null;
-    // Registered before the listener cleanup below, so it runs after it.
-    defer if (api_spec) |sp| switch (sp) {
-        .unix => |path| ctx.gpa.free(path),
-        .tcp => {},
-    };
-    var api_tokens: api.Tokens = .{};
-    const ac = mods.cfg.api;
-    if (ac.listen.len > 0) api_start: {
-        const spec = switch (config_listen.parseApi(ac.listen)) {
-            .ok => |sp| sp,
-            else => {
-                logLine(ctx.err, "api: api.listen '{s}' is not usable; API off", .{ac.listen});
-                break :api_start;
-            },
-        };
-        var diag: api.Diag = .{};
-        api_tokens = api.loadFile(ctx.gpa, ac.tokens_file, &diag) catch |e| {
-            logLine(ctx.err, "api: api.tokens_file {s}: {s} ({s}); API off", .{ ac.tokens_file, diag.text(), @errorName(e) });
-            break :api_start;
-        };
-        if (api_tokens.list.len == 0) logLine(ctx.err, "api: {s} holds no tokens yet; every request gets 401 until it does (SIGHUP re-reads it)", .{ac.tokens_file});
-        api_fd = api.listen(spec) catch |e| {
-            logLine(ctx.err, "api: cannot listen on {s} ({s}); API off", .{ ac.listen, @errorName(e) });
-            api_tokens.deinit(ctx.gpa);
-            api_tokens = .{};
-            break :api_start;
-        };
-        // The config arena is freed by a reload: keep our own copy of a
-        // unix path for the cleanup at exit.
-        api_spec = switch (spec) {
-            .tcp => spec,
-            .unix => |path| if (ctx.gpa.dupe(u8, path)) |own| .{ .unix = own } else |_| blk: {
-                logLine(ctx.err, "api: out of memory copying {s}; the socket file is left at exit", .{path});
-                break :blk null;
-            },
-        };
-        logLine(ctx.err, "api: serving the v1 protocol over HTTP on {s} ({d} token(s) from {s})", .{ ac.listen, api_tokens.list.len, ac.tokens_file });
-    }
-    defer if (api_fd >= 0) {
-        _ = linux.close(api_fd);
-        if (api_spec) |sp| api.cleanup(sp);
-    };
     var starts_warn: ?[]const u8 = null;
     const restarts = metrics.bumpRestarts(paths.data_dir, &starts_warn);
     if (starts_warn) |w| logLine(ctx.err, "metrics: {s}", .{w});
@@ -287,10 +238,6 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         .metrics_per_instance = mc.per_instance,
         .metrics_token = metrics_token,
         .metrics_host_totals_for_owners = mc.host_totals_for_owners,
-        .api_fd = api_fd,
-        .api_tokens = api_tokens,
-        .api_tokens_file = ac.tokens_file,
-        .api_max_conns = ac.max_connections,
         .restarts = restarts,
         .listen_fd = bound.listen_fd,
         .signal_fd = sfd,
@@ -307,14 +254,6 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         _ = linux.write(ready_fd, "1", 1);
         _ = linux.close(ready_fd);
         ready_fd = -1;
-    }
-    // d5-migrate: this start came up without migrating; the backups an
-    // earlier migrating start kept have done their job.
-    if (mods.migrate_prune) {
-        var mf: store.migrate.Fail = .{};
-        if (store.migrate.pruneBackups(a, ctx.io, mods.paths.data_dir, .{ .lock_held = true }, &mf)) |gone| {
-            if (gone) logLine(ctx.err, "migrate: removed the migration backups ({s}/{s})", .{ mods.paths.data_dir, store.migrate.backup_dir });
-        } else |e| logLine(ctx.err, "migrate: backups kept: {s} ({s})", .{ mf.msg, @errorName(e) });
     }
     try srv.run();
 }
@@ -539,7 +478,6 @@ test "parseGroup finds gid and members" {
 test {
     std.testing.refAllDecls(@This());
     _ = @import("inprocess_test.zig");
-    _ = @import("migrate_test.zig");
     _ = @import("storage.zig");
     _ = @import("park.zig");
     _ = @import("uidpool.zig");

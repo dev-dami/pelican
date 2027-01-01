@@ -5,8 +5,6 @@
 const std = @import("std");
 const protocol = @import("../protocol/root.zig");
 const config = @import("../config/root.zig");
-const sched_policy = @import("../governor/policy.zig");
-const sched_external = @import("../governor/external.zig");
 
 pub const ErrorBody = protocol.ErrorBody;
 
@@ -100,7 +98,7 @@ pub const InstanceRow = struct {
     /// c4-top: instance cgroup cpu.stat usage_usec (cumulative); 0 = no
     /// cgroup or unreadable.
     cpu_usec: u64 = 0,
-    /// c4-park: "parked" or "reclaimed" ("" = live), bytes on swap.
+    /// c4-park: "parked" ("" = live), bytes on swap.
     park: []const u8 = "",
     swap_bytes: u64 = 0,
     /// dx-env: live named processes, agent sessions, and whether its
@@ -111,25 +109,9 @@ pub const InstanceRow = struct {
     /// d5-fork: its checkpoints and their bytes.
     checkpoints: u64 = 0,
     checkpoint_bytes: u64 = 0,
-    /// dx-profiles: the profile it was spawned with ("" = none).
-    profile: []const u8 = "",
-    /// dx-lifecycle: its policy name and mode ("" = none: v0.2
-    /// persistent), whether a request wakes it, and the next transition
-    /// ("destroy", "hibernate", "wake", ...) at wall ms (0 = on an event).
-    lifecycle: []const u8 = "",
-    lifecycle_mode: []const u8 = "",
-    auto_resume: ?bool = null,
-    next_transition: []const u8 = "",
-    next_transition_ms: i64 = 0,
     /// dx-secrets: its unique id (instance: grants) and recorded project.
     iid: []const u8 = "",
     project: []const u8 = "",
-    /// p6-store: "offloaded" (its trees are on the storage backend) or
-    /// "transferring" (an offload is running); "" = local. With the
-    /// archive's size and the backend.
-    offload: []const u8 = "",
-    offload_bytes: u64 = 0,
-    offload_backend: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -141,21 +123,13 @@ pub const SpawnSpec = struct {
     /// Who asked (SO_PEERCRED); a host process (limits_only) needs root or
     /// the daemon user, like exec. null = internal (tests, replay).
     caller: ?Caller = null,
-    /// Internal (actions): the program's stdin, e.g. an action payload;
-    /// not taken over (the backend dups it if it must keep it). -1 = none.
-    stdin_fd: i32 = -1,
     /// `--agent`: a per-turn agent instance (no program; `turn` runs the CLI).
     agent: ?AgentSpec = null,
     /// dx-env: the name of the agent's first session (default `default`).
     session: ?[]const u8 = null,
-    /// dx-profiles: `[profiles.<name>]` to resolve; null = instance.profile.
-    profile: ?[]const u8 = null,
-    /// dx-net: `[networks.<name>]` for this instance; null = the profile's
-    /// network, else the default policy.
+    /// dx-net: `[networks.<name>]` for this instance; null = the default
+    /// policy.
     network: ?[]const u8 = null,
-    /// dx-lifecycle: lifecycle policy name; null = the profile's, else
-    /// instance.lifecycle.
-    lifecycle: ?[]const u8 = null,
     /// dx-secrets: `[projects.<name>]` to join (only a listed owner may);
     /// recorded in the launch record, matched by `project:` grants.
     project: ?[]const u8 = null,
@@ -300,9 +274,6 @@ pub const TurnSlots = struct {
     kind_bound: bool = false,
 };
 
-/// A turn a lifecycle schedule tick asks for.
-pub const SchedTurn = struct { name: []const u8, prompt: []const u8 };
-
 /// Turn admission: a queued turn's instance check (Backend.turn_check).
 pub const TurnCheck = struct {
     /// Why the turn cannot run (not an agent instance, hibernated, storage
@@ -442,8 +413,6 @@ pub const EmitResult = struct {
     /// Journaled with `seq` but not fsynced yet: the server holds the reply
     /// until `flush` reports it durable (or the journal blocked).
     pending: bool = false,
-    /// Number of `[actions]` plans this event started.
-    actions: u32 = 0,
     /// The topic is in the namespace of an instance the publisher does not
     /// own: the event goes to the publisher only (not admins, not the
     /// instance's owner), and the answer looks like any other emit.
@@ -454,9 +423,7 @@ pub const Lifecycle = enum { checkpoint, hibernate, @"resume", destroy };
 
 /// User checkpoints (card d5-fork): `checkpoint` (create, list, rm),
 /// `restore` and `fork`.
-/// p6-store: `export` / `import` move a checkpoint to / from the
-/// StorageBackend ([storage]) as instances/<id>/checkpoints/<name>.tar.zst.
-pub const SnapshotOp = enum { create, list, rm, restore, fork, @"export", import };
+pub const SnapshotOp = enum { create, list, rm, restore, fork };
 
 pub const SnapshotRequest = struct {
     op: SnapshotOp,
@@ -467,26 +434,7 @@ pub const SnapshotRequest = struct {
     /// fork: the new instance.
     new_name: ?[]const u8 = null,
     caller: Caller,
-    /// p6-store: the server's token for a deferred reply (export, import);
-    /// 0 = the op answers now (it may block).
-    token: u64 = 0,
 };
-
-/// p6-store: an op answered `.fail` with this code started work on a
-/// worker thread; its reply comes later from `deferred_take` with the
-/// request's token (never sent to a client as is).
-pub const deferred_code = "_deferred";
-
-pub fn deferred(comptime T: type) Outcome(T) {
-    return .{ .fail = .{ .code = deferred_code, .message = "" } };
-}
-
-pub fn isDeferred(f: ErrorBody) bool {
-    return std.mem.eql(u8, f.code, deferred_code);
-}
-
-/// p6-store: a finished deferred op: the reply to the request with `token`.
-pub const DeferredDone = struct { token: u64, result: Outcome(std.json.Value) };
 
 pub const Status = struct {
     mode: []const u8,
@@ -517,9 +465,6 @@ pub const Status = struct {
     /// c4-top: measured instance storage in total and host.storage.
     storage_used: u64 = 0,
     storage_limit: u64 = 0,
-    /// dx-sched: the active [scheduler] policy and the external proposer's
-    /// last exchange; null = not reported. Strings are static.
-    scheduler: ?Scheduler = null,
     /// c4-gc: the last GC run and the running totals; null = not reported.
     gc: ?Gc = null,
     pub const Gc = struct {
@@ -532,22 +477,6 @@ pub const Status = struct {
         bytes_total: u64 = 0,
     };
     pub const Queued = struct { name: []const u8, reason: []const u8 };
-    pub const Scheduler = struct {
-        policy: []const u8,
-        /// "none" unless policy = "external": ok, timeout, unreachable,
-        /// garbage, oversized, stale.
-        external: []const u8 = "none",
-        /// A proposal is in force (else fair-share decides).
-        external_active: bool = false,
-        accepted: u64 = 0,
-        refused: u64 = 0,
-        /// Ids dropped and weights clamped in the last accepted proposal.
-        dropped: u32 = 0,
-        clamped: u32 = 0,
-        /// Wall ms of the last exchange; 0 = none.
-        last_ms: i64 = 0,
-        reservations: u32 = 0,
-    };
     pub const Turns = struct {
         live: u32,
         limit: u32,
@@ -618,9 +547,8 @@ pub const Backend = struct {
         read: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, offset: u64, max: usize) Outcome(ReadResult),
         write: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, opts: WriteOpts) Outcome(u64),
         lifecycle: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: Lifecycle) Outcome([]const u8),
-        /// A client event. `caller` is the publisher: actions it triggers
-        /// may only act on instances the caller may touch, and topics about
-        /// an existing instance (`<id>.*`) are refused (server-only).
+        /// A client event. `caller` is the publisher: topics about an
+        /// existing instance (`<id>.*`) are refused (server-only).
         emit: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, topic: []const u8, source: []const u8, payload: ?std.json.Value) Outcome(EmitResult),
         status: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome(Status),
         /// ok: a note for the operator ("" = none), e.g. settings that
@@ -668,8 +596,8 @@ pub const Backend = struct {
         /// server publishes without journaling (agent.*, turn.*). 0 = none
         /// available; null = the server counts on its own.
         take_seq: ?*const fn (ptr: *anyopaque) u64 = null,
-        /// Journal an event the server sends now (Event.durable) and fire
-        /// its actions; its seq, 0 = not recorded.
+        /// Journal an event the server sends now (Event.durable); its seq,
+        /// 0 = not recorded.
         journal_event: ?*const fn (ptr: *anyopaque, topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32) u64 = null,
         /// Each agent instance's last turn result saved by an earlier run
         /// (asked once at server start). Optional: null = none kept.
@@ -685,10 +613,6 @@ pub const Backend = struct {
         /// Output of `proc` from byte offset `since` (at most `max`).
         proc_read: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize, serial: u64) Outcome(ProcChunk) = null,
         /// An attach began (up) or ended (down): bookkeeping only.
-        /// p6-api: the live `[api] tokens_file`, copied into `arena` (the
-        /// config arena is freed on reload, so the server never keeps a
-        /// borrowed path). null = no API config to ask.
-        api_tokens_file: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const u8 = null,
         proc_attached: ?*const fn (ptr: *anyopaque, instance: []const u8, proc: []const u8, serial: u64, up: bool) void = null,
         /// dx-env (feature `sessions`).
         session_open: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, spec: SessionOpen) Outcome(void) = null,
@@ -706,53 +630,15 @@ pub const Backend = struct {
         /// dx-net: port forwards. `admin`: the caller is an admin (list
         /// shows every owner's). null = unsupported.
         port: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, admin: bool, req: PortRequest) Outcome([]const PortRow) = null,
-        /// dx-sched: the active policy's turn-order hook (null result = v0.2
-        /// round-robin); asked once per pump. null = round-robin.
-        turn_order: ?*const fn (ptr: *anyopaque) ?sched_policy.TurnOrder = null,
-        /// dx-sched: scheduling metadata of a turn queued now on `name`
-        /// (priority, expected memory, owner, profile). null = defaults.
-        turn_meta: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) sched_policy.TurnMeta = null,
-        /// dx-sched: the queued turns, handed over before each tick (what
-        /// an external proposer sees). null = not needed.
-        sched_queue: ?*const fn (ptr: *anyopaque, q: []const sched_external.QueuedTurn) void = null,
-        /// p6-store: deferred replies. `deferred_fd`: an fd that turns
-        /// readable when a deferred op finished (-1 = none); the server
-        /// then calls `deferred_take` for the replies (allocated in
-        /// `arena`). `resume_async`: `resume` that may answer
-        /// `deferred(...)` (a download from the storage backend runs on a
-        /// worker); its later reply is the result object. null = none.
-        deferred_fd: ?*const fn (ptr: *anyopaque) i32 = null,
-        deferred_take: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const DeferredDone = null,
-        resume_async: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, token: u64) Outcome(std.json.Value) = null,
         /// p6-fix: a plain exec on `name` ended (its writes are measured on
         /// the next storage tick, like a turn's). null = nothing to do.
         exec_ended: ?*const fn (ptr: *anyopaque, name: []const u8) void = null,
-        /// p6-fix: scheduled agent turns (lifecycle `turn`) due now; the
-        /// server queues each as a detached turn. null = none.
-        take_sched_turns: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const SchedTurn = null,
     };
 
-    pub fn turnOrder(b: Backend) ?sched_policy.TurnOrder {
-        const f = b.vt.turn_order orelse return null;
-        return f(b.ptr);
-    }
-    pub fn turnMeta(b: Backend, a: std.mem.Allocator, name: []const u8) sched_policy.TurnMeta {
-        const f = b.vt.turn_meta orelse return .{};
-        return f(b.ptr, a, name);
-    }
-    pub fn takeSchedTurns(b: Backend, a: std.mem.Allocator) []const SchedTurn {
-        const f = b.vt.take_sched_turns orelse return &.{};
-        return f(b.ptr, a);
-    }
     pub fn execEnded(b: Backend, name: []const u8) void {
         const f = b.vt.exec_ended orelse return;
         f(b.ptr, name);
     }
-    pub fn schedQueue(b: Backend, q: []const sched_external.QueuedTurn) void {
-        const f = b.vt.sched_queue orelse return;
-        f(b.ptr, q);
-    }
-
     pub fn limits(b: Backend) LiveLimits {
         const f = b.vt.limits orelse return .{};
         return f(b.ptr);
