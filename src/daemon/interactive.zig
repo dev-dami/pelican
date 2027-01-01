@@ -242,9 +242,21 @@ pub fn persistUsage(m: *Modules, now_ms: i64) void {
 /// Null, or why it could not be.
 pub fn wake(m: *Modules, a: std.mem.Allocator, instance: []const u8) ?[]const u8 {
     const e = liveEntry(m, instance) orelse return null;
-    rouse(m, e);
-    if (m.groupFor(instance) == null) return null;
-    return park_mod.ensureLaunchable(m, a, instance, "peck live");
+    // The instance first: while it is frozen its leaf cannot thaw.
+    if (m.groupFor(instance) != null) if (park_mod.ensureLaunchable(m, a, instance, "peck live")) |why| return why;
+    const l = e.live.?;
+    if (l.idle.stage != .awake) {
+        // Waited for, unlike `rouse`: on failure the freeze stays ours, with
+        // its marker and its clock.
+        const failed: ?anyerror = if (leafOf(m, e)) |leaf| (if (cgroup.thaw(leaf, 1000)) |_| null else |err| err) else error.NoCgroup;
+        if (failed) |err| {
+            m.say("peck live {s}: cannot thaw idle Claude: {s}", .{ instance, @errorName(err) });
+            return std.fmt.allocPrint(a, "Claude could not be woken: it is still frozen ({s}); try `pelican run` again", .{@errorName(err)}) catch "Claude could not be woken: it is still frozen";
+        }
+        _ = turn_mod.setMarker(m, instance, idle_marker, false);
+    }
+    l.idle.touch(loop_mod.nowMs());
+    return null;
 }
 
 // ---- idle: freeze, then let go --------------------------------------------------
@@ -1259,4 +1271,179 @@ test "pecks interactive: a reservation that settled to zero is saved, and only a
     try testing.expectEqual(.SUCCESS, linux.errno(linux.unlinkat(m.data_fd, path, 0)));
     try testing.expectEqual(.SUCCESS, linux.errno(linux.mkdirat(m.data_fd, path, 0o700)));
     try testing.expect(!l.record(m, .{ .day = day, .day_tokens = 10 }));
+}
+
+/// A real server over the fixture's modules, stepped by the test itself, so
+/// what happens between two requests is what the test did.
+const Wire = struct {
+    const rundir = @import("rundir.zig");
+    const server_mod = @import("server.zig");
+
+    dir: []const u8,
+    dfd: i32,
+    lock_fd: i32,
+    listen_fd: i32,
+    srv: server_mod.Server,
+    fd: i32,
+    lb: protocol.LineBuffer = .{},
+    next: u64 = 1,
+
+    fn init(w: *Wire, f: *Fixture) !void {
+        const a = f.ar.allocator();
+        w.dir = try std.fmt.allocPrint(a, "/tmp/pelican-pecks-wire-{d}-{d}", .{ linux.getpid(), loop_mod.nowMs() });
+        w.dfd = try rundir.openRunDir(testing.io, w.dir, 0o700, null);
+        w.lock_fd = try rundir.lock(w.dfd);
+        w.listen_fd = (try rundir.bindSocket(w.dfd, 0o600, null)).listen_fd;
+        const sock = try std.fs.path.join(a, &.{ w.dir, rundir.sock_name });
+        w.srv = try server_mod.Server.init(testing.allocator, f.m.backend(), .{ .listen_fd = w.listen_fd, .socket_path = sock, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 60_000 });
+        w.fd = try @import("root.zig").connectUnix(sock);
+        w.lb = .{};
+        w.next = 1;
+        var o = protocol.Obj.init(a);
+        try o.int(a, "version", protocol.version);
+        const hello = try w.call(a, .hello, o.value()) orelse return error.TestUnexpectedResult;
+        try testing.expect(hello.@"error" == null);
+    }
+
+    fn deinit(w: *Wire) void {
+        _ = linux.close(w.fd);
+        w.lb.deinit(testing.allocator);
+        w.srv.deinit();
+        _ = linux.close(w.listen_fd);
+        _ = linux.close(w.lock_fd);
+        _ = linux.close(w.dfd);
+        std.Io.Dir.cwd().deleteTree(testing.io, w.dir) catch {};
+    }
+
+    /// The response, or null when the request is answered by a stream that
+    /// has not ended.
+    fn call(w: *Wire, a: std.mem.Allocator, method: protocol.Method, params: std.json.Value) !?protocol.Response {
+        const id = w.next;
+        w.next += 1;
+        const line = try protocol.encodeAlloc(a, .{ .request = .{ .id = id, .method = method, .params = params } });
+        try testing.expectEqual(line.len, linux.write(w.fd, line.ptr, line.len));
+        for (0..50) |_| {
+            try w.srv.step(5);
+            var pfd = [1]linux.pollfd{.{ .fd = w.fd, .events = linux.POLL.IN, .revents = 0 }};
+            if (linux.poll(&pfd, 1, 0) != 1) continue;
+            const room = try w.lb.writable(testing.allocator, 4096);
+            const r = linux.read(w.fd, room.ptr, room.len);
+            if (linux.errno(r) != .SUCCESS or r == 0) return error.Closed;
+            w.lb.commit(r);
+            while (try w.lb.nextLine()) |got| {
+                const msg = try protocol.decode(a, try a.dupe(u8, got));
+                if (msg == .response and msg.response.id == id) return msg.response;
+            }
+        }
+        return null;
+    }
+
+    fn start(w: *Wire, a: std.mem.Allocator) !protocol.Response {
+        var pty = protocol.Obj.init(a);
+        try pty.int(a, "rows", 24);
+        try pty.int(a, "cols", 80);
+        var o = protocol.Obj.init(a);
+        try o.str(a, "instance", Fixture.name);
+        try o.str(a, "name", proc_name);
+        try o.boolean(a, "agent", true);
+        try o.put(a, "argv", .{ .array = .init(a) });
+        try o.put(a, "pty", pty.value());
+        return try w.call(a, .proc_start, o.value()) orelse error.TestUnexpectedResult;
+    }
+
+    fn attach(w: *Wire, a: std.mem.Allocator, serial: u64) !?protocol.Response {
+        var o = protocol.Obj.init(a);
+        try o.str(a, "instance", Fixture.name);
+        try o.str(a, "proc", proc_name);
+        try o.int(a, "serial", serial);
+        return w.call(a, .proc_attach, o.value());
+    }
+};
+
+test "pecks interactive: a reconnect's answer names the Claude it found, not what takes the name later" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.ar.allocator();
+    const e = try f.addEntry(try f.newLive());
+    e.serial = 7;
+    var w: Wire = undefined;
+    try w.init(&f);
+    defer w.deinit();
+
+    const first = try w.start(a);
+    if (first.@"error") |err| {
+        std.debug.print("reconnect answered {s}: {s}\n", .{ err.code, err.message });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(@as(?u64, 7), protocol.getU64(first.result.?, "serial"));
+    try testing.expectEqual(@as(?bool, true), protocol.getBool(first.result.?, "reconnected"));
+
+    // Claude is replaced before the attach: the old serial reaches nothing.
+    e.serial = 8;
+    const stale = (try w.attach(a, 7)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(protocol.code.not_found, stale.@"error".?.code);
+    try testing.expectEqual(@as(u32, 0), e.attached);
+}
+
+test "pecks interactive: an attach that cannot wake Claude is refused and not counted" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const name = Fixture.name;
+    const e = try f.addEntry(try f.newLive());
+    e.serial = 7;
+    const l = e.live.?;
+
+    // The instance's group and Claude's leaf under it, both as directories.
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    const g = try modules.fakeGroup(a, root, "cg-live", 0);
+    const leaf = try modules.fakeGroup(a, root, "cg-live-leaf", 0);
+    const Set = struct {
+        fn frozen(al: std.mem.Allocator, dir: []const u8, bit: bool, events: bool) !void {
+            const io = testing.io;
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(al, &.{ dir, "cgroup.freeze" }), .data = if (bit) "1\n" else "0\n" });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(al, &.{ dir, "cgroup.events" }), .data = if (events) "populated 1\nfrozen 1\n" else "populated 1\nfrozen 0\n" });
+        }
+    };
+    try Set.frozen(a, g.path, true, true);
+    try Set.frozen(a, leaf.path, true, true);
+    try m.trackGroup(name, g);
+    e.cg_fd = leaf.fd;
+    try m.park.recs.put(m.gpa, try m.gpa.dupe(u8, name), .{ .stage = .parked });
+    l.idle.stage = .frozen;
+    try testing.expect(turn_mod.setMarker(m, name, idle_marker, true));
+
+    var w: Wire = undefined;
+    try w.init(&f);
+    defer w.deinit();
+
+    // The parked instance does not thaw.
+    m.park.fail_thaw = true;
+    const parked = (try w.attach(a, 7)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(protocol.code.invalid_state, parked.@"error".?.code);
+    try testing.expect(std.mem.indexOf(u8, parked.@"error".?.message, "could not be woken") != null);
+    try testing.expectEqual(@as(u32, 0), e.attached);
+    try testing.expectEqual(@as(usize, 0), w.srv.attaches.items.len);
+    // Nothing of Claude's own freeze was touched.
+    try testing.expectEqual(peck_idle.Stage.frozen, l.idle.stage);
+
+    // It thaws, but Claude's own leaf stays frozen.
+    m.park.fail_thaw = false;
+    try Set.frozen(a, g.path, false, false);
+    const idle = (try w.attach(a, 7)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(protocol.code.invalid_state, idle.@"error".?.code);
+    try testing.expect(std.mem.indexOf(u8, idle.@"error".?.message, "Claude could not be woken") != null);
+    try testing.expectEqual(@as(u32, 0), e.attached);
+    try testing.expectEqual(@as(usize, 0), w.srv.attaches.items.len);
+    try testing.expectEqual(peck_idle.Stage.frozen, l.idle.stage);
+    try testing.expect(turn_mod.hasMarker(m, name, idle_marker));
+
+    // The leaf thaws: the same Claude is attached.
+    try Set.frozen(a, leaf.path, true, false);
+    try testing.expect((try w.attach(a, 7)) == null);
+    try testing.expectEqual(@as(u32, 1), e.attached);
+    try testing.expectEqual(@as(usize, 1), w.srv.attaches.items.len);
+    try testing.expectEqual(peck_idle.Stage.awake, l.idle.stage);
+    try testing.expect(!turn_mod.hasMarker(m, name, idle_marker));
 }

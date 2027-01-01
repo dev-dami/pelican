@@ -414,9 +414,9 @@ fn checkPeckRow(ctx: *Ctx, row: std.json.Value, name: []const u8) Failure!void {
     if (!isPeck(row)) return die(ctx, "'{s}' exists but is not a peck; it was left alone", .{name});
 }
 
-/// The peck's row, checked and woken, or "peck not found". `get` and `put`
-/// never create.
-fn existing(ctx: *Ctx, c: *Client, name: []const u8) anyerror!void {
+/// The peck's row, checked and woken, or "peck not found". `get`, `put` and
+/// `live` never create.
+pub fn existing(ctx: *Ctx, c: *Client, name: []const u8) anyerror!void {
     const st = try daemonStatus(ctx, c);
     try requireFull(ctx, st);
     const row = rowNamed(try callOk(ctx, c, .list, null), name) orelse return dieText(ctx, not_found_msg);

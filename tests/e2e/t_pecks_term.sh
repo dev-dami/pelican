@@ -27,13 +27,13 @@ def check(name, ok, why=""):
         print("FAIL " + name + (": " + str(why) if why else ""))
 
 class Daemon:
-    """The wire `peck live` speaks: hello, proc.start/list/attach/input/resize."""
+    """The wire `peck live` speaks: hello, status, list, proc.start/attach/input/resize."""
     def __init__(self, path):
         self.got = bytearray()
         self.requests = []
         self.accept = lambda n: n      # how much of one proc.input is taken
         self.flood = 0                 # output bytes sent on attach
-        self.running = False           # proc.start answers "already live"
+        self.running = False           # proc.start answers a reconnect
         self.attached = threading.Event()
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.bind(path)
@@ -57,13 +57,15 @@ class Daemon:
                 def send(**kw):
                     c.sendall(json.dumps(dict(v=m["v"], id=rid, **kw)).encode() + b"\n")
                 self.requests.append((method, p))
-                if method == "proc.start":
+                if method == "status":
+                    send(result={"rung": "full", "data_dir": "/nonexistent"})
+                elif method == "list":
+                    send(result={"instances": [{"name": "peck-x", "state": "active", "peck": True}]})
+                elif method == "proc.start":
+                    r = {"instance": p["instance"], "proc": "claude", "state": "running", "serial": SERIAL}
                     if self.running:
-                        send(error={"code": "exists", "message": "Claude is already live in this peck"})
-                    else:
-                        send(result={"instance": p["instance"], "proc": "claude", "state": "running", "serial": SERIAL})
-                elif method == "proc.list":
-                    send(result={"procs": [{"name": "claude", "kind": "terminal", "state": "running", "serial": SERIAL}]})
+                        r["reconnected"] = True
+                    send(result=r)
                 elif method == "proc.input":
                     data = base64.b64decode(p.get("data", ""))
                     n = max(0, min(len(data), self.accept(len(data))))

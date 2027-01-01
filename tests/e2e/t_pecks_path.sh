@@ -188,7 +188,7 @@ else
 fi
 
 "$PELICAN" peck live z </dev/null >/dev/null 2>"$work/live.err"; rc=$?
-[[ $rc -eq 1 && "$(cat "$work/live.err")" == "pelican: this repo has no peck yet"* ]] && ok "peck live for a peck that does not exist fails plainly" || { notok "peck live without a peck (got $rc)"; diag "$(cat "$work/live.err")"; }
+[[ $rc -eq 1 && "$(cat "$work/live.err")" == "pelican: peck not found"* ]] && ok "peck live for a peck that does not exist fails plainly" || { notok "peck live without a peck (got $rc)"; diag "$(cat "$work/live.err")"; }
 
 standin="$work/standin"
 mkdir -p "$standin/bin" "$standin/log"
@@ -738,7 +738,7 @@ guards() {
   local v id out set
   # An instance that only has the name is not a peck.
   "$PELICAN" spawn peck-legacy --image host >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
-  for v in open get rm; do refused "an unrelated peck-legacy" "$v" legacy; done
+  for v in open get rm live; do refused "an unrelated peck-legacy" "$v" legacy; done
   [[ "$("$PELICAN" peck list --json)" != *legacy* ]] && ok "peck list --json leaves it out" || notok "peck list --json shows it"
   # Destroying it ourselves succeeds only if none of the above did.
   "$PELICAN" destroy peck-legacy >"$work/spawn.out" 2>&1 && ok "the unrelated instance was still there" || { notok "the unrelated instance was destroyed"; diag "$(cat "$work/spawn.out")"; }
