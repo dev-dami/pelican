@@ -160,7 +160,7 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const res = ca.callStream(a, .proc_attach, o.value(), &out, term.onChunk);
     if (raw) |*r| r.leave();
     raw = null;
-    const r = res catch |e| {
+    const r = res catch {
         if (in.detached.load(.acquire) and !in.lost.load(.acquire)) {
             // A stuck stderr must not keep a detached client around.
             if (!term.writable(2)) return 0;
@@ -168,7 +168,8 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
             if (in.unsent > 0) try ctx.err.print("The last {d} bytes you typed were not sent: Claude is not reading.\n", .{in.unsent});
             return 0;
         }
-        try ctx.err.print("\r\npelican peck live: lost the daemon ({s}); Claude keeps running\n", .{@errorName(e)});
+        // The daemon starts a live Claude again after its own restart.
+        try ctx.err.print("\r\npelican: lost the connection to Claude (did the server restart?). Your conversation is kept; run `pelican run` to get it back.\n", .{});
         return 1;
     };
     if (r.@"error") |e| {

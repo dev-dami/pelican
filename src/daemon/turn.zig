@@ -87,6 +87,9 @@ pub fn deinitRegistry(m: *Modules) void {
         m.gpa.free(e.key_ptr.*);
     }
     m.turns.tokens.deinit(m.gpa);
+    // Emptied by the turns themselves; its table is still allocated.
+    m.turns.map.deinit(m.gpa);
+    egress.secrets.deinitLedger();
     gateway.deinitCa();
 }
 
@@ -1528,19 +1531,15 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         m.killTransient(child, name);
         return be.fail(H, protocol.code.unsupported, "no instance cgroup and no pid namespace: the daemon could not stop what the agent starts");
     }
+    var owned = child;
     var h: be.TurnHandle = .{
-        .exec = .{
-            .pidfd = modules.dupFd(child.pidfd),
-            .stdout_fd = if (child.stdout) |fd| modules.dupFd(fd) else -1,
-            .stderr_fd = if (child.stderr) |fd| modules.dupFd(fd) else -1,
-            .warning = modules.describeReduced(a, child.reduced),
-        },
+        .exec = modules.takeExec(a, &owned),
         .sink = undefined,
         .timeout_ms = if (req.timeout_s) |s| @min(s, 7 * 24 * 3600) * 1000 else config.effectiveTurnTimeoutMs(&m.cfg),
         .kill_fd = if (leaf_fd >= 0) modules.dupFd(leaf_fd) else if (g) |grp| modules.dupFd(grp.fd) else -1,
     };
     m.oomWatch(name, &h.exec, oom_base);
-    iso_backend.destroy(child);
+    iso_backend.destroy(owned);
     meta.last_active_ms = loop_mod.wallMs();
 
     const t = Turn.create(m, name, sess, &ad, am, secret, proxy, gw, meta.created_ms, h.exec.pidfd, if (g) |grp| grp.fd else -1, leaf_fd) catch {

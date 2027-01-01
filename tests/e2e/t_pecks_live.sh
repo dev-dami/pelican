@@ -25,7 +25,9 @@
 # a plain file and a CLAUDE.md after the first exchange, asks a neutral
 # question containing neither marker and reports automatic CLAUDE.md loading
 # and tool-visible files separately, compared against a fresh launch that has
-# the files already there.
+# the files already there. Last, the daemon is stopped (TERM, then KILL) and
+# started again under a live Claude: it must come back with --continue and no
+# prompt, and one ended with `proc kill` must stay ended.
 #
 # PECKS_LIVE_SELFTEST=1 runs only the shared setup and teardown — mock, config,
 # host image, daemon, spawn, exec/write, the leak scan (with a planted key)
@@ -773,6 +775,38 @@ fi
 kill_client live7
 driver_done live7 60
 P hibernate "$inst2" >/dev/null 2>&1
+
+# ---- daemon restart: a live Claude comes back, one ended on purpose does not -
+start_daemon() {
+  (umask 022; exec "$PELICAN" daemon --foreground --cgroup-root "$cg") >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!; own "$daemon_pid"
+  poll 60 P status >/dev/null 2>&1
+}
+new_claude() { local p; p="$(claude_pid "$inst")"; [[ -n $p && $p != "$1" ]]; }
+plan8="$(jq -cn '{argv: [], steps: [
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
+    {op:"linger", secs:120}]}')"
+for how in TERM KILL; do
+  old="$(claude_pid "$inst")"
+  check "restart ($how): Claude is live before" test -n "$old"
+  driver_start "rs$how" 24 80 "$plan8"
+  check "restart ($how): a client is attached" driver_step_ok "rs$how" 0 150 || driver_diag "rs$how"
+  kill "-$how" "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
+  check "restart ($how): the attached client ends" driver_done "rs$how" 60
+  check "restart ($how): it says in one line what to type" \
+    grep -q 'run `pelican run`' "$work/rs$how.client-err" || diag "$(head -c 400 "$work/rs$how.client-err")"
+  check "restart ($how): the daemon is up again" start_daemon || diag "$(tail -20 "$logf" | redact)"
+  check "restart ($how): Claude is back by itself" poll 60 new_claude "$old" || diag "$(grep -a 'peck live' "$logf" | tail -5 | redact)"
+  cmdl="$(tr '\0' ' ' <"/proc/$(claude_pid "$inst")/cmdline" 2>/dev/null)"
+  check "restart ($how): with --continue and no prompt" bash -c '[[ "$1" == *" --continue "* && "$1" != *" -- "* ]]' _ "$cmdl "
+done
+checknot "restart: no failed turn is recorded for the Claude that was cut off" grep -aq 'its interrupted turn is recorded as failed' "$logf"
+P proc kill "$inst" claude >/dev/null 2>&1
+check "ended on purpose: Claude is gone" poll 30 no_claude
+kill -TERM "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
+check "ended on purpose: the daemon is up again" start_daemon
+sleep 5
+check "ended on purpose: Claude does not come back" no_claude
 
 if [[ $failed -gt 0 ]]; then
   diag "daemon log tail:"

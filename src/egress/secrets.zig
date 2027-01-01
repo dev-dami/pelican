@@ -430,6 +430,14 @@ pub fn ledgerAt(gpa: std.mem.Allocator, data_fd: i32) *gateway.Ledger {
     return &ledger_v.?;
 }
 
+/// Daemon teardown, after every gateway has stopped.
+pub fn deinitLedger() void {
+    while (!ledger_lock.tryLock()) std.atomic.spinLoopHint();
+    defer ledger_lock.unlock();
+    if (ledger_v) |*l| l.deinit();
+    ledger_v = null;
+}
+
 fn readLedgerFile(gpa: std.mem.Allocator, data_fd: i32) ?[]u8 {
     const r = linux.openat(data_fd, ledger_file, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0);
     if (linux.errno(r) != .SUCCESS) return null;

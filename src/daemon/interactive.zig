@@ -41,6 +41,9 @@ pub const proc_name = "claude";
 /// The one answer that means "attach to it": the client keys on it.
 pub const exists_msg = "Claude is already live in this peck";
 pub const busy_msg = "another agent is running in this peck";
+/// `instances/<n>/claude.live`: Claude is live. Still there when the daemon
+/// starts, so the daemon stopped under it, and Claude is started again.
+pub const live_marker = "claude.live";
 
 const Snapshot = gateway.Gateway.Snapshot;
 
@@ -86,11 +89,13 @@ pub const Live = struct {
         return l;
     }
 
-    /// Cut the gateway off, join it, save what it counted. Once.
+    /// Claude is over: cut the gateway off, join it, save what it counted.
+    /// Unless the daemon itself is stopping, it does not come back.
     pub fn finalize(l: *Live, m: *Modules) void {
+        if (!m.stopping) _ = turn_mod.setMarker(m, l.instance, live_marker, false);
         const g = l.gw orelse return;
         l.gw = null;
-        l.record(m, g.stopWithUsage());
+        _ = l.record(m, g.stopWithUsage());
     }
 
     /// Count from what is saved now: for a replacement gateway, which starts
@@ -120,27 +125,39 @@ pub const Live = struct {
     /// Save counts `u` (since the start): the provider ledger, the session's
     /// totals and the instance's day count. Each is "count at start + u", so
     /// saving again never counts twice.
-    fn record(l: *Live, m: *Modules, u: Snapshot) void {
-        egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| m.say("peck live {s}: cannot save the gateway ledger: {s}", .{ l.instance, @errorName(e) });
-        const im = m.st.get(l.instance) catch return;
-        if (im.created_ms != l.created_ms) return;
+    /// False: something was not written, so `saved` must not move on.
+    fn record(l: *Live, m: *Modules, u: Snapshot) bool {
+        var ok = true;
+        egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| {
+            m.say("peck live {s}: cannot save the gateway ledger: {s}", .{ l.instance, @errorName(e) });
+            ok = false;
+        };
+        const im = m.st.get(l.instance) catch return ok;
+        if (im.created_ms != l.created_ms) return ok;
         var ar = std.heap.ArenaAllocator.init(m.gpa);
         defer ar.deinit();
         const a = ar.allocator();
-        if (u.day >= l.inst_day and u.day_tokens != 0) {
+        // Also when nothing is counted: a reservation saved while in flight
+        // may have settled to zero, and must not stay on disk.
+        if (u.day >= l.inst_day) {
             const tokens = if (u.day == l.inst_day) l.inst_day_base +| u.day_tokens else u.day_tokens;
-            session_mod.writeInstDay(m, a, l.instance, .{ .day = u.day, .day_tokens = tokens }) catch |e|
+            session_mod.writeInstDay(m, a, l.instance, .{ .day = u.day, .day_tokens = tokens }) catch |e| {
                 m.say("peck live {s}: cannot save the instance's token count: {s}", .{ l.instance, @errorName(e) });
+                ok = false;
+            };
         }
-        var meta = session_mod.read(m, a, l.instance, l.session) orelse return;
+        var meta = session_mod.read(m, a, l.instance, l.session) orelse return ok;
         meta.usage_requests = l.base.usage_requests;
         meta.usage_input_tokens = l.base.usage_input_tokens;
         meta.usage_output_tokens = l.base.usage_output_tokens;
         meta.usage_day = l.base.usage_day;
         meta.usage_day_tokens = l.base.usage_day_tokens;
         turn_mod.addUsage(&meta, u);
-        session_mod.write(m, a, l.instance, l.session, meta) catch |e|
+        session_mod.write(m, a, l.instance, l.session, meta) catch |e| {
             m.say("peck live {s}: cannot save usage: {s}", .{ l.instance, @errorName(e) });
+            ok = false;
+        };
+        return ok;
     }
 };
 
@@ -207,8 +224,7 @@ pub fn persistUsage(m: *Modules, now_ms: i64) void {
         const snap = (l.gw orelse continue).snapshot();
         if (std.meta.eql(snap, l.saved)) continue;
         m.touch(kv.key_ptr.*);
-        l.record(m, snap);
-        l.saved = snap;
+        if (l.record(m, snap)) l.saved = snap;
     };
 }
 
@@ -369,7 +385,7 @@ fn revalidate(m: *Modules, instance: []const u8, e: *proc_mod.Entry, strict: boo
     const holder = m.procs.get(instance) orelse return end(m, e, "its credential gateway cannot be replaced");
     const g = l.gw.?;
     l.gw = null;
-    l.record(m, g.stopWithUsage());
+    _ = l.record(m, g.stopWithUsage());
     l.rebase(m);
     const lfd = m.listenInChildNs(instance, holder.child.pid, holder.net_id, gateway.default_port) catch
         return end(m, e, "its credential gateway cannot be replaced");
@@ -501,10 +517,44 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
         },
         .ok => |ref| {
             going = true;
+            if (!turn_mod.setMarker(m, instance, live_marker, true))
+                m.say("peck live {s}: cannot write {s}: Claude will not come back after a daemon restart", .{ instance, live_marker });
             m.say("peck live {s}: claude started (session {s})", .{ instance, sess });
             return .{ .ok = ref };
         },
     }
+}
+
+/// At daemon start: every Claude that was live when the last daemon stopped
+/// is started again, with `--continue` and no prompt. The marker goes before
+/// the try, so a Claude that cannot run is tried once per daemon start.
+pub fn restartLive(m: *Modules) void {
+    var ar = std.heap.ArenaAllocator.init(m.gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ids = m.st.reg.list(a) catch return;
+    for (ids) |id| {
+        if (!turn_mod.hasMarker(m, id, live_marker)) continue;
+        if (!turn_mod.setMarkerDurable(m, id, live_marker, false)) continue;
+        if (turn_mod.userHibernated(m, id)) continue;
+        if (restartOne(m, a, id)) |why|
+            m.say("peck live {s}: claude was not restarted ({s}); `pelican run` starts it", .{ id, why });
+    }
+}
+
+fn restartOne(m: *Modules, a: std.mem.Allocator, instance: []const u8) ?[]const u8 {
+    const meta = m.st.get(instance) catch |e| return @errorName(e);
+    // A clean stop put the peck to sleep.
+    if (meta.state == .evicted) switch (m.resumeForTurn(a, instance)) {
+        .fail => |f| return f.message,
+        .ok => {},
+    };
+    // The next client to attach sets its own size.
+    const spec: proc_mod.ProcSpec = .{ .name = proc_name, .argv = &.{}, .pty = .{ .rows = 24, .cols = 80 }, .agent = true };
+    return switch (start(m, a, instance, spec)) {
+        .fail => |f| f.message,
+        .ok => null,
+    };
 }
 
 /// The interactive command line. `extra` (e.g. `--`, prompt) comes last.
@@ -912,8 +962,8 @@ test "pecks interactive: finalize counts once; revoke, stop and teardown all fin
     const l = try f.newLive();
     const e = try f.addEntry(l);
     const u: Snapshot = .{ .requests = 2, .input_tokens = 30, .output_tokens = 7, .day = day, .day_tokens = 37 };
-    l.record(m, u);
-    l.record(m, u);
+    _ = l.record(m, u);
+    _ = l.record(m, u);
     var got = session_mod.read(m, a, name, "default").?;
     try testing.expectEqual(@as(u64, 3), got.usage_requests);
     try testing.expectEqual(@as(u64, 130), got.usage_input_tokens);
@@ -1052,4 +1102,53 @@ test "pecks interactive: argv and environment" {
     }
     try testing.expectEqual(@as(usize, 1), home);
     try testing.expectEqual(@as(usize, 1), proxy);
+}
+
+test "pecks interactive: the live marker goes when Claude ends, and stays when the daemon stops" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const name = Fixture.name;
+    try testing.expect(turn_mod.setMarker(m, name, live_marker, true));
+    const stopped = try f.newLive();
+    defer stopped.destroy(m.gpa);
+    m.stopping = true;
+    stopped.finalize(m);
+    try testing.expect(turn_mod.hasMarker(m, name, live_marker));
+    m.stopping = false;
+    const ended = try f.newLive();
+    defer ended.destroy(m.gpa);
+    ended.finalize(m);
+    try testing.expect(!turn_mod.hasMarker(m, name, live_marker));
+}
+
+test "pecks interactive: a Claude that cannot start again is tried once" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    // No credentials here, so the start is refused.
+    try testing.expect(turn_mod.setMarker(m, Fixture.name, live_marker, true));
+    restartLive(m);
+    try testing.expect(!turn_mod.hasMarker(m, Fixture.name, live_marker));
+    try testing.expect(!isLive(m, Fixture.name));
+}
+
+test "pecks interactive: a reservation that settled to zero is saved, and only a save moves on" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const name = Fixture.name;
+    const l = try f.newLive();
+    defer l.destroy(m.gpa);
+    const day = l.inst_day;
+    try testing.expect(l.record(m, .{ .day = day, .day_tokens = 300 }));
+    try testing.expectEqual(@as(u64, 800), session_mod.instDayTokens(m, a, name, day));
+    try testing.expect(l.record(m, .{ .day = day, .day_tokens = 0 }));
+    try testing.expectEqual(@as(u64, 500), session_mod.instDayTokens(m, a, name, day));
+    // A directory where the count goes: the write fails and is reported.
+    const path = "instances/" ++ name ++ "/usage.json";
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.unlinkat(m.data_fd, path, 0)));
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mkdirat(m.data_fd, path, 0o700)));
+    try testing.expect(!l.record(m, .{ .day = day, .day_tokens = 10 }));
 }

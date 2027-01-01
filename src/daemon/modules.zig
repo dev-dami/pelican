@@ -253,6 +253,8 @@ pub const Modules = struct {
     cg_gen_next: u64 = 0,
     /// Consecutive failed limit decreases per instance (quarantine).
     limit_fails: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The daemon is stopping: what ends now was not ended by anyone.
+    stopping: bool = false,
     /// Instances re-adopted after a daemon restart: their cgroup and
     /// processes live on, but there is no launch handle (no exec).
     adopted: std.StringHashMapUnmanaged(?*egress.Proxy) = .empty,
@@ -532,11 +534,13 @@ pub const Modules = struct {
         }
         if (settings.probe_rung) m.probeLaunch();
         if (m.networkNote().len > 0) m.say("WARNING: {s}", .{m.networkNote()});
+        interactive.restartLive(m);
         return m;
     }
 
     pub fn deinit(self: *Modules) void {
         // First: live Claude gateways stop and save while everything is open.
+        self.stopping = true;
         interactive.shutdownAll(self);
         net_mod.deinit(self);
         self.reasons.deinit();
@@ -1662,7 +1666,8 @@ pub const Modules = struct {
                     // contradicted by a "daemon restarted" one.
                     .recorded => _ = turn_mod.setMarker(self, id, turn_mod.turn_running_file, false),
                     .running => self.publishOrphanTurn(id),
-                    .none => if (self.agent_orphans.contains(id)) self.publishOrphanTurn(id),
+                    // (What was killed under a live Claude was no turn.)
+                    .none => if (self.agent_orphans.contains(id) and !turn_mod.hasMarker(self, id, interactive.live_marker)) self.publishOrphanTurn(id),
                 }
                 if (meta.state == .created) _ = self.st.resumeInstance(ar.allocator(), id) catch |e|
                     self.say("restart: settle created agent instance {s}: {s}", .{ id, @errorName(e) });
@@ -3670,16 +3675,12 @@ pub const Modules = struct {
             return be.fail(H, protocol.code.unsupported, no_containment_msg);
         }
         // The server owns the fds; isolation keeps only its policy ref.
-        var h: be.ExecHandle = .{
-            .pidfd = dupFd(child.pidfd),
-            .stdout_fd = if (child.stdout) |fd| dupFd(fd) else -1,
-            .stderr_fd = if (child.stderr) |fd| dupFd(fd) else -1,
-            .warning = describeReduced(a, child.reduced),
-            .cg_fd = cg_fd,
-        };
+        var owned = child;
+        var h = takeExec(a, &owned);
+        h.cg_fd = cg_fd;
         cg_keep = true;
         self.oomWatch(name, &h, oom_base);
-        iso_backend.destroy(child);
+        iso_backend.destroy(owned);
         meta.last_active_ms = loop_mod.wallMs();
         return .{ .ok = h };
     }
@@ -5261,6 +5262,8 @@ pub const Modules = struct {
 
     fn shutdown(p: *anyopaque, a: std.mem.Allocator) void {
         const self = me(p);
+        // Claude is stopped with the rest, and comes back at the next start.
+        self.stopping = true;
         if (self.adm.dirty) admission.saveLearner(self);
         var names: std.ArrayList([]const u8) = .empty;
         var it = self.procs.keyIterator();
@@ -6166,6 +6169,22 @@ fn setFsizeAll(cg_fd: i32, limit: u64) void {
         }
     };
     cgroup.eachProcTree(cg_fd, Each{ .lim = fsizeValues(limit) }, Each.each);
+}
+
+/// The handle of a child just launched. Its descriptors move to the handle
+/// (already close-on-exec). Not duplicated: with none left a dup fails after
+/// a successful launch, and the child is then never collected.
+pub fn takeExec(a: std.mem.Allocator, child: *isolation.Child) be.ExecHandle {
+    const h: be.ExecHandle = .{
+        .pidfd = child.pidfd,
+        .stdout_fd = child.stdout orelse -1,
+        .stderr_fd = child.stderr orelse -1,
+        .warning = describeReduced(a, child.reduced),
+    };
+    child.pidfd = -1;
+    child.stdout = null;
+    child.stderr = null;
+    return h;
 }
 
 pub fn dupFd(fd: i32) i32 {
@@ -7913,4 +7932,28 @@ test "jf2-root2: the daemon opens runtime.data_dir from the config and status sh
     // The store lives there; the default dir was never made.
     try cwd.access(io, moved, .{});
     try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fs.path.join(a, &.{ root, "data" }), .{}));
+}
+
+test "takeExec: with no descriptor left the child is still collectable" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var p: [2]i32 = undefined;
+    var q: [2]i32 = undefined;
+    for ([_]*[2]i32{ &p, &q }) |x| try std.testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(x, .{ .CLOEXEC = true })));
+    defer for ([_]i32{ p[0], p[1], q[0], q[1] }) |fd| {
+        _ = linux.close(fd);
+    };
+    var child: isolation.Child = .{ .pid = 1, .pidfd = p[1], .rung = .limits_only };
+    child.stdout = p[0];
+    child.stderr = q[0];
+    var old: linux.rlimit = undefined;
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &old)));
+    // Nothing can be opened or duplicated under this limit.
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &.{ .cur = 0, .max = old.max })));
+    const h = takeExec(ar.allocator(), &child);
+    _ = linux.setrlimit(.NOFILE, &old);
+    try std.testing.expectEqual(p[1], h.pidfd);
+    try std.testing.expectEqual(p[0], h.stdout_fd);
+    try std.testing.expectEqual(q[0], h.stderr_fd);
+    try std.testing.expect(child.pidfd == -1 and child.stdout == null and child.stderr == null);
 }

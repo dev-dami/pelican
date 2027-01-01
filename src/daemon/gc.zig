@@ -450,6 +450,9 @@ pub const InstOut = struct { report: Report = .{}, skipped: []const u8 = "" };
 fn runInstance(m: *Modules, a: std.mem.Allocator, name: []const u8, dry_run: bool, max_entries: u32) InstOut {
     const meta = m.st.get(name) catch return .{ .skipped = "no such instance" };
     if (meta.state == .destroyed) return .{ .skipped = "destroyed" };
+    // A live Claude records no session id here, so nothing says which
+    // transcript can still be resumed: a peck's are all kept.
+    if (@import("net.zig").isPeck(m, name)) return .{ .skipped = "a peck keeps its conversations" };
     if (m.turns.map.contains(name) or !std.mem.eql(u8, turn_mod.turnState(m, name), "idle"))
         return .{ .skipped = "a turn is running" };
     // Live sessions: every record must be readable, else the live set is
@@ -865,4 +868,15 @@ test "sweep: the entry limit cuts the walk and switches the byte cap off" {
     const r = try sweep(a, tmp.dir.handle, linux.geteuid(), &.{}, &.{}, .{ .keep_days = 30, .max_bytes = 50, .closed_days = 7 }, now, true, 3);
     try testing.expect(r.cut);
     try testing.expectEqual(@as(u64, 0), r.files);
+}
+
+test "gc: a peck's transcripts are never looked at" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try @import("modules.zig").testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer @import("modules.zig").dropTestModules(m);
+    try std.testing.expect(m.backend().spawn(a, .{ .name = "peck-gc1" }) == .ok);
+    try std.testing.expect(turn_mod.setMarker(m, "peck-gc1", @import("net.zig").peck_file, true));
+    try std.testing.expectEqualStrings("a peck keeps its conversations", runInstance(m, a, "peck-gc1", false, 100).skipped);
 }
