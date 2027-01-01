@@ -3309,6 +3309,9 @@ pub const Modules = struct {
         // A live Claude: no turn is started or left queued behind it.
         if (interactive.isLive(me(p), name))
             out.err = .{ .code = protocol.code.busy, .message = interactive.busy_msg };
+        // A refused peck takes no turn and keeps none queued.
+        if (net_mod.peckRefusal(me(p), name)) |why|
+            out.err = .{ .code = protocol.code.invalid_state, .message = why };
         return out;
     }
 

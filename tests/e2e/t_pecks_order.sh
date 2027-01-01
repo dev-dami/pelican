@@ -127,6 +127,8 @@ inst="$(P list --json | sed -n 's/.*"name":"\(peck-[a-z0-9-]*\)".*/\1/p' | head 
 [[ -n $inst ]] && ok "the peck exists ($inst)" || { notok "no peck after run"; echo "1..$n"; exit 1; }
 out="$(P allow granted.invalid 2>&1)" && ok "allow granted.invalid" || { notok "allow"; diag "$out"; }
 locked "after allow"
+# One validator: a capital and a trailing dot name the same host everywhere.
+out="$(P allow Granted.INVALID. 2>&1)" && ok "allow Granted.INVALID. is the same domain" || { notok "allow with capitals and a trailing dot"; diag "$out"; }
 pid0="$(claude_pid)"
 run_ok "reconnect"
 [[ -n $pid0 && "$(claude_pid)" == "$pid0" ]] && ok "reconnect kept the same Claude (pid $pid0)" || notok "reconnect: Claude pid '$pid0' then '$(claude_pid)'"
@@ -171,18 +173,40 @@ for mode in allow host; do
   refused "network $mode: peck allow" peck allow "$id" more.invalid
   refused "network $mode: exec" exec "$inst" -- true
   refused "network $mode: proc start" proc start "$inst" web -- sleep 5
+  # `turn` names the instance "instance", `exec` names it "name".
+  refused "network $mode: turn" turn "$inst" hi
   cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
 done
 run_ok "with the network locked again"
 locked "with the network locked again"
 
-# A peck still running with the open proxy of an older config.
+# A peck program is refused at spawn, so no peck ever gets an open proxy.
 P config set security.network allow >/dev/null 2>&1; P config reload >/dev/null 2>&1
-P spawn peck-stale --image host --agent claude -- sleep 600 >"$work/ref.out" 2>&1 || diag "$(cat "$work/ref.out")"
+refused "a peck program on an open network" spawn peck-stale --image host --agent claude -- sleep 600
+[[ "$(P peck list --json)" != *stale* ]] && ok "and no peck was left behind" || notok "peck-stale was left behind"
 cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
-timeout 60 "$PELICAN" peck open stale >"$work/ref.out" 2>&1; rc=$?
-[[ $rc -eq 1 ]] && grep -q 'network of an older config' "$work/ref.out" && ok "a peck still behind an older config's proxy is refused" || { notok "older proxy (got $rc)"; diag "$(cat "$work/ref.out")"; }
-P destroy peck-stale >/dev/null 2>&1
+
+# A service that outlives the daemon, then a daemon that comes back with an
+# open network: it is stopped, never given the ordinary proxy.
+P proc start "$inst" svc -- sleep 600 >"$work/ref.out" 2>&1 && ok "a service in the peck" || { notok "proc start svc"; diag "$(cat "$work/ref.out")"; }
+svc="$(P proc ls "$inst" --json 2>/dev/null | sed -n 's/.*"name":"svc"[^}]*"pid":\([0-9]*\).*/\1/p' | head -1)"
+stop "$daemon_pid" KILL
+sed 's/^network = "deny"/network = "allow"/' "$work/cfg.locked" >"$PELICAN_CONFIG_DIR/pelican.toml"
+start_daemon && ok "daemon restarted with an open network" || { notok "daemon restart"; diag "$(tail -20 "$logf")"; }
+grep -q 'not re-adopted: this server gives its sandboxes a network' "$logf" && ok "the log says why the peck was stopped" || { notok "no reason for the peck in the log"; diag "$(grep -a 'restart:' "$logf" | tail -8)"; }
+[[ -n $svc ]] && ! kill -0 "$svc" 2>/dev/null && ok "its service was stopped" || notok "the service (pid '$svc') still runs"
+stop "$daemon_pid"
+cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; start_daemon || notok "daemon back on the locked network"
+run_ok "the stopped peck, on a locked network again"
+
+# A peck stays one when its sessions are closed.
+P spawn peck-bare --image host --agent claude >"$work/ref.out" 2>&1 || diag "$(cat "$work/ref.out")"
+P session close peck-bare default >"$work/ref.out" 2>&1 && ok "close the peck's session" || { notok "session close"; diag "$(cat "$work/ref.out")"; }
+[[ "$(P peck list --json)" == *'"bare"'* ]] && ok "it is still listed as a peck" || notok "it stopped being a peck"
+P config set security.network allow >/dev/null 2>&1; P config reload >/dev/null 2>&1
+refused "a peck with no session: exec" exec peck-bare -- true
+cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
+P destroy peck-bare >/dev/null 2>&1
 
 echo "1..$n"
 if [[ $failed -ne 0 ]]; then echo "# FAILED $failed of $n"; grep -a 'restart:\|net: \|peck' "$logf" | tail -30 | sed 's/^/# /'; exit 1; fi
