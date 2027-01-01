@@ -48,8 +48,8 @@ zig build -Doptimize=ReleaseSmall
 sh packaging/install.sh          # restarts the service if the binary changed
 ```
 
-Your key, config and pecks stay. The restart stops a Claude that is working; the
-next `pelican run` continues the conversation.
+Your key, config and pecks stay. The restart interrupts a Claude that is working;
+the next `pelican run` continues the conversation.
 
 On the laptop, fetch the script again:
 
