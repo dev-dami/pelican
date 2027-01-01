@@ -98,6 +98,17 @@ check "a is still asleep" has "$(state a)" evicted
 check "the user's hold stays" test -e "$inst/agent.hibernated"
 check "the saved service stays, unchanged" test "$(cat "$saved" 2>/dev/null)" = "$before"
 
+# The same through the command `pelican run` uses to wake a peck.
+P proc kill b one >/dev/null
+sleep 2
+check "a peck for the client verbs" eval 'P peck open late1 >/dev/null && P proc start peck-late1 web --restart always -- sleep 600 >/dev/null'
+check "it is put to sleep" eval 'P hibernate peck-late1 >/dev/null'
+check "b takes the slot again" eval 'P proc start b one -- sleep 600 >/dev/null'
+r=$(P peck open late1)
+rc=$?
+check "peck open on a full server fails" test "$rc" != 0
+check "and says why, not just that it is asleep" has "$r" "$full"
+
 P proc kill b one >/dev/null
 sleep 2
 check "with room, resume works" eval 'P resume a >/dev/null'
