@@ -263,7 +263,7 @@ test "canonicalPath, allowedCall, validExtraPath, parseLength" {
     try testing.expect(gw.allowedCall(.openai, "GET", "/responses/x", extra));
     try testing.expect(!gw.allowedCall(.openai, "POST", "/responses/x", extra));
     try testing.expect(gw.validExtraPath("POST /anthropic/v1/messages/batches"));
-    try testing.expect(gw.validExtraPath("GET /openai/v1/files"));
+    try testing.expect(!gw.validExtraPath("GET /openai/v1/files"));
     for ([_][]const u8{ "post /anthropic/v1/x", "POST /v1/x", "POST /anthropic/v1/../x", "POST /anthropic/v1/x?y=1", "POST", " /anthropic/v1/x", "POST /anthropic" }) |x|
         try testing.expect(!gw.validExtraPath(x));
     try testing.expectEqual(@as(?u64, 12), gw.parseLength("12"));
