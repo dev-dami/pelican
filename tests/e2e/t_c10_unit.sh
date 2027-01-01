@@ -46,6 +46,13 @@ grp="ptgr$tag"; grp="${grp:0:31}"
 mark="c10unit-$tag-$RANDOM"
 base="$(mktemp -d /var/lib/pelican-test-c10unit-XXXXXX)"   # outside PrivateTmp
 sbase="$(basename "$base")"
+# The daemon's own cgroup root, never the live default /sys/fs/cgroup/pelican:
+# mkdir fails if it already exists, so whatever ends up in it is this run's.
+CG="/sys/fs/cgroup/pelican-test-c10unit-$$"
+mkdir "$CG" || { echo "Bail out! cannot create $CG"; rm -rf "$base"; exit 1; }
+for c in cpu memory pids; do
+  if grep -qw "$c" /sys/fs/cgroup/cgroup.subtree_control; then echo "+$c" >"$CG/cgroup.subtree_control"; fi
+done
 units=()
 sb_created=0 grp_created=0
 
@@ -58,6 +65,7 @@ cleanup() {
   kill_mark "$mark" "$sb"
   if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_c10_unit: could not delete user $sb" >&2; fi
   if [[ $grp_created -eq 1 ]]; then groupdel "$grp" 2>/dev/null || echo "t_c10_unit: could not delete group $grp" >&2; fi
+  kill_cgroup_tree "$CG"
   rm -rf "$base"
 }
 trap cleanup EXIT
@@ -117,7 +125,7 @@ start_unit() {
   systemd-run --quiet --unit="$name" "${p[@]}" \
     -p "StandardOutput=append:$LOG" -p "StandardError=append:$LOG" \
     --setenv=PELICAN_CONFIG_DIR="$base/etc" --setenv=PELICAN_DATA_DIR="$base/data" --setenv=PELICAN_RUN_DIR="$RUN" \
-    "$PELICAN" daemon --foreground
+    "$PELICAN" daemon --foreground --cgroup-root "$CG/root"
 }
 P() { PELICAN_RUN_DIR="$RUN" PELICAN_CONFIG_DIR="$base/etc" PELICAN_DATA_DIR="$base/data" timeout 30 "$PELICAN" "$@"; }
 wait_up() { # $1 unit: 0 when status answers, 1 when the unit died or 10 s passed

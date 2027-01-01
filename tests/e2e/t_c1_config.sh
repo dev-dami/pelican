@@ -32,7 +32,10 @@ grep -q '^memory = "8GiB"$' "$cfg" || fail "file content after set"
 # write lands only there, never in the live /etc/pelican or XDG config.
 envd="$tmp/envdir"
 declare -A sum_before=()
-for f in /etc/pelican/pelican.toml "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/pelican/pelican.toml"; do
+# The live /etc/pelican is another tenant's; only a run that opts in reads it.
+live=()
+[[ ${PELICAN_E2E_LIVE:-0} == 1 ]] && live=(/etc/pelican/pelican.toml)
+for f in "${live[@]}" "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/pelican/pelican.toml"; do
   if [[ -e "$f" ]]; then sum_before["$f"]="$(sha256sum "$f")"; else sum_before["$f"]="absent"; fi
 done
 PELICAN_CONFIG_DIR="$envd" "$P" config set host.cpu 1.5 || fail "set with PELICAN_CONFIG_DIR"
@@ -43,14 +46,14 @@ PELICAN_CONFIG_DIR="$envd" "$P" config init >/dev/null || fail "init with PELICA
 [[ -s "$envd/pelican.toml" ]] || fail "PELICAN_CONFIG_DIR init did not write there"
 # Elevated (sudo) root: the env overrides are ignored with a note. Checked
 # without writing: init without --force on the existing live file refuses.
-if [[ $(id -u) -eq 0 && -f /etc/pelican/pelican.toml ]]; then
+if [[ ${PELICAN_E2E_LIVE:-0} == 1 && $(id -u) -eq 0 && -f /etc/pelican/pelican.toml ]]; then
   rm -f "$envd/pelican.toml"
   out="$(SUDO_USER=nobody PELICAN_CONFIG_DIR="$envd" "$P" config init 2>&1)" && fail "elevated init over the live file succeeded"
   [[ "$out" == *"ignoring PELICAN_CONFIG_DIR/PELICAN_CONFIG"* ]] || fail "elevated note missing: $out"
   [[ "$out" == *"/etc/pelican/pelican.toml already exists"* ]] || fail "elevated init did not target /etc/pelican: $out"
   [[ ! -e "$envd/pelican.toml" ]] || fail "elevated init followed PELICAN_CONFIG_DIR"
 else
-  echo "note: elevated-env check skipped (needs root and an existing /etc/pelican/pelican.toml)"
+  echo "note: elevated-env check skipped (it reads the live /etc/pelican; set PELICAN_E2E_LIVE=1 to run it)"
 fi
 # init --force replaces only a file named pelican.toml.
 echo 'keep = 1' >"$tmp/other.toml"
