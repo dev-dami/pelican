@@ -16,6 +16,8 @@ trees_file=
 applied_file=
 checked=
 format=
+control=
+probed=
 
 # Repository redirects from the environment would point us at another repo.
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
@@ -151,6 +153,25 @@ control_dir() {
 	printf '%s' "$dir"
 }
 
+# OpenSSH prints what it has to ask, such as "Confirm user presence for key
+# ...", only when its stderr is a terminal, and `remote` pipes ssh's stderr
+# through `relay`. So on a terminal, with a control directory and no shared
+# connection yet, one plain connect is made first with ssh's stderr left where
+# it is; the call after it reuses that connection. Without a control directory
+# nothing is shared, so a second connection would ask for a touch of its own.
+# It is tried once per run: ssh's own error is on screen already when it fails,
+# and that status is the call's, so it is not tried again. `put` holds the
+# bundle on stdin, so the connect reads /dev/null; a prompt reads /dev/tty.
+preconnect() {
+	[ -z "$probed" ] || return 0
+	probed=yes
+	[ -t 2 ] || return 0
+	[ -n "$control" ] || return 0
+	ssh -O check -o "ControlPath=$control" -- "$dest" </dev/null >/dev/null 2>&1 && return 0
+	# Nothing of it may reach the caller's stdout, which carries answers.
+	ssh -T "$@" -- "$dest" true </dev/null >/dev/null
+}
+
 # remote <verb> [args]: run `pelican peck ...` on the server, or here.
 remote() {
 	if [ -z "$dest" ]; then
@@ -166,11 +187,14 @@ remote() {
 	for arg in peck "$@"; do
 		line="$line $(quote_arg "$arg")"
 	done
+	control=
 	if sockets=$(control_dir); then
-		set -- -o ControlMaster=auto -o "ControlPath=$sockets/%C" -o ControlPersist=60
+		control=$sockets/%C
+		set -- -o ControlMaster=auto -o "ControlPath=$control" -o ControlPersist=60
 	else
 		set -- -o ControlMaster=no -o ControlPath=none
 	fi
+	preconnect "$@" || return $?
 	# ssh's stderr is passed on as it comes, because it may be asking for a
 	# touch. The reader stops at the end mark and not at end of file, which a
 	# child ssh leaves behind could hold off for as long as it lives.

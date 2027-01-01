@@ -9,8 +9,10 @@
 # old, apply works twice and its second work merges on top of the first, allow
 # and rm answer, errors use public names, ssh's "Shared connection ... closed."
 # never reaches the user, apply never moves a branch the user or a worktree is
-# using and never drops a commit Claude made in the peck, and no escape
-# sequence reaches the terminal.
+# using and never drops a commit Claude made in the peck, no escape sequence
+# reaches the terminal, and a user with a hardware key sees the question their
+# key asks, once per run, because the first connect keeps ssh's stderr on the
+# terminal.
 #
 # Creates: a mktemp dir under /tmp, cgroup
 # /sys/fs/cgroup/pelican-test-pecksedges-<pid> and a throwaway sshd. Removes
@@ -515,6 +517,93 @@ out="$(L timeout 30 sh "$repo/src/client/pecks.sh" list 2>&1)"; rc=$?
 took=$((SECONDS - t0))
 check "11: a real ssh that leaves a master behind returns at once" eval '[[ $rc -eq 0 && $took -lt 20 ]]'
 check "11: ...and the master was left (control)" "$work/bin/ssh" -O check pecks-test
+
+# ---------------------------------------------------------------- a hardware key
+# OpenSSH prints "Confirm user presence for key ..." only when its stderr is a
+# terminal, and the client pipes ssh's stderr through `relay`. So the first
+# connect of a run is made with ssh's stderr left on the terminal: once, only
+# with a control directory that can share it, and never for a stderr that is a
+# file. The stand-in below asks for a touch on a connect, as OpenSSH does, only
+# when its stderr is a terminal, and says noise on every `-O` call.
+mkdir -p "$work/keybin" "$work/failbin"
+cat >"$work/keybin/ssh" <<EOF
+#!/bin/sh
+if [ "\$1" = -O ]; then
+  printf '%s\n' "check: \$*" >>"\$CALLS"
+  echo "master-check on stdout"
+  echo "master-check on stderr" >&2
+  [ -e "\$SHARED" ]
+  exit \$?
+fi
+printf '%s\n' "connect: \$*" >>"\$CALLS"
+if [ -t 2 ]; then
+  printf 'Confirm user presence for key ED25519 SHA256:pecktouch\r\n' >&2
+  [ -z "\$KEEPSHARED" ] || : >"\$SHARED"
+fi
+case \$* in
+*" 'open' "*)
+  # So that a run goes on to its second call: the peck already has work.
+  for last; do :; done
+  last=\${last##* }
+  last=\${last#\'}; last=\${last%\'}
+  printf '{"id":"%s","new":false,"state":"active"}\n' "\$last"
+  ;;
+*) printf '[]\n' ;;
+esac
+EOF
+chmod 755 "$work/keybin/ssh"
+keycalls="$work/key.calls" keyshared="$work/key.shared"
+: >"$keycalls"; rm -f "$keyshared"
+out="$(L env CALLS="$keycalls" SHARED="$keyshared" KEEPSHARED=1 PATH="$work/keybin:/usr/bin:/bin" \
+  script -qec "sh '$repo/src/client/pecks.sh' list" /dev/null 2>&1)"; rc=$?
+check "12: on a terminal, the first connect leaves ssh's stderr on the terminal" \
+  eval '[[ $rc -eq 0 ]] && has "Confirm user presence for key"'
+check "12: ...it asks for no terminal of its own and returns nothing from a peck" \
+  eval 'grep -q "^connect: -T .*-- pecks-test true\$" "$keycalls"'
+check "12: ...what the shared connection says is dropped, and list still answers" \
+  eval 'hasno master-check && has "[]"'
+: >"$keycalls"; rm -f "$keyshared"
+out="$(L env CALLS="$keycalls" SHARED="$keyshared" PATH="$work/keybin:/usr/bin:/bin" \
+  script -qec "sh '$repo/src/client/pecks.sh' run" /dev/null 2>&1)"; rc=$?
+check "12: a run asks for a touch once, although nothing is shared afterwards" \
+  eval '[[ $rc -eq 0 && $(grep -c "Confirm user presence" <<<"$out") -eq 1 ]]'
+check "12: ...and only the first of its three calls made a connection" \
+  test "$(grep -c '^connect: ' "$keycalls")" -eq 3
+: >"$keycalls"; rm -f "$keyshared"
+L env CALLS="$keycalls" SHARED="$keyshared" PATH="$work/keybin:/usr/bin:/bin" \
+  sh "$repo/src/client/pecks.sh" list >"$work/key.out" 2>"$work/key.err" </dev/null; rc=$?
+check "12: with stderr on a file there is no first connect and no check" \
+  eval '[[ $rc -eq 0 && $(grep -c "^check: " "$keycalls") -eq 0 && $(grep -c "^connect: " "$keycalls") -eq 1 ]]'
+check "12: ...and ssh's ask never was for a file" \
+  eval '[[ ! -s "$work/key.err" && "$(cat "$work/key.out")" == "[]" ]]'
+cat >"$work/failbin/ssh" <<EOF
+#!/bin/sh
+if [ "\$1" = -O ]; then
+  printf '%s\n' "check: \$*" >>"\$CALLS"
+  exit 1
+fi
+printf '%s\n' "connect: \$*" >>"\$CALLS"
+echo 'Confirm user presence for key ED25519 SHA256:pecktouch' >&2
+echo 'ssh: connect to host pecks-test port 22: no route to host' >&2
+exit \${SAY:-255}
+EOF
+chmod 755 "$work/failbin/ssh"
+: >"$keycalls"
+out="$(L env CALLS="$keycalls" PATH="$work/failbin:/usr/bin:/bin" \
+  script -qec "sh '$repo/src/client/pecks.sh' list" /dev/null 2>&1)"; rc=$?
+check "12: a first connect that fails is not tried again" \
+  eval '[[ $rc -eq 1 && $(grep -c "^connect: " "$keycalls") -eq 1 ]]'
+check "12: ...its error shows once, and the verdict of a call that cannot reach shows once" \
+  eval '[[ $(grep -c "no route to host" <<<"$out") -eq 1 && $(grep -c "cannot reach pecks-test" <<<"$out") -eq 1 ]]'
+out="$(L env CALLS="$keycalls" SAY=3 PATH="$work/failbin:/usr/bin:/bin" \
+  script -qec "sh '$repo/src/client/pecks.sh' list" /dev/null 2>&1)"; rc=$?
+check "12: ...an ssh that fails in its own way still ends with that one error" \
+  eval '[[ $rc -eq 1 && $(grep -c "no route to host" <<<"$out") -eq 1 ]] && hasno "cannot reach"'
+# What the check costs: one ssh process, which asks the master itself.
+shared_ok=yes
+t0=$(date +%s%N)
+for _ in 1 2 3 4 5; do "$work/bin/ssh" -O check pecks-test >/dev/null 2>&1 || shared_ok=no; done
+diag "the check against a live master ($shared_ok) took $(( ($(date +%s%N) - t0) / 5000000 )) ms each"
 
 # ---------------------------------------------------------------- rm
 out="$(C rm 2>&1)"; rc=$?
