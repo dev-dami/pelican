@@ -112,36 +112,48 @@ pub const State = struct {
 
 // ---------------------------------------------------------------- policy
 
-/// The network name an instance was spawned with (cached).
+/// What `netName` answers when the record cannot be trusted. No network can
+/// have this name, so the effective policy is deny.
+const unusable_network = "?unusable";
+
+/// The network name an instance was spawned with (cached). "" = it has no
+/// record, so the operator default. A record that cannot be read, is not a
+/// network name, or cannot be cached answers a name that means deny.
 pub fn netName(m: *Modules, name: []const u8) []const u8 {
     if (m.net.names.get(name)) |n| return n;
     var buf: [64]u8 = undefined;
-    const got: []const u8 = readRecord(m.data_fd, name, &buf) orelse "";
-    const k = m.gpa.dupe(u8, name) catch return got;
+    // Not cached, so a passing read error is retried.
+    const got = readRecord(m.data_fd, name, &buf) catch return unusable_network;
+    const k = m.gpa.dupe(u8, name) catch return unusable_network;
     const v = m.gpa.dupe(u8, got) catch {
         m.gpa.free(k);
-        return got;
+        return unusable_network;
     };
     m.net.names.put(m.gpa, k, v) catch {
         m.gpa.free(k);
         m.gpa.free(v);
-        return got;
+        return unusable_network;
     };
     return v;
 }
 
-fn readRecord(data_fd: i32, name: []const u8, buf: *[64]u8) ?[]const u8 {
-    if (data_fd < 0) return null;
+/// The recorded name, or "" when there is no record.
+fn readRecord(data_fd: i32, name: []const u8, buf: *[64]u8) error{Unusable}![]const u8 {
     var pb: [160]u8 = undefined;
-    const p = std.fmt.bufPrintZ(&pb, "instances/{s}/" ++ record_file, .{name}) catch return null;
-    const r = fsx.openat2(data_fd, p.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
-    if (linux.errno(r) != .SUCCESS) return null;
+    const p = std.fmt.bufPrintZ(&pb, "instances/{s}/" ++ record_file, .{name}) catch return error.Unusable;
+    const r = fsx.openat2(data_fd, p.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .NOENT => return "",
+        else => return error.Unusable,
+    }
     const fd: i32 = @intCast(r);
     defer fsx.closeFd(fd);
     const rc = linux.read(fd, buf, buf.len);
-    if (linux.errno(rc) != .SUCCESS) return null;
+    // A full buffer may be a cut-off name.
+    if (linux.errno(rc) != .SUCCESS or rc == buf.len) return error.Unusable;
     const s = std.mem.trim(u8, buf[0..rc], " \n");
-    if (!config.net.validName(s)) return null;
+    if (!config.net.validName(s)) return error.Unusable;
     return s;
 }
 
@@ -1339,6 +1351,53 @@ test "p6-fix: port forwards round-trip through the ports file text" {
     try std.testing.expect(parseFwdLine("22 token short 127.0.0.1 1 1", &nm) == null);
     try std.testing.expect(parseFwdLine("22 private - ::1 1 1", &nm) == null);
     try std.testing.expect(parseFwdLine("22 private - 127.0.0.1 1 1 extra", &nm) == null);
+}
+
+test "a network record that cannot be used means deny, never the operator default" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const modules = @import("modules.zig");
+    const m = try modules.testModules(a, "[security]\nnetwork = \"host\"\n", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+    try std.testing.expect(m.backend().spawn(a, .{ .name = "w" }) == .ok);
+    const cwd = std.Io.Dir.cwd();
+    const path = try std.fs.path.join(a, &.{ m.paths.data_dir, "instances", "w", record_file });
+
+    // No record: the operator default.
+    forget(m, "w");
+    cwd.deleteFile(std.testing.io, path) catch {};
+    try std.testing.expectEqual(.host, policyOf(m, "w").mode);
+
+    for ([_][]const u8{ "", "Not A Name", "x" ** 80 }) |bad| {
+        forget(m, "w");
+        try cwd.writeFile(std.testing.io, .{ .sub_path = path, .data = bad });
+        try std.testing.expectEqual(.deny, policyOf(m, "w").mode);
+    }
+    // Unreadable: a directory where the file should be.
+    try cwd.deleteFile(std.testing.io, path);
+    try cwd.createDirPath(std.testing.io, path);
+    forget(m, "w");
+    try std.testing.expectEqual(.deny, policyOf(m, "w").mode);
+    try cwd.deleteDir(std.testing.io, path);
+
+    // No memory for the cache: deny, and nothing stack-backed comes back.
+    try cwd.writeFile(std.testing.io, .{ .sub_path = path, .data = "default" });
+    forget(m, "w");
+    for (0..3) |at| {
+        // An empty map, so the third allocation is its first growth.
+        forget(m, "w");
+        m.net.names.clearAndFree(m.gpa);
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = at });
+        const gpa = m.gpa;
+        m.gpa = failing.allocator();
+        const mode = policyOf(m, "w").mode;
+        const cached = m.net.names.get("w") != null;
+        m.gpa = gpa;
+        try std.testing.expectEqual(.deny, mode);
+        try std.testing.expect(!cached);
+    }
+    try std.testing.expectEqual(.host, policyOf(m, "w").mode);
 }
 
 test "pecks live: allow takes one DNS domain, lowercased" {
