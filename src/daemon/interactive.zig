@@ -255,7 +255,11 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, instance: []const u8) ?[]const u8
             m.say("peck live {s}: cannot thaw idle Claude: {s}", .{ instance, @errorName(err) });
             return std.fmt.allocPrint(a, "Claude could not be woken: it is still frozen ({s}); try `pelican run` again", .{@errorName(err)}) catch "Claude could not be woken: it is still frozen";
         }
-        _ = turn_mod.setMarker(m, instance, idle_marker, false);
+        // Durable, as `thawIdle` does it: a crash right after the removal must
+        // not bring the marker back and leave this awake Claude reading as
+        // frozen. Claude is awake either way, so the attach goes on.
+        if (!turn_mod.setMarkerDurable(m, instance, idle_marker, false))
+            m.say("peck live {s}: cannot remove {s} (Claude is awake, so the attach goes on)", .{ instance, idle_marker });
     }
     l.idle.touch(loop_mod.nowMs());
     return null;

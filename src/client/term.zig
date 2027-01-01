@@ -235,8 +235,8 @@ pub const Input = struct {
     /// once `detached` is.
     unsent: usize = 0,
     /// How long to wait before asking again after the daemon refused input
-    /// without the process being gone (it was busy, or Claude had not woken
-    /// yet): a second, so a passing refusal is not a busy loop.
+    /// before taking any byte (Claude had not woken yet, or its process had
+    /// gone): a second, so a passing refusal is not a busy loop.
     retry_ms: i64 = 1000,
 
     fn detach(in: *Input) void {
@@ -274,17 +274,18 @@ pub const Input = struct {
     }
 
     /// One `proc.input`: how many bytes of `data` the daemon took.
-    /// error.Refused: it said no for now (the process is busy, or Claude has
-    /// not woken yet); the bytes are still wanted.
-    /// error.Gone: the process, or the record under its name, is gone, so what
-    /// is left is dropped (the attach stream reports how it ended).
+    /// error.Refused: it said no before taking any byte (Claude has not woken
+    /// yet, or the process has gone); the bytes are still wanted.
+    /// error.Gone: nothing more is sent (the attach stream reports how it
+    /// ended): the process is gone, or the answer cannot be trusted to mean
+    /// that no byte was taken.
     fn sendSome(in: *Input, a: std.mem.Allocator, data: []const u8) !usize {
         var o = try in.params(a);
         const enc = std.base64.standard.Encoder;
         const part = data[0..@min(data.len, send_max)];
         try o.str(a, "data", enc.encode(try a.alloc(u8, enc.calcSize(part.len)), part));
         const r = try in.c.call(a, .proc_input, o.value());
-        if (r.@"error") |e| return if (processGone(e.code)) error.Gone else error.Refused;
+        if (r.@"error") |e| return if (beforeAnyByte(e.code)) error.Refused else error.Gone;
         const written = protocol.getU64(r.result orelse return part.len, "written") orelse return part.len;
         return @intCast(@min(written, part.len));
     }
@@ -336,10 +337,12 @@ pub const Input = struct {
                     off += n;
                     wait = if (n > 0) 0 else 20;
                 } else |e| switch (e) {
-                    // It said no for now: the bytes stay, in order, and go
-                    // again after a pause instead of being dropped.
+                    // It said no before taking any byte: the bytes stay, in
+                    // order, and go again after a pause instead of being
+                    // dropped.
                     error.Refused => again_at = nowMs() + in.retry_ms,
-                    // The attach stream reports how it ended.
+                    // The attach stream reports how it ended, and the answer
+                    // cannot be trusted to mean nothing was taken.
                     error.Gone => {
                         refused = true;
                         off = pending.items.len;
@@ -410,12 +413,33 @@ const send_max = 16 * 1024;
 /// process would have waiting, so a refusal cannot grow the client without end.
 const held_max = 256 * 1024;
 
-/// The daemon's answers that mean the process, or the record under its name,
-/// is gone: no such process, no such instance, a serial that is no longer the
-/// one in place. What was typed is dropped then, as before; anything else is a
-/// refusal that passes.
-fn processGone(code: []const u8) bool {
-    return std.mem.eql(u8, code, protocol.code.not_found);
+/// Whether the daemon answers `code` before it takes any of the bytes, so the
+/// same bytes may be sent again. Any other code stops sending: the bytes may
+/// already be with the process, and sending again would type the line twice.
+///
+/// What `proc.input` answers, and how far it has got when it does
+/// (`src/daemon/server.zig:2158` is the branch):
+/// - `invalid_state`: before any byte, so safe to send again.
+///   - a failed wake: `modules.zig:3207` -> `interactive.zig:245`.
+///   - the process exited, or its stdin is gone: `proc.zig:838,840`. Sending
+///     again keeps failing, harmlessly, until the attach ends.
+/// - `not_found`: no such process (`proc.zig:916`), or a stale serial read
+///   (`server.zig:1499`). Final.
+/// - `bad_params`, `permission_denied`, `unsupported`: refused before any byte
+///   (`server.zig:1606`, its own checks at `server.zig:1495,2162,2164,2167`,
+///   the owner's at `server.zig:817`, the feature's at `server.zig:2159`), but
+///   asking again would fail alike.
+/// - `handshake_required`, `shutting_down`: the same (`server.zig:1526,1530`).
+/// - `internal`: BEFORE any byte from a decode out of memory (`server.zig:2166`,
+///   answered at `server.zig:1543`), but AFTER the bytes were taken from
+///   building the `written` reply (`server.zig:2173`, same answer). Ambiguous,
+///   so final.
+///
+/// `busy` is not listed: `proc.input` cannot answer it. The only place that
+/// sends it while input is arriving answers id 0 and closes the connection
+/// (`server.zig:1291`), which reaches the client as a lost daemon, not a code.
+fn beforeAnyByte(code: []const u8) bool {
+    return std.mem.eql(u8, code, protocol.code.invalid_state);
 }
 
 /// Below every idle_connection_ms a deployment would plausibly set (default 60 s).
@@ -623,6 +647,10 @@ const FakeInput = struct {
     refuse_code: ?[]const u8 = null,
     /// Refusals left before it takes input.
     refusals: usize = 0,
+    /// The code it answers for the one request that carries bytes after
+    /// taking them: the answer was lost, the bytes were not (a daemon that
+    /// failed to build its reply). Cleared, so a test cannot hang on it.
+    lie_code: ?[]const u8 = null,
     /// The bytes it took, in the order it took them.
     got: std.ArrayList(u8) = .empty,
     /// Requests that carried bytes (one carrying only `eof` carries none).
@@ -668,7 +696,12 @@ const FakeInput = struct {
             } else {
                 f.data_requests += 1;
                 f.got.appendSlice(std.testing.allocator, data) catch return;
-                out = std.fmt.allocPrint(a, "{{\"v\":1,\"id\":{d},\"result\":{{\"written\":{d}}}}}\n", .{ id, data.len }) catch return;
+                const lie = f.lie_code;
+                f.lie_code = null;
+                out = if (lie) |code|
+                    std.fmt.allocPrint(a, "{{\"v\":1,\"id\":{d},\"error\":{{\"code\":\"{s}\",\"message\":\"taken, then the reply failed\"}}}}\n", .{ id, code }) catch return
+                else
+                    std.fmt.allocPrint(a, "{{\"v\":1,\"id\":{d},\"result\":{{\"written\":{d}}}}}\n", .{ id, data.len }) catch return;
             }
         } else {
             out = std.fmt.allocPrint(a, "{{\"v\":1,\"id\":{d},\"result\":{{}}}}\n", .{id}) catch return;
@@ -730,6 +763,32 @@ test "pecks term: a not-found refusal still stops sending" {
     // again (the attach stream reports how it ended).
     try std.testing.expectEqual(@as(usize, 1), d.data_requests);
     try std.testing.expectEqual(@as(usize, 0), d.got.items.len);
+}
+
+test "pecks term: bytes taken before an internal answer are not sent twice" {
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)));
+    defer _ = linux.close(sv[1]);
+    // The daemon took the line and then failed to build its answer.
+    var d: FakeInput = .{ .fd = sv[1], .lie_code = protocol.code.internal };
+    defer d.got.deinit(std.testing.allocator);
+    const dh = try std.Thread.spawn(.{}, FakeInput.serve, .{&d});
+    defer dh.join();
+    var c: Client = .{ .io = std.testing.io, .fd = sv[0], .buf_gpa = std.testing.allocator };
+    defer c.close();
+    const typed = "run the tests\\n";
+    var pv: [2]i32 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&pv, .{ .CLOEXEC = true })));
+    defer _ = linux.close(pv[0]);
+    writeAllTest(pv[1], typed);
+    _ = linux.close(pv[1]);
+    var in: Input = .{ .c = &c, .gpa = std.testing.allocator, .inst = "w", .proc = "claude", .serial = 7, .attach_fd = sv[0], .tty = false, .in_fd = pv[0] };
+    in.retry_ms = 20;
+    Input.run(&in);
+    // `internal` can come after the daemon took the bytes, so the line stays
+    // asked for once: asking again would type it twice.
+    try std.testing.expectEqual(@as(usize, 1), d.data_requests);
+    try std.testing.expectEqualStrings(typed, d.got.items);
 }
 
 test {
