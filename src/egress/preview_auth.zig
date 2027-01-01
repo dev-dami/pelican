@@ -139,6 +139,10 @@ const Route = struct {
     fn name(r: *const Route) []const u8 {
         return r.name_buf[0..r.name_len];
     }
+    /// The name of the session cookie.
+    fn cookieName(r: *const Route) []const u8 {
+        return if (r.public) public_cookie else local_cookie;
+    }
     fn defaultPort(r: *const Route) u16 {
         return if (r.public) 443 else 80;
     }
@@ -270,15 +274,20 @@ pub const Gate = struct {
         if (req.origin) |o| if (!route.isOrigin(o)) return refuse(a, .forbidden, is_head);
         const same_origin = if (req.site) |s| std.mem.eql(u8, s, "same-origin") else false;
         const typed = if (req.site) |s| std.mem.eql(u8, s, "none") else false;
-        if (req.site != null and !same_origin and !typed) return refuse(a, .forbidden, is_head);
+        const is_get = std.mem.eql(u8, head.method, "GET");
+        const navigation = req.ws_key == null and eqlOpt(req.mode, "navigate") and eqlOpt(req.dest, "document");
+        // A link in webmail or chat is followed from another site. The login
+        // page grants nothing by itself: the token stays in the fragment, and
+        // only this host's own page can post it.
+        const followed = req.site != null and navigation and is_get and std.mem.eql(u8, head.target, login_path);
+        if (req.site != null and !same_origin and !typed and !followed) return refuse(a, .forbidden, is_head);
         // Typed, pasted or bookmarked: no page caused it.
-        const direct = typed and req.ws_key == null and (is_head or std.mem.eql(u8, head.method, "GET")) and
-            eqlOpt(req.mode, "navigate") and eqlOpt(req.dest, "document");
+        const direct = typed and navigation and (is_head or is_get);
 
         if (req.reserved) {
             if (!std.mem.eql(u8, head.target, login_path) or req.ws_key != null) return refuse(a, .not_found, is_head);
-            if (std.mem.eql(u8, head.method, "GET")) {
-                if (!direct) return refuse(a, .forbidden, is_head);
+            if (is_get) {
+                if (!followed) return refuse(a, .forbidden, is_head);
                 return loginPage(a);
             }
             if (!std.mem.eql(u8, head.method, "POST")) return refuse(a, .method, is_head);
@@ -287,19 +296,20 @@ pub const Gate = struct {
             const body = buf[head.head_len..];
             if (body.len < relay.token_hex_len) return .more;
             if (body.len > relay.token_hex_len) return refuse(a, .bad_request, is_head);
-            return redeem(route, a, body, now_ms);
+            // Two session cookies are nobody's session.
+            const held = credential(head.headers, route.cookieName()) catch null;
+            return redeem(route, a, body, held orelse "", now_ms);
         }
 
         if (req.ws_key != null) {
             if (req.origin == null or typed) return refuse(a, .forbidden, is_head);
         } else if (!direct) {
             if (!same_origin) return refuse(a, .forbidden, is_head);
-            if (!is_head and !std.mem.eql(u8, head.method, "GET") and req.origin == null) return refuse(a, .forbidden, is_head);
+            if (!is_head and !is_get and req.origin == null) return refuse(a, .forbidden, is_head);
         }
 
-        const cookie = credential(head.headers, if (route.public) public_cookie else local_cookie) catch
-            return refuse(a, .bad_request, is_head);
-        if (!holds(&route.sessions, cookie orelse "", now_ms)) return refuse(a, .signed_out, is_head);
+        const cookie = credential(head.headers, route.cookieName()) catch return refuse(a, .bad_request, is_head);
+        if (liveEntry(&route.sessions, cookie orelse "", now_ms) == null) return refuse(a, .signed_out, is_head);
 
         const id = try a.dupe(u8, route.id());
         errdefer a.free(id);
@@ -347,29 +357,44 @@ fn freeSlot(entries: []Entry, now_ms: u64) ?*Entry {
     return null;
 }
 
-/// Whether a live entry holds `presented`. Every slot is compared.
-fn holds(entries: []const Entry, presented: []const u8, now_ms: u64) bool {
-    if (presented.len != relay.token_hex_len) return false;
-    var found = false;
+/// The live entry that holds `presented`. Every slot is compared.
+fn liveEntry(entries: []Entry, presented: []const u8, now_ms: u64) ?*Entry {
+    if (presented.len != relay.token_hex_len) return null;
+    var found: ?*Entry = null;
     for (entries) |*e| {
         const equal = relay.tokenEql(presented, &e.token);
-        found = (equal and e.live(now_ms)) or found;
+        if (equal and e.live(now_ms)) found = e;
     }
     return found;
 }
 
-/// Spend a login link: one new session, once.
-fn redeem(route: *Route, a: std.mem.Allocator, presented: []const u8, now_ms: u64) error{OutOfMemory}!Admit {
-    const login = for (&route.logins) |*e| {
-        if (holds(e[0..1], presented, now_ms)) break e;
-    } else return refuse(a, .bad_link, false);
-    const session = freeSlot(&route.sessions, now_ms) orelse return refuse(a, .too_many, false);
+/// The slot closest to expiry; a free one comes before any live one.
+fn soonest(entries: []Entry) *Entry {
+    var best = &entries[0];
+    for (entries[1..]) |*e| if (e.expires < best.expires) {
+        best = e;
+    };
+    return best;
+}
+
+/// Spend a login link: one session, once. A browser that already holds a
+/// session for this peck keeps its slot and gets a new cookie; when every
+/// slot is taken, the one closest to expiry makes room.
+fn redeem(route: *Route, a: std.mem.Allocator, presented: []const u8, cookie_held: []const u8, now_ms: u64) error{OutOfMemory}!Admit {
+    const mine = liveEntry(&route.sessions, cookie_held, now_ms);
+    const login = liveEntry(&route.logins, presented, now_ms) orelse {
+        // Used or expired, but signed in already: the page may go on.
+        // Nothing is granted.
+        if (mine != null) return respond(a, "200 OK", "default-src 'none'; ", "", "text/plain", "", false);
+        return refuse(a, .bad_link, false);
+    };
+    const session = mine orelse soonest(&route.sessions);
     var token = relay.newToken();
     defer std.crypto.secureZero(u8, &token);
     var cookie_buf: [160]u8 = undefined;
     defer std.crypto.secureZero(u8, &cookie_buf);
     const cookie = std.fmt.bufPrint(&cookie_buf, "Set-Cookie: {s}={s};{s} HttpOnly; SameSite=Strict; Path=/\r\n", .{
-        if (route.public) public_cookie else local_cookie,
+        route.cookieName(),
         &token,
         if (route.public) " Secure;" else "",
     }) catch unreachable;
@@ -593,7 +618,6 @@ const Refusal = enum {
     no_preview,
     method,
     body_too_large,
-    too_many,
     head_too_large,
 };
 
@@ -607,7 +631,6 @@ fn refuse(a: std.mem.Allocator, why: Refusal, is_head: bool) error{OutOfMemory}!
         .no_preview => .{ "404 Not Found", "No preview here.\n" },
         .method => .{ "405 Method Not Allowed", "Method not allowed.\n" },
         .body_too_large => .{ "413 Content Too Large", "Request body too large for a preview.\n" },
-        .too_many => .{ "429 Too Many Requests", "Too many browsers are signed in to this preview.\n" },
         .head_too_large => .{ "431 Request Header Fields Too Large", "Request headers too large.\n" },
     };
     return respond(a, status, "default-src 'none'; ", "", "text/plain; charset=utf-8", text, is_head);
@@ -697,6 +720,10 @@ const T = struct {
     fn login(t: *T, host: []const u8, origin: []const u8, token: []const u8) []const u8 {
         return t.fmt("POST /.pelican/login HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 64\r\n\r\n{s}", .{ host, origin, token });
     }
+    /// The login POST of a browser that sends the cookie it already has.
+    fn loginWith(t: *T, b: Browser, token: []const u8) []const u8 {
+        return t.fmt("POST /.pelican/login HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nSec-Fetch-Site: same-origin\r\nCookie: {s}\r\nContent-Length: 64\r\n\r\n{s}", .{ b.host, b.origin, b.cookie, token });
+    }
     /// Issue a URL for `target` and redeem it.
     fn signIn(t: *T, target: Target, now: u64) !Browser {
         const u = try t.url(target, now);
@@ -723,6 +750,12 @@ const T = struct {
         return t.fmt("{s} HTTP/1.1\r\nHost: {s}\r\nCookie: {s}\r\n{s}\r\n", .{ line, b.host, b.cookie, headers });
     }
 };
+
+/// The `name=value` a reply sets, if it sets one.
+fn cookieOf(reply: []const u8) ?[]const u8 {
+    const at = (std.mem.indexOf(u8, reply, "Set-Cookie: ") orelse return null) + "Set-Cookie: ".len;
+    return reply[at..std.mem.indexOfScalarPos(u8, reply, at, ';').?];
+}
 
 const ws_lines = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 
@@ -1061,11 +1094,12 @@ test "preview auth: the login page and its cookies" {
     const len_at = std.mem.indexOf(u8, page, "Content-Length: ").? + "Content-Length: ".len;
     try testing.expectEqual(body.len, try std.fmt.parseInt(usize, page[len_at..std.mem.indexOfScalarPos(u8, page, len_at, '\r').?], 10));
 
-    // Only a direct top-level visit gets it.
+    // Only a top-level visit gets it.
     for ([_][]const u8{
         "",
-        "Sec-Fetch-Site: same-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n",
-        "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n",
+        "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n",
+        "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: document\r\n",
+        "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n",
         "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n",
         "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\n",
     }) |h| try testing.expectEqual(403, try t.status(t.fmt("GET /.pelican/login HTTP/1.1\r\nHost: {s}\r\n{s}\r\n", .{ b.host, h }), 2000));
@@ -1110,19 +1144,6 @@ test "preview auth: bad names are not minted and full tables refuse" {
     // Expired ones free their slot.
     _ = try t.url(web, 1 + login_ms);
 
-    // Browsers per peck; a refused link is not spent.
-    t.gate.drop("web-1a2b");
-    var first: Browser = undefined;
-    for (0..max_sessions) |i| {
-        const b = try t.signIn(web, 1000);
-        if (i == 0) first = b;
-    }
-    const u = try t.url(web, 1000);
-    const over = t.login(first.host, first.origin, u[u.len - 64 ..]);
-    try testing.expectEqual(429, try t.status(over, 1000));
-    try testing.expectEqual(429, try t.status(over, 1000));
-    try testing.expectEqual(0, try t.status(t.get(first, "/"), 1000));
-
     // Pecks at once; dead routes free their slot.
     t.gate.drop("web-1a2b");
     c = web;
@@ -1133,4 +1154,76 @@ test "preview auth: bad names are not minted and full tables refuse" {
     c.id = "one-more";
     try testing.expectError(error.Full, t.url(c, 5000));
     _ = try t.url(c, 5000 + login_ms);
+}
+
+test "preview auth: a new link always signs a browser in, however many came before" {
+    var t = T.init();
+    defer t.deinit();
+    // One browser: each login reuses its own slot and ends its old cookie.
+    const other = try t.signIn(web, 500);
+    var b = try t.signIn(web, 1000);
+    for (0..2 * max_sessions) |i| {
+        const u = try t.url(web, 2000 + i);
+        const r = (try t.send(t.loginWith(b, u[u.len - 64 ..]), 2000 + i)).reply;
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+        const old = b;
+        b.cookie = cookieOf(r).?;
+        try testing.expectEqual(401, try t.status(t.get(old, "/"), 2000 + i));
+        try testing.expectEqual(0, try t.status(t.get(b, "/"), 2000 + i));
+    }
+    // It took no one else's slot.
+    try testing.expectEqual(0, try t.status(t.get(other, "/"), 3000));
+
+    // Many browsers: the one closest to expiry makes room.
+    t.gate.drop("web-1a2b");
+    var all: [max_sessions + 1]Browser = undefined;
+    // Slot order is not age order: the oldest is not the first slot.
+    for (&all, 0..) |*s, i| s.* = try t.signIn(web, if (i == 3) 1000 else 2000 + i);
+    try testing.expectEqual(401, try t.status(t.get(all[3], "/"), 5000));
+    for (all, 0..) |s, i| if (i != 3) try testing.expectEqual(0, try t.status(t.get(s, "/"), 5000));
+}
+
+test "preview auth: a spent link in a signed-in browser goes on, and grants nothing" {
+    var t = T.init();
+    defer t.deinit();
+    const b = try t.signIn(web, 1000);
+    const u = try t.url(web, 2000);
+    const expired = u[u.len - 64 ..];
+    for ([_][]const u8{ b.token, expired }) |token| {
+        const r = (try t.send(t.loginWith(b, token), 2000 + login_ms)).reply;
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+        try testing.expectEqual(null, cookieOf(r));
+    }
+    try testing.expectEqual(0, try t.status(t.get(b, "/"), 2000 + login_ms));
+    // Without a live session it is still refused.
+    var none = b;
+    none.cookie = "__Host-pelican=" ++ "0" ** 64;
+    try testing.expectEqual(401, try t.status(t.loginWith(none, b.token), 3000));
+    try testing.expectEqual(401, try t.status(t.login(b.host, b.origin, b.token), 3000));
+    // Nor an expired one, while another browser keeps the preview open.
+    _ = try t.signIn(web, 10_000);
+    try testing.expectEqual(401, try t.status(t.loginWith(b, b.token), 1000 + session_ms));
+    // Another peck's session does not count.
+    const p = try t.signIn(api, 1000);
+    var cross = p;
+    cross.cookie = b.cookie;
+    try testing.expectEqual(401, try t.status(t.loginWith(cross, b.token), 3000));
+}
+
+test "preview auth: a link followed from another site opens the login page only" {
+    var t = T.init();
+    defer t.deinit();
+    const b = try t.signIn(web, 1000);
+    const nav = "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
+    for ([_][]const u8{ "cross-site", "same-site", "same-origin", "none" }) |site|
+        try testing.expectEqual(200, try t.status(t.fmt("GET /.pelican/login HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: {s}\r\n{s}\r\n", .{ b.host, site, nav }), 2000));
+    const cross = "Sec-Fetch-Site: cross-site\r\n" ++ nav;
+    try testing.expectEqual(403, try t.status(t.with(b, "GET /", cross), 2000));
+    try testing.expectEqual(403, try t.status(t.with(b, "GET /.pelican/login?x=1", cross), 2000));
+    try testing.expectEqual(403, try t.status(t.with(b, "HEAD /.pelican/login", cross), 2000));
+    try testing.expectEqual(403, try t.status(t.with(b, "GET /.pelican/login", cross ++ "Origin: https://evil.test\r\n"), 2000));
+    // The POST stays same-origin only.
+    const u = try t.url(web, 2000);
+    for ([_][]const u8{ "cross-site", "same-site", "none" }) |site|
+        try testing.expectEqual(403, try t.status(t.fmt("POST /.pelican/login HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nSec-Fetch-Site: {s}\r\n{s}Content-Length: 64\r\n\r\n{s}", .{ b.host, b.origin, site, nav, u[u.len - 64 ..] }), 2000));
 }
