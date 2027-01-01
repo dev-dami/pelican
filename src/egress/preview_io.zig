@@ -950,6 +950,8 @@ const Fake = struct {
     family: Family = .ip4,
     netns_path: [*:0]const u8 = "/proc/self/ns/net",
     ns: ?proxy.NsId = null,
+    /// Dropped from inside the callback, before it answers.
+    revoke: ?*Service = null,
 
     fn decide(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8) Decision {
         const f: *Fake = @ptrCast(@alignCast(ctx));
@@ -971,6 +973,7 @@ const Fake = struct {
         }
         const nfd: fd_t = @intCast(linux.open(f.netns_path, .{ .CLOEXEC = true }, 0));
         const id = if (std.mem.indexOf(u8, path, "?id=")) |i| path[i + 4 ..] else "demo";
+        if (f.revoke) |svc| svc.drop(id);
         return .{ .forward = .{
             .id = a.dupe(u8, id) catch unreachable,
             .netns_fd = nfd,
@@ -1390,4 +1393,20 @@ test "preview io: a silent dev server is answered 504, with or without a request
         defer proxy.closeFd(s);
         try has(try r.read(c, &out, null), "HTTP/1.1 504 ");
     }
+}
+
+test "preview io: a peck dropped while the callback runs is not dialled" {
+    const before = openFds();
+    {
+        var r = try Rig.init();
+        defer r.deinit();
+        r.fake.revoke = &r.svc;
+        const c = try r.client("GET / HTTP/1.1\r\n\r\n");
+        defer proxy.closeFd(c);
+        var out: [64]u8 = undefined;
+        try testing.expectEqualStrings("", try r.read(c, &out, null));
+        try testing.expectEqual(@as(usize, 0), r.svc.live());
+        try testing.expect(!readable(r.up.fd, 0));
+    }
+    try testing.expectEqual(before, openFds());
 }
