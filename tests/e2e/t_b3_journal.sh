@@ -209,7 +209,11 @@ step_full() {
   if dstart; then notok "full: a brand-new data dir on a full disk started (expected a clear refusal)"
   else
     out="$(tail -n 5 "$work/daemon.log")"
-    if [[ "$out" == *"no space left on device"*"$PELICAN_DATA_DIR"*"KiB free"* ]]; then ok "full: a brand-new data dir on a full disk is refused naming the dir and the space needed"
+    # The data dir is opened by writing FORMAT before the journal exists, so
+    # this refusal is the store's, not the journal's: it names the dir and the
+    # cause but has no free-space figure (that one is the journal's).
+    if [[ "$out" == *"$PELICAN_DATA_DIR"* ]] && [[ "$out" == *"no space left on device"* || "$out" == *NoSpaceLeft* ]]; then
+      ok "full: a brand-new data dir on a full disk is refused naming the dir and the cause"
     else notok "full: refusal text for a brand-new data dir on a full disk"; fi
     diag "$out"
   fi
