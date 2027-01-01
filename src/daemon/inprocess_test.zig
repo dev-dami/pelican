@@ -165,8 +165,9 @@ const Fake = struct {
         if (self.lost) return .{ .retry = true, .result = .{ .fail = .{ .code = protocol.code.turn_failed, .message = "stored session lost" } } };
         return .{ .result = .{ .ok = .{ .bool = true } } };
     }
-    fn turnCheck(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
+    fn turnCheck(p: *anyopaque, a: std.mem.Allocator, name: []const u8, session: ?[]const u8) be.TurnCheck {
         _ = a;
+        _ = session;
         const self = me(p);
         const i = self.indexOf(name) orelse return .{ .err = .{ .code = protocol.code.not_found, .message = "no such instance" } };
         if (i >= self.gens.items.len) return .{};

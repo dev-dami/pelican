@@ -1055,7 +1055,7 @@ test "pecks interactive: a live screen and a headless turn exclude each other" {
     m.turns.map.clearAndFree(m.gpa);
     // The screen first: turns are refused at admission and at start.
     _ = try f.addEntry(try f.newLive());
-    const ck = b.vt.turn_check.?(b.ptr, a, name);
+    const ck = b.vt.turn_check.?(b.ptr, a, name, null);
     try testing.expectEqualStrings(protocol.code.busy, ck.err.?.code);
     try testing.expectEqualStrings(busy_msg, ck.err.?.message);
     const tr = turn_mod.start(m, a, .{ .uid = linux.geteuid(), .gid = linux.getegid() }, .{ .name = name, .prompt = "hi" });
@@ -1681,7 +1681,7 @@ test "pecks late: an old peck wakes for its work to be copied out, but its saved
     // A second sleep does not forget them either.
     try testing.expect(m.backend().lifecycle(a, Fixture.name, .hibernate) == .ok);
     try expectAsleepAndSaved(&f);
-    const ck = m.backend().turnCheck(a, Fixture.name).?;
+    const ck = m.backend().turnCheck(a, Fixture.name, null).?;
     try testing.expect(ck.removed);
 }
 
@@ -1706,4 +1706,22 @@ test "pecks late: a resume whose saved services cannot get a first process is un
     const r = f.m.backend().lifecycle(f.ar.allocator(), Fixture.name, .@"resume");
     try testing.expect(r == .fail);
     try expectAsleepAndSaved(&f);
+}
+
+test "pecks turns: one removed session among several makes the whole peck old" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    try data.writeFile(testing.io, .{ .sub_path = "instances/" ++ Fixture.name ++ "/sessions/review.json", .data = "{\"v\":2,\"session\":\"review\",\"agent\":\"claude\",\"hooks\":\"{}\"}" });
+    // The default session is fine.
+    try testing.expect(session_mod.read(m, a, Fixture.name, "default").?.refused == null);
+    try testing.expect(turn_mod.setMarker(m, Fixture.name, live_marker, true));
+    restartLive(m);
+    try testing.expect(turn_mod.hasMarker(m, Fixture.name, live_marker));
+    try sleepWithSaved(&f);
+    try testing.expect(m.backend().lifecycle(a, Fixture.name, .@"resume") == .ok);
+    try testing.expect(turn_mod.hasMarker(m, Fixture.name, turn_mod.user_hold_file));
+    try testing.expectEqualStrings(saved_file, try data.readFileAlloc(testing.io, saved_path, a, .limited(4096)));
 }

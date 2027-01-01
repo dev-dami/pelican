@@ -456,7 +456,7 @@ pub const Backend = struct {
         turn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, req: TurnRequest) Outcome(TurnHandle) = null,
         /// Refusals known before a turn starts (not an agent instance,
         /// hibernated, storage stopped).
-        turn_check: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) TurnCheck = null,
+        turn_check: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, session: ?[]const u8) TurnCheck = null,
         /// Group commit: flush what is due and report how far events are
         /// durable. Optional: null = every emit answers at once.
         flush: ?*const fn (ptr: *anyopaque) FlushState = null,
@@ -579,9 +579,9 @@ pub const Backend = struct {
         const f = b.vt.owner orelse return null;
         return f(b.ptr, n);
     }
-    pub fn turnCheck(b: Backend, a: std.mem.Allocator, name: []const u8) ?TurnCheck {
+    pub fn turnCheck(b: Backend, a: std.mem.Allocator, name: []const u8, session: ?[]const u8) ?TurnCheck {
         const f = b.vt.turn_check orelse return null;
-        return f(b.ptr, a, name);
+        return f(b.ptr, a, name, session);
     }
     pub fn turn(b: Backend, a: std.mem.Allocator, c: Caller, req: TurnRequest) Outcome(TurnHandle) {
         const f = b.vt.turn orelse return fail(TurnHandle, protocol.code.not_implemented, "turn: not supported by this backend");
