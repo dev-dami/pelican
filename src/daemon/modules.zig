@@ -36,6 +36,7 @@ const egress = @import("../egress/root.zig");
 const agents_mod = @import("../agents/root.zig");
 const checkpoint_mod = @import("checkpoint.zig");
 const net_mod = @import("net.zig");
+const preview_mod = @import("preview.zig");
 const gc_mod = @import("gc.zig");
 
 pub const Paths = struct {
@@ -71,6 +72,8 @@ pub const Settings = struct {
     use_cgroup: bool = true,
     /// Force cgroup.Mode (tests / systemd delegated); null = by euid.
     cgroup_mode: ?cgroup.Mode = null,
+    /// `PELICAN_PREVIEW_DOMAIN` at daemon startup; empty = local preview URLs.
+    preview_domain: []const u8 = "",
 };
 
 pub const LaunchSpec = struct {
@@ -532,6 +535,7 @@ pub const Modules = struct {
         if (settings.probe_rung) m.probeLaunch();
         if (m.networkNote().len > 0) m.say("WARNING: {s}", .{m.networkNote()});
         interactive.restartLive(m);
+        preview_mod.configure(m, settings.preview_domain);
         return m;
     }
 
@@ -3153,6 +3157,7 @@ pub const Modules = struct {
         v.session_close = sessionCloseVt;
         v.proc_agent_live = procAgentLiveVt;
         v.peck_allow = peckAllowVt;
+        v.peck_preview = peckPreviewVt;
         v.gc = gcVt;
         v.limits = limitsVt;
         v.upload_fs = uploadFsVt;
@@ -3231,6 +3236,10 @@ pub const Modules = struct {
 
     fn peckAllowVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, domain: []const u8) be.Outcome([]const []const u8) {
         return net_mod.allowPeck(me(p), a, instance_name, domain);
+    }
+
+    fn peckPreviewVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, port: ?u16) be.Outcome([]const u8) {
+        return preview_mod.register(me(p), a, instance_name, port);
     }
 
     fn sessionOpenVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, spec: be.SessionOpen) be.Outcome(void) {
@@ -4817,7 +4826,7 @@ pub const Modules = struct {
         defer self.releaseEvents();
         const w = self.storageWatch(a);
         const pw = proc_mod.pump(self, a);
-        return @min(w, pw);
+        return @min(w, pw, preview_mod.pump(self, a));
     }
 
     /// backend exec_stop: an exec on an instance storage froze or evicted

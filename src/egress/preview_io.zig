@@ -53,6 +53,9 @@ pub const Limits = struct {
     heads: u16 = max_heads,
     streams: u16 = max_streams,
     per_peck: u16 = 32,
+    /// Forwards waiting for a stream slot, and how long each may wait.
+    queue: u16 = max_queued,
+    queue_ms: u32 = 10_000,
     /// Absolute time for a client to send its request head (and login body).
     header_ms: u32 = 5000,
     /// Time for the dev server's response head, once the body is sent.
@@ -61,8 +64,11 @@ pub const Limits = struct {
     connect_ms: u32 = 5000,
 };
 
-const max_heads = 64;
+const max_heads = 256;
 const max_streams = 64;
+const max_queued = 256;
+/// A page's burst of connections waits in the kernel, not in refusals.
+const backlog = 512;
 
 const head_max = gateway.max_head;
 /// A buffered request: the head limit plus room for the login body.
@@ -88,7 +94,7 @@ var test_host_socket = false;
 
 /// Headers on every response this module lets through or writes itself.
 const isolation_headers = "Cache-Control: no-store\r\n" ++
-    "Referrer-Policy: no-referrer\r\n" ++
+    "Referrer-Policy: same-origin\r\n" ++
     "Cross-Origin-Resource-Policy: same-origin\r\n" ++
     "Cross-Origin-Opener-Policy: same-origin\r\n" ++
     "Origin-Agent-Cluster: ?1\r\n" ++
@@ -110,7 +116,14 @@ const slow_gateway = canned("504 Gateway Timeout", "pelican: the dev server did 
 /// A connection still on the daemon thread.
 const Conn = struct {
     fd: fd_t = -1,
-    state: enum { head, reply, drain } = .head,
+    /// `queued`: a forward waiting for a stream slot.
+    state: enum { head, queued, reply, drain } = .head,
+    /// `queued`: arrival order, and the peck it waits for.
+    seq: u64 = 0,
+    id_buf: [id_max]u8 = undefined,
+    id_len: u8 = 0,
+    /// `queued`: its peck was dropped.
+    revoked: bool = false,
     deadline: u64 = 0,
     /// The request so far (`head`), or the reply being written (`reply`).
     buf: []u8 = &.{},
@@ -266,7 +279,7 @@ const Stream = struct {
             var none: NullSink = .{};
             _ = probe.feed(early, &none) catch return st.fail(bad_gateway);
         }
-        writeResponseHead(&w, buf[0..rh.head_len], rh, headers, st.head_only) catch return st.fail(bad_gateway);
+        writeResponseHead(&w, buf[0..rh.head_len], rh, headers, st.head_only, st.port) catch return st.fail(bad_gateway);
         if (!st.write(st.client, w.buffered())) return;
         switch (rh.framing) {
             .none => {},
@@ -576,10 +589,33 @@ fn forwarded(hs: []const gateway.Header, name: []const u8) bool {
     return !nominated(hs, name);
 }
 
-fn writeResponseHead(w: *std.Io.Writer, head: []const u8, rh: gateway.RespHead, hs: []const gateway.Header, head_only: bool) std.Io.Writer.Error!void {
+/// A redirect to the dev server's own loopback address means nothing to the
+/// browser: only its path is kept. Anything else is returned as it came.
+fn localRedirect(value: []const u8, port: u16, buf: *[64]u8) struct { []const u8, []const u8 } {
+    for ([_][]const u8{ "localhost", "127.0.0.1" }) |host| {
+        const origin = std.fmt.bufPrint(buf, "http://{s}:{d}", .{ host, port }) catch unreachable;
+        if (!std.ascii.startsWithIgnoreCase(value, origin)) continue;
+        const rest = value[origin.len..];
+        if (rest.len == 0) return .{ "/", "" };
+        switch (rest[0]) {
+            // `//host/...` would name another site.
+            '/' => if (rest.len == 1 or (rest[1] != '/' and rest[1] != '\\')) return .{ "", rest },
+            '?', '#' => return .{ "/", rest },
+            else => {},
+        }
+    }
+    return .{ "", value };
+}
+
+fn writeResponseHead(w: *std.Io.Writer, head: []const u8, rh: gateway.RespHead, hs: []const gateway.Header, head_only: bool, port: u16) std.Io.Writer.Error!void {
     const reason = head[9..std.mem.indexOf(u8, head, "\r\n").?];
     try w.print("HTTP/1.1 {s}{s}\r\n", .{ reason, if (reason.len == 3) " " else "" });
-    for (hs) |h| if (forwarded(hs, h.name)) try w.print("{s}: {s}\r\n", .{ h.name, h.value });
+    for (hs) |h| {
+        if (!forwarded(hs, h.name)) continue;
+        var buf: [64]u8 = undefined;
+        const prefix, const value = if (std.ascii.eqlIgnoreCase(h.name, "location")) localRedirect(h.value, port, &buf) else .{ "", h.value };
+        try w.print("{s}: {s}{s}\r\n", .{ h.name, prefix, value });
+    }
     switch (rh.framing) {
         .length => |n| try w.print("Content-Length: {d}\r\n", .{n}),
         .chunked, .until_eof => try w.writeAll("Transfer-Encoding: chunked\r\n"),
@@ -621,7 +657,7 @@ fn validId(id: []const u8) bool {
 pub const Service = struct {
     gpa: std.mem.Allocator,
     listen_fd: fd_t,
-    /// May be changed between pumps; `heads` and `streams` stay capped at 64.
+    /// May be changed between pumps; `heads` stays capped at 256, `streams` at 64.
     limits: Limits = .{},
     conns: []Conn,
     /// Stable for the Service's life: stream threads point into it.
@@ -632,15 +668,18 @@ pub const Service = struct {
     dropped_ids: [4][id_max]u8 = undefined,
     dropped_lens: [4]usize = undefined,
     dropped_n: usize = 0,
+    next_seq: u64 = 0,
 
     /// `listen_fd` is a non-blocking listening socket, taken over even on error.
     pub fn init(gpa: std.mem.Allocator, listen_fd: fd_t) error{OutOfMemory}!Service {
         errdefer proxy.closeFd(listen_fd);
-        const conns = try gpa.alloc(Conn, max_heads);
+        const conns = try gpa.alloc(Conn, max_heads + max_queued);
         errdefer gpa.free(conns);
         const slots = try gpa.alloc(Stream, max_streams);
         for (conns) |*c| c.* = .{};
         for (slots) |*s| s.* = .{};
+        // Only widens the caller's listen backlog.
+        _ = linux.listen(listen_fd, backlog);
         return .{ .gpa = gpa, .listen_fd = listen_fd, .conns = conns, .slots = slots };
     }
 
@@ -655,8 +694,11 @@ pub const Service = struct {
         s.* = undefined;
     }
 
-    /// End every stream of `id`. Does not wait for them.
+    /// End every stream of `id` and what is queued for it. Does not wait.
     pub fn drop(s: *Service, id: []const u8) void {
+        for (s.conns) |*c| if (c.fd >= 0 and c.state == .queued and std.mem.eql(u8, c.id_buf[0..c.id_len], id)) {
+            c.revoked = true;
+        };
         for (s.slots) |*st| if (st.thread != null and std.mem.eql(u8, st.id, id)) st.stop();
         if (!s.deciding or id.len > id_max) return;
         if (s.dropped_n < s.dropped_ids.len) {
@@ -682,7 +724,17 @@ pub const Service = struct {
         for (s.slots) |*st| if (st.thread != null) {
             if (st.done.load(.acquire)) s.join(st) else streams = true;
         };
-        var moved = s.accept();
+        // Queued forwards first, oldest first, and decided afresh: what
+        // was allowed when they arrived may not be now.
+        var moved = false;
+        var after_seq: u64 = 0;
+        while (s.nextQueued(after_seq)) |c| {
+            after_seq = c.seq;
+            if (!s.room(c.id_buf[0..c.id_len])) continue;
+            if (s.gone(c)) s.close(c) else s.decideOn(c, ctx, allocator, decide, false);
+            if (c.fd < 0 or c.state != .queued) moved = true;
+        }
+        if (s.accept()) moved = true;
         var waiting = false;
         for (s.conns) |*c| {
             if (c.fd < 0) continue;
@@ -721,7 +773,7 @@ pub const Service = struct {
             var held: usize = 0;
             var free: ?*Conn = null;
             for (s.conns) |*c| {
-                if (c.fd < 0) free = free orelse c else held += 1;
+                if (c.fd < 0) free = free orelse c else if (c.state != .queued) held += 1;
             }
             const conn = if (held < s.limits.heads) free else null;
             const buf: ?[]u8 = if (conn != null) s.gpa.alloc(u8, request_max) catch null else null;
@@ -747,6 +799,10 @@ pub const Service = struct {
                     return if (c.len == 0) s.close(c) else s.reply(c, timed_out);
                 }
                 s.readRequest(c, ctx, allocator, decide);
+            },
+            .queued => {
+                if (c.revoked or s.gone(c)) return s.close(c);
+                if (expired) s.reply(c, busy);
             },
             .reply => {
                 if (expired) return s.close(c);
@@ -788,13 +844,18 @@ pub const Service = struct {
             return;
         }
         if (end.? + 4 > head_max) return s.reply(c, head_too_large);
+        s.decideOn(c, ctx, allocator, decide, eof);
+    }
 
+    fn decideOn(s: *Service, c: *Conn, ctx: *anyopaque, allocator: std.mem.Allocator, decide: Decide, eof: bool) void {
         s.dropped_n = 0;
         s.deciding = true;
-        const decision = decide(ctx, allocator, bytes);
+        const decision = decide(ctx, allocator, c.buf[0..c.len]);
         s.deciding = false;
         switch (decision) {
             .more => {
+                // A queued request was complete once; it cannot grow.
+                if (c.state == .queued) return s.reply(c, bad_gateway);
                 if (c.len == c.buf.len) return s.reply(c, too_large);
                 if (eof) s.close(c);
             },
@@ -827,6 +888,54 @@ pub const Service = struct {
         return false;
     }
 
+    /// The client closed (or half-closed) while its request waited.
+    fn gone(_: *const Service, c: *const Conn) bool {
+        var pfd = [1]linux.pollfd{.{ .fd = c.fd, .events = poll_rdhup, .revents = 0 }};
+        const rc = linux.poll(&pfd, 1, 0);
+        return ok(rc) and rc > 0;
+    }
+
+    /// Whether a stream for `id` could start now.
+    fn room(s: *const Service, id: []const u8) bool {
+        var total: usize = 0;
+        var peck: usize = 0;
+        var free = false;
+        for (s.slots) |*st| {
+            if (st.thread == null) {
+                free = true;
+                continue;
+            }
+            if (st.done.load(.acquire)) continue;
+            total += 1;
+            if (std.mem.eql(u8, st.id, id)) peck += 1;
+        }
+        return free and total < s.limits.streams and peck < s.limits.per_peck;
+    }
+
+    fn nextQueued(s: *Service, after_seq: u64) ?*Conn {
+        var best: ?*Conn = null;
+        for (s.conns) |*c| {
+            if (c.fd < 0 or c.state != .queued or c.revoked or c.seq <= after_seq) continue;
+            if (best == null or c.seq < best.?.seq) best = c;
+        }
+        return best;
+    }
+
+    /// Hold a forward until a slot frees. Its namespace fds are not kept.
+    fn queue(s: *Service, c: *Conn, id: []const u8) void {
+        if (c.state == .queued) return;
+        var queued: usize = 0;
+        for (s.conns) |*o| {
+            if (o.fd >= 0 and o.state == .queued) queued += 1;
+        }
+        if (queued >= @min(s.limits.queue, max_queued)) return s.reply(c, busy);
+        const copy = s.gpa.dupe(u8, c.buf[0..c.len]) catch return s.reply(c, busy);
+        s.gpa.free(c.buf);
+        s.next_seq += 1;
+        c.* = .{ .fd = c.fd, .state = .queued, .buf = copy, .len = copy.len, .deadline = after(s.limits.queue_ms), .seq = s.next_seq, .id_len = @intCast(id.len) };
+        @memcpy(c.id_buf[0..id.len], id);
+    }
+
     /// Hand the connection to a stream thread. The job's fds are ours now:
     /// the thread gets them, or they are closed here.
     fn forward(s: *Service, c: *Conn, job: Job) void {
@@ -842,20 +951,14 @@ pub const Service = struct {
         // Dropped while the callback ran.
         if (s.dropPending(job.id)) return s.close(c);
 
-        var total: usize = 0;
-        var peck: usize = 0;
-        var free: ?*Stream = null;
-        for (s.slots) |*st| {
-            if (st.thread == null) {
-                free = free orelse st;
-                continue;
-            }
-            if (st.done.load(.acquire)) continue;
-            total += 1;
-            if (std.mem.eql(u8, st.id, job.id)) peck += 1;
-        }
-        const st = free orelse return s.reply(c, busy);
-        if (total >= s.limits.streams or peck >= s.limits.per_peck) return s.reply(c, busy);
+        // A new request does not jump the ones already waiting.
+        const behind = c.state != .queued and for (s.conns) |*o| {
+            if (o.fd >= 0 and o.state == .queued and !o.revoked and std.mem.eql(u8, o.id_buf[0..o.id_len], job.id)) break true;
+        } else false;
+        if (behind or !s.room(job.id)) return s.queue(c, job.id);
+        const st = for (s.slots) |*slot| {
+            if (slot.thread == null) break slot;
+        } else unreachable;
 
         // Past the head: the declared body and no more, or for an upgrade
         // everything the client already sent.
@@ -1109,7 +1212,7 @@ test "preview io: the declared body goes up exactly, a pipelined request never d
     const res = try r.read(c, &out, null);
     try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 200 OK\r\n"));
     try testing.expect(std.mem.endsWith(u8, res, "\r\n\r\nok"));
-    for ([_][]const u8{ "Content-Type: text/plain", "Content-Length: 2\r\n", "ETag: \"a\"", "X-Powered-By: vite", "Cache-Control: no-store", "Referrer-Policy: no-referrer", "Cross-Origin-Resource-Policy: same-origin", "Cross-Origin-Opener-Policy: same-origin", "Origin-Agent-Cluster: ?1", "document-domain=()", "Connection: close" }) |want| try has(res, want);
+    for ([_][]const u8{ "Content-Type: text/plain", "Content-Length: 2\r\n", "ETag: \"a\"", "X-Powered-By: vite", "Cache-Control: no-store", "Referrer-Policy: same-origin", "Cross-Origin-Resource-Policy: same-origin", "Cross-Origin-Opener-Policy: same-origin", "Origin-Agent-Cluster: ?1", "document-domain=()", "Connection: close" }) |want| try has(res, want);
     for ([_][]const u8{ "Set-Cookie", "Access-Control", "X-Nominated", "Clear-Site-Data", "Alt-Svc", "X-Accel-Redirect", "Service-Worker", "Report-To", "public", "EXTRA" }) |bad| try lacks(res, bad);
     // The upstream connection is closed, with nothing more sent on it.
     try testing.expectEqualStrings("", try r.read(s, &in, null));
@@ -1288,6 +1391,7 @@ test "preview io: slow, oversized and surplus clients are bounded; deinit leaks 
         }
         // One stream per peck: the second is refused, another peck is not.
         r.svc.limits.per_peck = 1;
+        r.svc.limits.queue = 0;
         const c1 = try r.client("GET /?id=a HTTP/1.1\r\n\r\n");
         defer proxy.closeFd(c1);
         const s1 = try r.accept(r.up.fd);
@@ -1409,4 +1513,57 @@ test "preview io: a peck dropped while the callback runs is not dialled" {
         try testing.expect(!readable(r.up.fd, 0));
     }
     try testing.expectEqual(before, openFds());
+}
+
+test "preview io: a redirect to the dev server's own loopback keeps only its path" {
+    var buf: [64]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "http://localhost:5173/a?b=1#c", "/a?b=1#c" },
+        .{ "http://127.0.0.1:5173/", "/" },
+        .{ "HTTP://LocalHost:5173", "/" },
+        .{ "http://localhost:5173?x", "/?x" },
+        .{ "http://localhost:5174/a", "http://localhost:5174/a" },
+        .{ "http://localhost:51730/a", "http://localhost:51730/a" },
+        .{ "https://localhost:5173/a", "https://localhost:5173/a" },
+        .{ "http://localhost:5173.evil.test/a", "http://localhost:5173.evil.test/a" },
+        .{ "http://localhost:5173@evil.test/a", "http://localhost:5173@evil.test/a" },
+        .{ "http://localhost:5173//evil.test/a", "http://localhost:5173//evil.test/a" },
+        .{ "http://localhost:5173/\\evil.test", "http://localhost:5173/\\evil.test" },
+        .{ "https://example.com/a", "https://example.com/a" },
+        .{ "/already/a/path", "/already/a/path" },
+    }) |t| {
+        const prefix, const rest = localRedirect(t[0], 5173, &buf);
+        var out: [128]u8 = undefined;
+        try testing.expectEqualStrings(t[1], try std.fmt.bufPrint(&out, "{s}{s}", .{ prefix, rest }));
+    }
+}
+
+test "preview io: a request over the stream cap waits for a slot, and 503 only after the wait" {
+    var r = try Rig.init();
+    defer r.deinit();
+    r.svc.limits.per_peck = 1;
+    var out: [4096]u8 = undefined;
+    const c1 = try r.client("GET /?id=a HTTP/1.1\r\n\r\n");
+    defer proxy.closeFd(c1);
+    const s1 = try r.accept(r.up.fd);
+    defer proxy.closeFd(s1);
+    const c2 = try r.client("GET /?id=a HTTP/1.1\r\n\r\n");
+    defer proxy.closeFd(c2);
+    for (0..20) |_| r.pump();
+    try testing.expect(!readable(c2, 0) and !readable(r.up.fd, 0));
+    try send(s1, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+    try has(try r.read(c1, &out, null), "one");
+    const s2 = try r.accept(r.up.fd);
+    defer proxy.closeFd(s2);
+    // A third waits its time and is refused; a dropped peck's waiter is closed.
+    r.svc.limits.queue_ms = 100;
+    const c3 = try r.client("GET /?id=a HTTP/1.1\r\n\r\n");
+    defer proxy.closeFd(c3);
+    try has(try r.read(c3, &out, null), "HTTP/1.1 503 ");
+    r.svc.limits.queue_ms = 10_000;
+    const c4 = try r.client("GET /?id=a HTTP/1.1\r\n\r\n");
+    defer proxy.closeFd(c4);
+    for (0..20) |_| r.pump();
+    r.svc.drop("a");
+    try testing.expectEqual(@as(usize, 0), (try r.read(c4, &out, null)).len);
 }
