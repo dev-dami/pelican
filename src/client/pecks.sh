@@ -84,6 +84,22 @@ config_file() {
 	printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/pelican/host"
 }
 
+# Text that came from a peck, made unable to drive a terminal: every control
+# character but tab and newline becomes "?". The CR of a CRLF is dropped.
+plain() {
+	LC_ALL=C sed -e "s/$(printf '\r')\$//" \
+		-e "s/$(printf '\302')[$(printf '\200')-$(printf '\237')]/?/g" |
+		LC_ALL=C tr '\000-\010\013-\037\177' '[?*]'
+}
+
+# safe_git with its messages made harmless: they can quote names from a peck.
+quiet_git() {
+	safe_git "$@" 2>"$tmp/git.err"
+	status=$?
+	plain <"$tmp/git.err" >&2
+	return "$status"
+}
+
 # Sets dest from the saved login; empty means "this machine is the server".
 load_login() {
 	dest=
@@ -269,24 +285,25 @@ snapshot() {
 	printf '%s\n' "$objects" >"$bare/objects/info/alternates" || die 'cannot create the snapshot store'
 
 	parent=$(g rev-parse -q --verify 'HEAD^{commit}') || parent=
-	# Skip marks (sparse checkouts, or set by hand) are copied to the temporary
-	# index, so those files keep their committed version and are not deletions.
-	g ls-files -t >"$tmp/tagged" || die 'cannot list the repository files'
-	sed -n 's/^S //p' "$tmp/tagged" >"$tmp/skipped" || die 'cannot list the repository files'
+	index=$(g rev-parse --git-path index) || die 'cannot find the index'
+	who=$(g config user.name) || who=
+	mail=$(g config user.email) || mail=
+	if [ -z "$who" ] || [ -z "$mail" ]; then
+		who=Pelican mail=pelican@localhost
+	fi
 	sparse=
 	[ "$(g config --bool core.sparseCheckout)" != true ] || sparse=--sparse
 	(
 		GIT_INDEX_FILE=$tmp/index
 		GIT_OBJECT_DIRECTORY=$bare/objects
 		export GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
-		if [ -n "$parent" ]; then
-			g read-tree "$parent" || exit 1
-		else
-			g read-tree --empty || exit 1
-		fi
-		g update-index --skip-worktree --stdin <"$tmp/skipped" || exit 1
+		# Start from the index, not HEAD: it says what is tracked, staged and
+		# skip-marked. -p keeps its time, which git needs to see same-second edits.
+		[ ! -e "$index" ] || cp -p -- "$index" "$GIT_INDEX_FILE" || exit 1
+		# Without the setting, a sparse checkout unmarks a skipped file that is
+		# present and would send the local version.
 		# shellcheck disable=SC2086
-		g add $sparse -A -- . || exit 1
+		g -c sparse.expectFilesOutsideOfPatterns=true add $sparse -A -- . || exit 1
 		g ls-files --stage >"$tmp/staged" || exit 1
 		if LC_ALL=C grep -q '^160000 ' "$tmp/staged"; then
 			exit 2
@@ -294,10 +311,12 @@ snapshot() {
 		tree=$(g write-tree) || exit 1
 		set -- "$tree" -m 'pelican: snapshot of the working tree'
 		[ -z "$parent" ] || set -- "$@" -p "$parent"
+		# The peck takes its commit identity from this commit.
+		GIT_AUTHOR_NAME=$who GIT_AUTHOR_EMAIL=$mail GIT_COMMITTER_NAME=$who GIT_COMMITTER_EMAIL=$mail
+		export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 		if ! g commit-tree "$@" >"$tmp/snap" 2>/dev/null; then
 			GIT_AUTHOR_NAME=Pelican GIT_AUTHOR_EMAIL=pelican@localhost
 			GIT_COMMITTER_NAME=Pelican GIT_COMMITTER_EMAIL=pelican@localhost
-			export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 			g commit-tree "$@" >"$tmp/snap" || exit 1
 		fi
 	)
@@ -339,43 +358,40 @@ parse_open() {
 	esac
 }
 
-interrupted() {
-	say "the first copy of this repo to peck $id did not finish, so Claude was not started."
-	say 'If another terminal is still copying, wait for it. Otherwise run `pelican rm`, then `pelican run`.'
-	say '`pelican rm` deletes the peck and everything in it.'
-	exit 1
+# Opens the peck. Sets is_new: it still needs a copy of the repo.
+open_peck() {
+	remote open "$id" </dev/null >"$tmp/open" || remote_failed $?
+	parse_open "$tmp/open" || die 'unexpected answer from the server to peck open'
 }
 
 # run [prompt]
 cmd_run() {
 	repo_id
 	make_tmp
-	had_pending=
-	[ ! -e "$pending_file" ] || had_pending=1
-	# Without a record this may be the first copy: fail on an unsupported repo
-	# before a peck exists, and note that a copy is due in case we are cut off.
-	if [ ! -e "$base_file" ]; then
-		check_repo
-		save_line "$pending_file" "$id" || die "cannot write $pending_file"
-	fi
+	# Fail on an unsupported repo before a peck exists.
+	[ -e "$base_file" ] || check_repo
 
-	remote open "$id" </dev/null >"$tmp/open" || remote_failed $?
-	parse_open "$tmp/open" || die 'unexpected answer from the server to peck open'
-
+	open_peck
 	if [ "$is_new" = true ]; then
-		save_line "$pending_file" "$id" || die "cannot write $pending_file"
 		snapshot
-		if ! remote put "$id" <"$tmp/send.bundle" >/dev/null; then
-			say 'copying the repo failed, so Claude was not started.'
-			say "Run \`pelican rm\` (it deletes peck $id), then \`pelican run\` to try again."
-			exit 1
+		# Every commit we try to send is noted, so that the record survives a
+		# copy that arrives while the answer is lost.
+		mkdir -p -- "$state_dir" && printf '%s\n' "$snap" >>"$pending_file" ||
+			die "cannot write $pending_file"
+		if remote put "$id" <"$tmp/send.bundle" >/dev/null 2>"$tmp/put.err"; then
+			save_line "$base_file" "$snap" || die "cannot write $base_file"
+			rm -f -- "$pending_file" || die "cannot remove $pending_file"
+		else
+			# The server keeps two copies from mixing. If the peck now has
+			# work, another run (or this one, unanswered) finished the copy.
+			open_peck
+			if [ "$is_new" = true ]; then
+				cat "$tmp/put.err" >&2
+				say 'copying the repo failed, so Claude was not started. Run `pelican run` to try again.'
+				exit 1
+			fi
 		fi
-		save_line "$base_file" "$snap" || die "cannot write $base_file"
-		rm -f -- "$pending_file" || die "cannot remove $pending_file"
-	elif [ -n "$had_pending" ]; then
-		interrupted
-	elif [ ! -e "$base_file" ]; then
-		rm -f -- "$pending_file"
+	elif [ ! -e "$base_file" ] && [ ! -e "$pending_file" ]; then
 		say "no record of what was sent to peck $id; diff and apply will not work from here."
 	fi
 	cleanup
@@ -393,18 +409,13 @@ cmd_run() {
 	[ "$status" -eq 0 ] || remote_failed "$status"
 }
 
-# Gets the peck's work into refs/pelican/<id>. Sets base and tip. It is unpacked
-# and checked in a throwaway repo first; only then fetched into the user's.
+# Gets the peck's work into refs/peck/<id>, a name `git merge pelican/<id>`
+# cannot mean. Sets base and tip. It is unpacked and checked in a throwaway
+# repo first; only then fetched into the user's.
 fetch_result() {
 	repo_id
-	if [ ! -e "$base_file" ]; then
-		[ ! -e "$pending_file" ] || die "the first copy to peck $id did not finish; run \`pelican rm\`, then \`pelican run\`"
+	[ -e "$base_file" ] || [ -e "$pending_file" ] ||
 		die 'nothing was sent from this repo to this server; run `pelican run` first'
-	fi
-	IFS= read -r base <"$base_file" || die "cannot read $base_file"
-	case $base in
-	'' | *[!0-9a-f]*) die "$base_file is damaged" ;;
-	esac
 	make_tmp
 	got=$tmp/result.bundle
 	remote get "$id" </dev/null >"$got" || remote_failed $?
@@ -429,27 +440,47 @@ fetch_result() {
 	case $tip in
 	'' | *[!0-9a-f]*) die "$bad" ;;
 	esac
-	safe_git --git-dir="$quarantine" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
+	quiet_git --git-dir="$quarantine" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
 		--no-auto-maintenance "$got" refs/heads/pelican:refs/heads/pelican || die "$bad"
 	kind=$(safe_git --git-dir="$quarantine" cat-file -t "$tip") || die "$bad"
 	[ "$kind" = commit ] || die "$bad: not a commit"
-	safe_git --git-dir="$quarantine" merge-base --is-ancestor "$base" "$tip" ||
-		die 'the returned work does not build on what was sent'
+	# The recorded base, or else whichever unanswered copy the work builds on.
+	cat -- "$base_file" "$pending_file" >"$tmp/bases" 2>/dev/null
+	base=
+	while IFS= read -r sent; do
+		case $sent in
+		'' | *[!0-9a-f]*) die "the record of what was sent is damaged; see $base_file" ;;
+		esac
+		if safe_git --git-dir="$quarantine" merge-base --is-ancestor "$sent" "$tip" 2>/dev/null; then
+			base=$sent
+			break
+		fi
+	done <"$tmp/bases"
+	[ -n "$base" ] || die 'the returned work does not build on what was sent'
 
-	if g symbolic-ref -q "refs/pelican/$id" >/dev/null; then
-		die "refs/pelican/$id is a symbolic ref; remove it first"
+	if g symbolic-ref -q "refs/peck/$id" >/dev/null; then
+		die "refs/peck/$id is a symbolic ref; remove it first"
 	fi
-	safe_git fetch -q --no-tags --no-prune --no-recurse-submodules --no-write-fetch-head \
-		--no-auto-maintenance --refmap= "$quarantine" "+refs/heads/pelican:refs/pelican/$id" ||
+	quiet_git fetch -q --no-tags --no-prune --no-recurse-submodules --no-write-fetch-head \
+		--no-auto-maintenance --refmap= "$quarantine" "+refs/heads/pelican:refs/peck/$id" ||
 		die 'could not fetch the returned work'
-	fetched=$(g rev-parse -q --verify "refs/pelican/$id") || die 'could not fetch the returned work'
+	fetched=$(g rev-parse -q --verify "refs/peck/$id") || die 'could not fetch the returned work'
 	[ "$fetched" = "$tip" ] || die 'could not fetch the returned work'
 }
 
+# A terminal gets the diff with control characters replaced, in the user's
+# pager. A pipe gets the exact bytes, so that it stays a patch.
 show_diff() {
 	fetch_result
-	cleanup
-	safe_git diff --no-ext-diff --no-textconv --submodule=short "$base" "$tip" -- || exit 1
+	if [ ! -t 1 ]; then
+		cleanup
+		safe_git diff --no-ext-diff --no-textconv --submodule=short "$base" "$tip" -- || exit 1
+		return
+	fi
+	quiet_git diff --no-color --no-ext-diff --no-textconv --submodule=short "$base" "$tip" -- >"$tmp/diff" ||
+		exit 1
+	pager=$(g var GIT_PAGER) || pager=
+	plain <"$tmp/diff" | LESS=${LESS-FRX} LV=${LV--c} sh -c "${pager:-cat}"
 }
 
 # Creates branch pelican/<id> at the returned work, and changes nothing else.
