@@ -135,10 +135,9 @@ pub const commands = [_]Command{
     \\<prompt>, resuming the agent's session from the previous turn. The
     \\reply streams to stdout; tool calls and usage go to stderr. Between
     \\turns nothing runs in the instance. One turn at a time per instance.
-    \\Only governor.max_live_turns turns run at once on the host (auto by
-    \\default, from memory and CPU): a turn without a free slot waits in a
-    \\fair queue (stderr shows `[queued] position N`) and then streams.
-    \\Closing the client cancels a queued or running turn unless --detach.
+    \\A full server refuses the turn at once: every instance with a process
+    \\holds a hard memory cap, and nothing is queued.
+    \\Closing the client cancels a running turn unless --detach.
     \\Exit code: 0 when the agent reports success, 1 otherwise, 124 on a
     \\timeout.
     \\
@@ -149,7 +148,7 @@ pub const commands = [_]Command{
     \\  --timeout D       kill the turn (its whole process tree) after D,
     \\                    e.g. 90s, 10m (default: agents.turn_timeout)
     \\  --wake            resume a hibernated instance first
-    \\  --detach          return once the turn is queued or started; it
+    \\  --detach          return once the turn has started; it
     \\                    runs on after the client exits (follow it to
     \\                    its end with pelican await --until result <name>)
     \\  --json            print every event as a JSON line
@@ -252,7 +251,7 @@ pub const commands = [_]Command{
     \\  --count N            wait for N events (default 1)
     \\  --until result       (EVENT is `result`; <topic> is then an agent
     \\                       instance's name) follow its running
-    \\                       or queued turn to the end (agent output as
+    \\                       turn to the end (agent output as
     \\                       `pelican turn` prints it, or JSON lines with
     \\                       --json); exit 0 if the turn succeeded, 1 if not.
     \\                       A turn that already ended: its last result
