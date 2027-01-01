@@ -754,14 +754,13 @@ guards() {
     refused "$set, existing peck" get "$id"
   done
   cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
-  # A peck started while the server shared its network keeps it: refuse it.
+  # A peck program is refused at spawn on a shared network, so no peck is
+  # ever left holding the host's.
   "$PELICAN" config set security.network host >/dev/null 2>&1; "$PELICAN" config reload >/dev/null 2>&1
-  # A running program keeps the old namespace alive. It comes with the spawn:
-  # `proc start` into a peck is refused on such a network.
-  timeout 60 "$PELICAN" spawn peck-hosted --image host --agent claude -- sleep 600 >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
+  timeout 60 "$PELICAN" spawn peck-hosted --image host --agent claude -- sleep 600 >"$work/spawn.out" 2>&1; rc=$?
+  [[ $rc -ne 0 ]] && grep -q 'a peck must have none' "$work/spawn.out" && ok "a peck program on the host network is refused" || { notok "host network spawn (got $rc)"; diag "$(cat "$work/spawn.out")"; }
+  [[ "$("$PELICAN" peck list --json)" != *hosted* ]] && ok "and no peck was left behind" || { notok "peck-hosted was left behind"; "$PELICAN" destroy peck-hosted >/dev/null 2>&1; }
   cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
-  refused "a peck still on the host network" open hosted
-  "$PELICAN" destroy peck-hosted >/dev/null 2>&1
   run_ok "run works again with the network off"
   C rm >/dev/null 2>&1
   cd "$work" || exit 1
