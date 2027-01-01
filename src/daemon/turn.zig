@@ -1,4 +1,4 @@
-//! Agent turns (card a2-turn): Claude Code / Codex run one headless CLI
+//! Agent turns (card a2-turn): Claude Code runs one headless CLI
 //! process per turn inside an instance, resuming the CLI's own session.
 //! Between turns the instance has no process; its agent config and the CLI
 //! session id live in `<data>/instances/<n>/agent.json` (daemon-owned), the
@@ -127,16 +127,7 @@ pub const Meta = struct {
     kind: []const u8,
     model: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
-    /// d5-mcp: the instance's own MCP servers, hooks object (normalized
-    /// JSON) and settings fragment (JSON), from `spawn`. Config-wide ones
-    /// ([agents.mcp.*], agents.hooks_file) are added at turn time.
-    mcp: ?[]const agents.McpServer = null,
-    hooks: ?[]const u8 = null,
-    settings: ?[]const u8 = null,
     session: ?[]const u8 = null,
-    /// d5-fork: the next turn resumes `session` as a fork (a new session
-    /// id: claude --fork-session, codex exec fork); cleared once it has one.
-    fork_session: bool = false,
     /// a2-creds: usage counted at the credential gateway, all turns of
     /// this instance (requests, input/output tokens), and the tokens of
     /// UTC day `usage_day` (days since the epoch) for max_tokens_per_day.
@@ -145,7 +136,30 @@ pub const Meta = struct {
     usage_output_tokens: u64 = 0,
     usage_day: u64 = 0,
     usage_day_tokens: u64 = 0,
+    /// Why this record cannot run: it was made for something removed. Such
+    /// a record is never written back, so the old data stays as it was.
+    refused: ?[]const u8 = null,
 };
+
+/// The one agent.
+pub const agent_name = "claude";
+
+/// What a stored record holds that was removed; null = it can run. The old
+/// fields are read as any JSON, so a value of any shape is seen.
+pub fn removedState(agent: []const u8, mcp: ?std.json.Value, hooks: ?std.json.Value, settings: ?std.json.Value, fork_session: bool) ?[]const u8 {
+    const set = struct {
+        fn f(v: ?std.json.Value) bool {
+            return v != null and v.? != .null;
+        }
+    }.f;
+    const remake = "; get your work out (pelican diff, pelican apply), then `pelican rm` the peck and run again";
+    if (!std.mem.eql(u8, agent, agent_name)) return "this peck was made for an agent that was removed (only claude is left)" ++ remake;
+    if (set(mcp)) return "this peck has its own MCP servers, which were removed" ++ remake;
+    if (set(hooks)) return "this peck has its own hooks, which were removed" ++ remake;
+    if (set(settings)) return "this peck has its own settings fragment, which was removed" ++ remake;
+    if (fork_session) return "this peck has a forked session that never ran, and forks were removed" ++ remake;
+    return null;
+}
 
 /// Days since the epoch (UTC), now.
 pub fn utcDay() u64 {
@@ -159,82 +173,16 @@ pub fn dayTokens(meta: Meta, today: u64) u64 {
 
 const max_meta_bytes = 64 * 1024;
 
-/// Why a `spawn --agent` request is invalid, or null.
-pub fn checkSpawn(a: std.mem.Allocator, ag: be.AgentSpec, has_argv: bool) ?[]const u8 {
-    // dx-harness: any adapter name; whether it is configured is
-    // harness.checkAgent (the spawn path asks it first).
-    if (!agents.adapter.validName(ag.kind))
-        return std.fmt.allocPrint(a, "unknown agent '{s}': an agent is claude, codex or an [agents.<name>] adapter", .{ag.kind}) catch "unknown agent";
-    // dx-env: argv and agent together are allowed (argv is the program,
-    // the agent its session `default`).
-    _ = has_argv;
+/// Why a `spawn --agent` or `session open` request is invalid, or null.
+pub fn checkSpawn(a: std.mem.Allocator, ag: be.AgentSpec) ?[]const u8 {
+    if (!std.mem.eql(u8, ag.kind, agent_name))
+        return std.fmt.allocPrint(a, "unknown agent '{s}': the only agent is claude", .{ag.kind}) catch "unknown agent: the only agent is claude";
     if (ag.model) |m| if (m.len == 0 or m.len > 128 or !printable(m)) return "model must be 1..128 printable characters";
     if (ag.tools) |ts| {
         if (ts.len > 64) return "at most 64 tools";
         for (ts) |t| if (t.len == 0 or t.len > 256 or !printable(t) or std.mem.indexOfScalar(u8, t, ',') != null)
             return "each tool must be 1..256 printable characters without ','";
     }
-    var why: []const u8 = "";
-    _ = metaFor(a, ag, &why) catch return why;
-    return null;
-}
-
-/// The `agent.json` a valid `spawn --agent` records (d5-mcp: MCP specs
-/// parsed, hooks normalized, the settings fragment checked against the
-/// denylist). error.InvalidSpec with `why` set otherwise.
-pub fn metaFor(a: std.mem.Allocator, ag: be.AgentSpec, why: *[]const u8) error{ OutOfMemory, InvalidSpec }!Meta {
-    var meta: Meta = .{ .kind = ag.kind, .model = ag.model, .tools = ag.tools };
-    // dx-harness: any adapter name (harness.checkAgent checks it exists);
-    // --mcp, --hooks and --settings are in the built-in CLIs' formats.
-    const kind = agents.Kind.parse(ag.kind) orelse {
-        if (!agents.adapter.validName(ag.kind)) {
-            why.* = "unknown agent: an agent is claude, codex or an [agents.<name>] adapter";
-            return error.InvalidSpec;
-        }
-        if (ag.mcp != null or ag.hooks != null or ag.settings != null) {
-            why.* = "--mcp, --hooks and --settings apply to claude and codex only, not to a custom adapter";
-            return error.InvalidSpec;
-        }
-        return meta;
-    };
-    if (ag.mcp) |specs| {
-        if (specs.len > agents.native.max_mcp) {
-            why.* = "at most 32 --mcp servers";
-            return error.InvalidSpec;
-        }
-        const out = try a.alloc(agents.McpServer, specs.len);
-        for (specs, 0..) |s, i| {
-            out[i] = agents.native.parseMcpSpec(a, s, why) catch |e| {
-                if (e == error.InvalidSpec) why.* = std.fmt.allocPrint(a, "--mcp {s}: {s}", .{ s[0 .. std.mem.indexOfScalar(u8, s, '=') orelse s.len], why.* }) catch why.*;
-                return e;
-            };
-            for (out[0..i]) |o| if (std.mem.eql(u8, o.name, out[i].name)) {
-                why.* = "--mcp: the same server name twice";
-                return error.InvalidSpec;
-            };
-        }
-        meta.mcp = out;
-    }
-    if (ag.hooks) |h| meta.hooks = try agents.native.normalizeHooks(a, h, why) orelse return error.InvalidSpec;
-    if (ag.settings) |s| {
-        _ = try agents.native.checkSettings(a, kind, s, why) orelse return error.InvalidSpec;
-        meta.settings = s;
-    }
-    // agent.json is read back capped at max_meta_bytes; keep room for the
-    // session id and usage counters written later.
-    const blob = try std.json.Stringify.valueAlloc(a, meta, .{ .emit_null_optional_fields = false });
-    if (blob.len > max_meta_bytes - 4096) {
-        why.* = "the agent config (--mcp, --hooks, --settings together) is over 60 KiB";
-        return error.InvalidSpec;
-    }
-    return meta;
-}
-
-/// d5-mcp r1: the instance's own option that needs a contained rung
-/// ("hooks" or "mcp" for a stdio server), or null.
-pub fn containmentNeed(am: Meta) ?[]const u8 {
-    if (am.hooks != null) return "hooks";
-    for (am.mcp orelse &.{}) |s| if (s.command.len > 0) return "mcp";
     return null;
 }
 
@@ -359,9 +307,19 @@ pub fn readLegacyMeta(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Meta
         if (linux.errno(rc) != .SUCCESS or rc == 0) break;
         n += rc;
     }
-    const meta = std.json.parseFromSliceLeaky(Meta, a, buf[0..n], .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
-    if (meta.pelican_agent != 1 or !agents.adapter.validName(meta.kind)) return null;
-    return meta;
+    return decodeLegacy(a, buf[0..n]);
+}
+
+/// v0.2 `agent.json`; null = malformed.
+pub fn decodeLegacy(a: std.mem.Allocator, bytes: []const u8) ?Meta {
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    const meta = std.json.parseFromSliceLeaky(Meta, a, bytes, opts) catch return null;
+    if (meta.pelican_agent != 1 or !session_mod.validAgent(meta.kind)) return null;
+    const Old = struct { mcp: ?std.json.Value = null, hooks: ?std.json.Value = null, settings: ?std.json.Value = null, fork_session: bool = false };
+    const old = std.json.parseFromSliceLeaky(Old, a, bytes, opts) catch return null;
+    var out = meta;
+    out.refused = removedState(meta.kind, old.mcp, old.hooks, old.settings, old.fork_session);
+    return out;
 }
 
 fn writeAllFd(fd: i32, data: []const u8) !void {
@@ -386,127 +344,6 @@ pub const upstreamUrl = harness.upstreamUrl;
 pub const resolveBin = harness.resolveBin;
 pub const procEnv = harness.procEnv;
 pub const packageRoot = harness.packageRoot;
-
-/// d5-mcp: an operator file (agents.hooks_file): regular, owned by root or
-/// the daemon user, not group/other-writable, at most 16 KiB. Its hooks run
-/// inside every agent instance, so nobody else may edit it. Opened
-/// O_NONBLOCK|O_NOFOLLOW: a FIFO at the path cannot block the daemon (the
-/// open returns at once and the type check refuses it), a symlink fails.
-fn readOperatorFile(a: std.mem.Allocator, path: []const u8, why: *[]const u8) ?[]const u8 {
-    var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch {
-        why.* = "path too long";
-        return null;
-    };
-    const r = linux.open(z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0);
-    if (linux.errno(r) != .SUCCESS) {
-        why.* = "cannot open it (missing, a symlink, or not readable)";
-        return null;
-    }
-    const fd: i32 = @intCast(r);
-    defer fsx.closeFd(fd);
-    const st = fsx.fstat(fd) catch {
-        why.* = "cannot stat it";
-        return null;
-    };
-    if (!linux.S.ISREG(st.mode) or (st.uid != 0 and st.uid != linux.geteuid()) or st.mode & 0o022 != 0 or st.size > agents.native.max_json_fragment) {
-        why.* = "it must be a regular file owned by root or the daemon user, not group/other-writable, at most 16 KiB";
-        return null;
-    }
-    const buf = a.alloc(u8, @intCast(st.size)) catch {
-        why.* = "out of memory";
-        return null;
-    };
-    var n: usize = 0;
-    while (n < buf.len) {
-        const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
-        if (linux.errno(rc) == .INTR) continue;
-        if (linux.errno(rc) != .SUCCESS) {
-            why.* = "read failed";
-            return null;
-        }
-        if (rc == 0) break;
-        n += rc;
-    }
-    return buf[0..n];
-}
-
-/// d5-mcp r1: agents.hooks_file as a turn would read it (file checks, then
-/// the hooks shape). Config load and reload call it, so a bad file is
-/// refused up front with the reason instead of failing every turn.
-/// null = usable (or unset); else the reason, allocated in `a`.
-pub fn checkHooksFile(a: std.mem.Allocator, path: []const u8) ?[]const u8 {
-    if (path.len == 0) return null;
-    var why: []const u8 = "";
-    const text = readOperatorFile(a, path, &why) orelse
-        return std.fmt.allocPrint(a, "agents.hooks_file {s}: {s}", .{ path, why }) catch "agents.hooks_file: unusable";
-    _ = (agents.native.normalizeHooks(a, text, &why) catch return "out of memory") orelse
-        return std.fmt.allocPrint(a, "agents.hooks_file {s}: {s}", .{ path, why }) catch "agents.hooks_file: unusable";
-    return null;
-}
-
-/// d5-mcp: what a turn gets besides the CLI basics: MCP servers (config
-/// [agents.mcp.*] plus the instance's, the instance's winning a name),
-/// hooks (the instance's, else agents.hooks_file) and the settings fragment.
-pub const Native = struct {
-    mcp: []const agents.McpServer = &.{},
-    hooks: ?[]const u8 = null,
-    settings: ?[]const u8 = null,
-};
-
-pub fn nativeFor(m: *Modules, a: std.mem.Allocator, kind: agents.Kind, am: Meta, sandboxed: bool, why: *[]const u8) error{ OutOfMemory, InvalidSpec }!Native {
-    const cfg_mcp = try a.alloc(agents.McpServer, m.cfg.agent_mcp.len);
-    for (m.cfg.agent_mcp, cfg_mcp) |s, *o| o.* = .{ .name = s.name, .command = s.command, .args = s.args, .env = s.env, .url = s.url, .headers = s.headers };
-    var n: Native = .{
-        .mcp = try agents.native.mergeServers(a, cfg_mcp, am.mcp orelse &.{}),
-        .hooks = am.hooks,
-        .settings = am.settings,
-    };
-    if (n.mcp.len > agents.native.max_mcp) {
-        why.* = "more than 32 MCP servers ([agents.mcp.*] plus the instance's --mcp)";
-        return error.InvalidSpec;
-    }
-    if (n.hooks == null and m.cfg.agents.hooks_file.len > 0) {
-        var fwhy: []const u8 = "";
-        const text = readOperatorFile(a, m.cfg.agents.hooks_file, &fwhy) orelse {
-            why.* = try std.fmt.allocPrint(a, "agents.hooks_file {s}: {s}", .{ m.cfg.agents.hooks_file, fwhy });
-            return error.InvalidSpec;
-        };
-        n.hooks = try agents.native.normalizeHooks(a, text, &fwhy) orelse {
-            why.* = try std.fmt.allocPrint(a, "agents.hooks_file {s}: {s}", .{ m.cfg.agents.hooks_file, fwhy });
-            return error.InvalidSpec;
-        };
-    }
-    if (!sandboxed) if (agents.noContainment(.{ .kind = kind, .prompt = "-", .mcp = n.mcp, .hooks = n.hooks })) |what| {
-        why.* = try std.fmt.allocPrint(a, "{s} (this turn has {s})", .{ agents.limits_only_refusal, what });
-        return error.InvalidSpec;
-    };
-    if (n.settings) |s| _ = try agents.native.checkSettings(a, kind, s, why) orelse return error.InvalidSpec;
-    return n;
-}
-
-/// d5-mcp: remote MCP servers the instance's network policy will block,
-/// as a note for status and doctor ("" = none). network = "deny" blocks
-/// every one; "allow" needs the host in security.egress_allow; "host"
-/// shares the host network.
-pub fn remoteMcpWarning(m: *Modules, a: std.mem.Allocator, servers: []const agents.McpServer) []const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var bad: []const u8 = "";
-    const pol: egress.policy.Policy = .{ .allow = egress.policy.normalize(a, m.cfg.security.egress_allow, &bad) catch &.{} };
-    for (servers) |s| {
-        if (s.url.len == 0) continue;
-        const host = agents.native.urlHost(s.url);
-        const blocked = switch (m.cfg.security.network) {
-            .deny => true,
-            .allow => pol.match(host) == .none,
-            .host => false,
-        };
-        if (!blocked) continue;
-        if (out.items.len > 0) out.appendSlice(a, "; ") catch return "";
-        out.print(a, "MCP server '{s}' ({s}) is unreachable: {s}", .{ s.name, host, if (m.cfg.security.network == .deny) "security.network = \"deny\"" else "its host is not in security.egress_allow" }) catch return "";
-    }
-    return out.items;
-}
 
 /// Replace every occurrence of `secret` in `s` (no-op when empty).
 pub fn redact(a: std.mem.Allocator, s: []const u8, secret: []const u8) []const u8 {
@@ -856,60 +693,37 @@ fn isRegularAt(dfd: i32, rel: []const u8, unsure: *bool) bool {
 }
 
 /// Whether the CLI's own record of session `id` exists in the agent home
-/// (bound at its HOME): claude `.claude/projects/<cwd-key>/<id>.jsonl`,
-/// codex `.codex/sessions/<Y>/<M>/<D>/rollout-<time>-<id>.jsonl`. A
+/// (bound at its HOME): `.claude/projects/<cwd-key>/<id>.jsonl`. A
 /// session the CLI printed but never wrote cannot be resumed ("No
 /// conversation found"). `unknown` when the scan could not finish.
-pub fn sessionPresence(home_fd: i32, kind: agents.Kind, id: []const u8) Presence {
-    return sessionPresenceBudget(home_fd, kind, id, max_scan_entries);
+pub fn sessionPresence(home_fd: i32, id: []const u8) Presence {
+    return sessionPresenceBudget(home_fd, id, max_scan_entries);
 }
 
-fn sessionPresenceBudget(home_fd: i32, kind: agents.Kind, id: []const u8, budget0: u32) Presence {
+fn sessionPresenceBudget(home_fd: i32, id: []const u8, budget0: u32) Presence {
     if (id.len == 0 or id.len > max_session) return .missing;
     var budget: u32 = budget0;
     var unsure = false;
-    const found = switch (kind) {
-        .claude => blk: {
-            const pd = openSubdirU(home_fd, ".claude/projects", &unsure) orelse break :blk false;
-            defer fsx.closeFd(pd);
-            const C = struct {
-                id: []const u8,
-                fn f(c: @This(), dfd: i32, nm: []const u8, _: *u32, u: *bool) bool {
-                    var b: [320]u8 = undefined;
-                    const rel = std.fmt.bufPrint(&b, "{s}/{s}.jsonl", .{ nm, c.id }) catch return false;
-                    return isRegularAt(dfd, rel, u);
-                }
-            };
-            break :blk scanDir(pd, &budget, &unsure, C{ .id = id }, C.f);
-        },
-        .codex => blk: {
-            const sd = openSubdirU(home_fd, agents.codex.config_dir ++ "/sessions", &unsure) orelse break :blk false;
-            defer fsx.closeFd(sd);
-            const C = struct {
-                id: []const u8,
-                depth: u8,
-                fn f(c: @This(), dfd: i32, nm: []const u8, budget2: *u32, u: *bool) bool {
-                    if (c.depth == 4) {
-                        if (!std.mem.startsWith(u8, nm, "rollout-") or !std.mem.endsWith(u8, nm, ".jsonl")) return false;
-                        const stem = nm[0 .. nm.len - ".jsonl".len];
-                        if (stem.len <= c.id.len or !std.mem.endsWith(u8, stem, c.id) or stem[stem.len - c.id.len - 1] != '-') return false;
-                        return isRegularAt(dfd, nm, u);
-                    }
-                    const sub = openSubdirU(dfd, nm, u) orelse return false;
-                    defer fsx.closeFd(sub);
-                    return scanDir(sub, budget2, u, @This(){ .id = c.id, .depth = c.depth + 1 }, @This().f);
-                }
-            };
-            break :blk scanDir(sd, &budget, &unsure, C{ .id = id, .depth = 1 }, C.f);
-        },
+    const found = blk: {
+        const pd = openSubdirU(home_fd, ".claude/projects", &unsure) orelse break :blk false;
+        defer fsx.closeFd(pd);
+        const C = struct {
+            id: []const u8,
+            fn f(c: @This(), dfd: i32, nm: []const u8, _: *u32, u: *bool) bool {
+                var b: [320]u8 = undefined;
+                const rel = std.fmt.bufPrint(&b, "{s}/{s}.jsonl", .{ nm, c.id }) catch return false;
+                return isRegularAt(dfd, rel, u);
+            }
+        };
+        break :blk scanDir(pd, &budget, &unsure, C{ .id = id }, C.f);
     };
     if (found) return .present;
     return if (unsure) .unknown else .missing;
 }
 
 /// Known to be present (tests).
-pub fn sessionFileExists(home_fd: i32, kind: agents.Kind, id: []const u8) bool {
-    return sessionPresence(home_fd, kind, id) == .present;
+pub fn sessionFileExists(home_fd: i32, id: []const u8) bool {
+    return sessionPresence(home_fd, id) == .present;
 }
 
 /// The agent home, read-only (null: missing or not a plain dir).
@@ -922,7 +736,7 @@ pub fn openHomeRo(m: *Modules, name: []const u8) ?i32 {
 /// What a CLI prints when asked to resume a session it has no record of.
 const lost_session_markers = [_][]const u8{
     "No conversation found", // claude --resume
-    "No saved session found", // codex exec resume
+    "No saved session found",
     "Session not found",
     "No cached session",
     "thread not found",
@@ -1122,28 +936,14 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const sess = req.session orelse session_mod.implicit(m, a, name) orelse session_mod.default_name;
     var am = session_mod.read(m, a, name, sess) orelse {
         if (session_mod.any(m, a, name))
-            return failMsg(a, protocol.code.not_found, "instance '{s}' has no session '{s}'; open it with: pelican session open {s} {s} --agent claude|codex (pelican session ls {s})", .{ name, sess, name, sess, name });
-        return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name});
+            return failMsg(a, protocol.code.not_found, "instance '{s}' has no session '{s}'; open it with: pelican session open {s} {s} --agent claude (pelican session ls {s})", .{ name, sess, name, sess, name });
+        return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude", .{name});
     };
-    // dx-harness: the adapter (built-in claude/codex, or [agents.<name>]).
-    const ad = harness.adapterFor(m, am.kind) orelse
-        return failMsg(a, protocol.code.bad_params, "instance '{s}' runs agent '{s}', which is no longer configured; add [agents.{s}] back to pelican.toml and restart the daemon", .{ name, am.kind, am.kind });
-    if (ad.session == .persistent)
-        return failMsg(a, protocol.code.unsupported, "agent '{s}': session = \"persistent\" is not supported yet; use session = \"per-turn\"", .{ad.name});
-    // Built-in-only steps (credentials, gateway, session files) are keyed
-    // on `builtin`; `kind` names a generic adapter's admission class.
-    const is_builtin = ad.builtin != null;
-    const kind = ad.builtin orelse .claude;
-    // dx-limits + dx-harness: how the prompt (inline, or an uploaded prompt
-    // up to limits.max_prompt_upload) reaches the agent. A built-in takes it
-    // on argv up to max_prompt (one argv element) and on stdin past that; a
-    // configured adapter uses its `prompt` mode, and argv cannot carry more.
-    const delivery: agents.PromptMode = if (is_builtin)
-        (if (req.prompt.len > max_prompt) .stdin else .argv)
-    else
-        ad.prompt;
-    if (delivery == .argv and req.prompt.len > max_prompt)
-        return failMsg(a, protocol.code.too_large, "prompt is {d} bytes; agent '{s}' takes its prompt on argv, at most {d} bytes (one command-line argument); set prompt = \"stdin\" or \"file\" in [agents.{s}] for larger prompts", .{ req.prompt.len, ad.name, max_prompt, ad.name });
+    // Refused before anything is woken, written or launched.
+    if (am.refused) |why| return be.fail(H, protocol.code.invalid_state, why);
+    // dx-limits: a prompt goes on argv up to max_prompt (one argv element)
+    // and on stdin past that.
+    const on_stdin = req.prompt.len > max_prompt;
     // One agent per instance: a live Claude holds it.
     if (interactive.isLive(m, name)) return be.fail(H, protocol.code.busy, interactive.busy_msg);
     // Notices for the turn's client, sent before the CLI's first event.
@@ -1224,16 +1024,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         leaf_fd = cgroup.createSeqLeaf(grp.fd, prefix, &m.exec_seq) catch |e| return be.fromError(H, a, "cgroup", "create the turn's cgroup leaf", e);
     } else if (rung == .limits_only) return be.fail(H, protocol.code.unsupported, "turn needs an instance cgroup on the limits_only rung");
 
-    const real_bin = (if (is_builtin) resolveBin(m, a, kind) else harness.resolveCommand(m, a, &ad)) catch |e| return if (!is_builtin)
-        failMsg(a, protocol.code.not_found, "agent '{s}': command '{s}' not found or not usable ({s}): it must be an executable regular file (as root, owned by root), an absolute path or a name on the daemon's PATH", .{ ad.name, ad.command, @errorName(e) })
-    else switch (e) {
-        error.WrapperNotResolved => failMsg(a, protocol.code.unsupported, "{s}: found a wrapper script, not the native binary; set [agents] {s} = \"/path/to/native/{s}\"", .{ @tagName(kind), @tagName(kind), @tagName(kind) }),
-        else => failMsg(a, protocol.code.not_found, "{s} binary not found ({s}) on the daemon's PATH or at [agents] {s} (as root it must be owned by root); install it or set [agents] {s} = \"/path/to/{s}\" and restart the daemon (`pelican doctor` shows what the daemon finds)", .{ @tagName(kind), @errorName(e), @tagName(kind), @tagName(kind), @tagName(kind) }),
+    const real_bin = resolveBin(m, a) catch |e| return switch (e) {
+        error.WrapperNotResolved => failMsg(a, protocol.code.unsupported, "claude: found a wrapper script, not the native binary; set [agents] claude = \"/path/to/native/claude\"", .{}),
+        else => failMsg(a, protocol.code.not_found, "claude binary not found ({s}) on the daemon's PATH or at [agents] claude (as root it must be owned by root); install it or set [agents] claude = \"/path/to/claude\" and restart the daemon (`pelican doctor` shows what the daemon finds)", .{@errorName(e)}),
     };
-    if (is_builtin and !credsConfigured(m, kind)) return be.fail(H, protocol.code.bad_params, noCredsMessage(kind));
+    if (!credsConfigured(m)) return be.fail(H, protocol.code.bad_params, noCredsMessage());
     var cw: CredsWhy = .{};
-    // Generic adapters: provider = "none" (config refuses others for now).
-    const creds: agents.Creds = if (!is_builtin) .none else readCreds(m, a, kind, &cw) catch |e| {
+    const creds = readCreds(m, a, &cw) catch |e| {
         // The details (key, path, errno) go to the daemon log only: the
         // caller may be any instance owner, not the operator.
         switch (e) {
@@ -1242,10 +1039,10 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             error.CredsUnreadable => m.say("turn on {s}: {s} = \"{s}\": the daemon cannot read the key file ({s}, errno {d})", .{ name, cw.key, cw.path, @tagName(cw.errno), @intFromEnum(cw.errno) }),
             error.OutOfMemory => return be.fail(H, protocol.code.internal, "out of memory reading the key file"),
         }
-        return be.fail(H, protocol.code.permission_denied, credsFailMessage(kind));
+        return be.fail(H, protocol.code.permission_denied, credsFailMessage());
     };
     // The arena copy of the credential, wiped however start ends (the
-    // gateway keeps its own copy; auth.json is written before this runs).
+    // gateway keeps its own copy).
     defer switch (creds) {
         .none => {},
         inline else => |v| std.crypto.secureZero(u8, @constCast(v)),
@@ -1266,53 +1063,45 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const gw_in_ns = rung != .limits_only and m.wantNetnsFor(name);
     switch (creds) {
         .api_key, .oauth_token => |real| {
-            const which = switch (kind) {
-                .claude => "agents.gateway.anthropic_upstream",
-                .codex => "agents.gateway.openai_upstream",
-            };
-            const url = upstreamUrl(m, kind);
+            const url = upstreamUrl(m);
             const up = gateway.parseUpstream(url, m.cfg.agents.@"gateway.allow_http_loopback") catch |e|
-                return failMsg(a, protocol.code.bad_params, "{s}: '{s}' is not usable ({s}): https://host[:port][/path]; http:// only to a loopback host with agents.gateway.allow_http_loopback = true", .{ which, url, @errorName(e) });
+                return failMsg(a, protocol.code.bad_params, "agents.gateway.anthropic_upstream: '{s}' is not usable ({s}): https://host[:port][/path]; http:// only to a loopback host with agents.gateway.allow_http_loopback = true", .{ url, @errorName(e) });
             if (up.tls) gateway.loadCa(m.gpa, m.io) catch |e|
                 return failMsg(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)});
             token = gatewayToken(m, name) catch return be.fail(H, protocol.code.internal, "credential gateway: cannot mint a token");
-            gw_route = .{ .upstream = up, .key = real, .style = if (kind == .codex or creds == .oauth_token) .bearer else .x_api_key };
+            gw_route = .{ .upstream = up, .key = real, .style = if (creds == .oauth_token) .bearer else .x_api_key };
             cli_creds = if (creds == .api_key) .{ .api_key = &token } else .{ .oauth_token = &token };
             if (!gw_in_ns) {
                 const l = gateway.listenHostLoopback() catch return be.fail(H, protocol.code.internal, "credential gateway: cannot listen on host loopback");
                 host_lfd = l.fd;
                 gw_port = l.port;
             }
-            gw_base = std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ gw_port, if (kind == .claude) gateway.anthropic_prefix else gateway.openai_prefix }) catch return be.fail(H, protocol.code.internal, "out of memory");
+            gw_base = std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ gw_port, gateway.anthropic_prefix }) catch return be.fail(H, protocol.code.internal, "out of memory");
         },
-        .none, .codex_auth_json => {},
+        .none => {},
     }
     // dx-secrets: the configured providers and git / header secrets granted
-    // to this instance join the gateway; a custom adapter's provider gets
-    // the placeholder token and its /p/<provider> URL (never the key).
+    // to this instance join the gateway (never the key).
     // Grants match daemon records only: the spawner uid, the project and
     // unique id in the launch record (never the instance's name).
     const idn = m.idents.get(name);
-    const who: egress.secrets.Who = .{ .owner = m.owners.get(name), .instance = name, .iid = if (idn) |d| d.iid else "", .project = if (idn) |d| d.project else "", .agent = ad.name };
+    const who: egress.secrets.Who = .{ .owner = m.owners.get(name), .instance = name, .iid = if (idn) |d| d.iid else "", .project = if (idn) |d| d.project else "", .agent = agent_name };
     const led = egress.secrets.ledgerAt(m.gpa, m.data_fd);
     var sx = egress.secrets.forTurn(a, &m.cfg, led, who) catch return be.fail(H, protocol.code.internal, "out of memory");
     defer sx.wipe();
     for (sx.skipped.items) |why| m.say("turn on {s}: {s}", .{ name, why });
     var gw_routes: std.ArrayList(gateway.ProviderRoute) = .empty;
     if (gw_route) |r| {
-        const bname: []const u8 = if (kind == .claude) "anthropic" else "openai";
+        const bname = "anthropic";
         const bg = egress.secrets.builtinGrant(&m.cfg, bname, who);
         if (!bg.ok) return failMsg(a, protocol.code.permission_denied, "provider '{s}' is not granted to instance '{s}' ([providers.{s}] grant)", .{ bname, name, bname });
-        var pr = gateway.Gateway.builtinRoute(if (kind == .claude) .anthropic else .openai, r);
+        var pr = gateway.Gateway.builtinRoute(.anthropic, r);
         pr.models = bg.models;
         pr.route.upstream.allow_private = bg.allow_private;
         pr.scopes = egress.secrets.scopes(a, led, &m.cfg, bname, who) catch return be.fail(H, protocol.code.internal, "out of memory");
         gw_routes.append(a, pr) catch return be.fail(H, protocol.code.internal, "out of memory");
     }
     gw_routes.appendSlice(a, sx.routes.items) catch return be.fail(H, protocol.code.internal, "out of memory");
-    const ad_provider = !is_builtin and !std.mem.eql(u8, ad.provider, "none");
-    if (ad_provider and !sx.has(ad.provider))
-        return failMsg(a, protocol.code.permission_denied, "agent '{s}': provider '{s}' is not granted to instance '{s}' or its key cannot be read (the daemon log says which)", .{ ad.name, ad.provider, name });
     const need_gw = gw_routes.items.len > 0;
     if (need_gw and gw_route == null) {
         for (sx.routes.items) |r| if (r.route.upstream.tls) {
@@ -1326,10 +1115,6 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             host_lfd = l.fd;
             gw_port = l.port;
         }
-    }
-    if (ad_provider) {
-        cli_creds = .{ .api_key = &token };
-        gw_base = std.fmt.allocPrint(a, "http://127.0.0.1:{d}/p/{s}", .{ gw_port, ad.provider }) catch return be.fail(H, protocol.code.internal, "out of memory");
     }
     const git_env = if (need_gw) egress.secrets.gitEnv(a, std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{gw_port}) catch return be.fail(H, protocol.code.internal, "out of memory"), &token, sx.gits.items) catch
         return be.fail(H, protocol.code.internal, "out of memory") else &.{};
@@ -1346,94 +1131,60 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // A stored session the CLI has no record of (an earlier turn killed
     // after printing its id, before writing it) cannot be resumed: drop it
     // and start fresh instead of failing every turn from now on.
-    if (am.session) |sid| if (is_builtin and sessionPresence(home_fd, kind, sid) == .missing) {
+    if (am.session) |sid| if (sessionPresence(home_fd, sid) == .missing) {
         m.say("turn on {s}: stored session {s} has no session file in the agent home; starting a fresh session", .{ name, sid });
-        notices.append(a, std.fmt.allocPrint(a, "stored session {s} cannot be resumed ({s} has no record of it: an earlier turn ended before it was written); this turn starts a fresh session", .{ sid, @tagName(kind) }) catch "stored session cannot be resumed; starting a fresh one") catch {};
+        notices.append(a, std.fmt.allocPrint(a, "stored session {s} cannot be resumed (claude has no record of it: an earlier turn ended before it was written); this turn starts a fresh session", .{sid}) catch "stored session cannot be resumed; starting a fresh one") catch {};
         am.session = null;
         session_mod.write(m, a, name, sess, am) catch |e| m.say("turn on {s}: cannot clear the stale session in session {s}: {s}", .{ name, sess, @errorName(e) });
     };
     const inst_dir = std.fmt.allocPrint(a, "{s}/instances/{s}", .{ m.st.abs_dir, name }) catch return be.fail(H, protocol.code.internal, "out of memory");
     const host_home = std.fmt.allocPrint(a, "{s}/agent", .{inst_dir}) catch return be.fail(H, protocol.code.internal, "out of memory");
 
-    const pkg = harness.bindRoot(a, &ad, real_bin);
-    // Full rung: what is bound at /opt/pelican/agents/<kind> (the binary,
-    // or codex's package dir) and the binary's path inside.
-    const full_dst = std.fmt.allocPrint(a, "/" ++ full_bin_dir ++ "/{s}", .{ad.name}) catch return be.fail(H, protocol.code.internal, "out of memory");
+    const pkg = packageRoot(real_bin);
+    // Full rung: what is bound at /opt/pelican/agents/claude and the
+    // binary's path inside.
+    const full_dst = "/" ++ full_bin_dir ++ "/" ++ agent_name;
     const root_dir = pkg orelse (std.fs.path.dirname(real_bin) orelse "/");
     const full_bin = std.fmt.allocPrint(a, "{s}{s}", .{ full_dst, real_bin[root_dir.len..] }) catch return be.fail(H, protocol.code.internal, "out of memory");
-    const host_ws = std.fmt.allocPrint(a, "{s}/workspace", .{inst_dir}) catch return be.fail(H, protocol.code.internal, "out of memory");
-    const paths: agents.Paths = if (rung == .full) .{ .bin = full_bin, .home = "/" ++ full_home } else .{ .bin = real_bin, .home = host_home, .workspace = host_ws };
-    const base_url = if (!is_builtin) "" else switch (kind) {
-        .claude => m.cfg.agents.claude_base_url,
-        .codex => m.cfg.agents.codex_base_url,
-    };
-    const sandboxed = rung == .full or rung == .light;
-    var nwhy: []const u8 = "";
-    // d5-mcp MCP servers, hooks and settings are the built-in CLIs' formats.
-    const nat: Native = if (!is_builtin) .{} else nativeFor(m, a, kind, am, sandboxed, &nwhy) catch |e| return switch (e) {
-        error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory"),
-        error.InvalidSpec => be.fail(H, protocol.code.bad_params, nwhy),
-    };
+    const paths: agents.Paths = if (rung == .full) .{ .bin = full_bin, .home = "/" ++ full_home } else .{ .bin = real_bin, .home = host_home };
+    const base_url = m.cfg.agents.claude_base_url;
     const spec: agents.TurnSpec = .{
-        .kind = kind,
         .prompt = req.prompt,
-        .sandboxed = sandboxed,
         .session = am.session,
-        .fork_session = am.fork_session and am.session != null,
         .model = am.model,
         .allowed_tools = am.tools,
-        // text_delta events (claude); codex prints whole messages only.
+        // text_delta events.
         .partial = true,
         .base_url = gw_base orelse if (base_url.len > 0) base_url else null,
-        .mcp = nat.mcp,
-        .hooks = nat.hooks,
-        .settings = nat.settings,
-        .prompt_stdin = delivery == .stdin,
+        .prompt_stdin = on_stdin,
     };
-    // file / stdin prompts: a 0600 file in the agent home, rewritten every
-    // turn (stdin: opened before the launch as the harness's stdin).
-    if (delivery != .argv) writeHomeFile(home_fd, .{ .path = agents.adapter.prompt_file_rel, .contents = req.prompt, .secret = true }, ids.uid, ids.gid) catch |e|
+    // A long prompt: a 0600 file in the agent home, rewritten every turn
+    // and opened before the launch as the CLI's stdin.
+    if (on_stdin) writeHomeFile(home_fd, .{ .path = agents.prompt_file_rel, .contents = req.prompt, .secret = true }, ids.uid, ids.gid) catch |e|
         return if (isDiskFull(e)) diskFullMsg(m, a, name, "agent home: write the prompt file", e) else failMsg(a, protocol.code.internal, "agent home: cannot write the prompt file ({s})", .{@errorName(e)});
     var stdin: isolation.Stdio = .devnull;
     var stdin_fd: i32 = -1;
     defer if (stdin_fd >= 0) fsx.closeFd(stdin_fd);
-    if (delivery == .stdin) {
-        const r = fsx.openat2(home_fd, agents.adapter.prompt_file_rel, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    if (on_stdin) {
+        const r = fsx.openat2(home_fd, agents.prompt_file_rel, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
         if (linux.errno(r) != .SUCCESS) return failMsg(a, protocol.code.internal, "agent home: cannot open the prompt file ({s})", .{@tagName(linux.errno(r))});
         stdin_fd = @intCast(r);
         stdin = .{ .fd = stdin_fd };
         // The open fd is all the CLI needs: the prompt does not stay on disk.
-        unlinkHomeFile(home_fd, agents.adapter.prompt_file_rel) catch {};
+        unlinkHomeFile(home_fd, agents.prompt_file_rel) catch {};
     }
-    const plan = harness.planFor(a, &ad, spec, paths, cli_creds) catch |e| return switch (e) {
+    const plan = agents.plan(a, spec, paths, cli_creds) catch |e| return switch (e) {
         error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory"),
-        error.CredsMismatch => be.fail(H, protocol.code.bad_params, "the configured credential does not fit this agent"),
-        error.InvalidSpec => be.fail(H, protocol.code.bad_params, "invalid turn (prompt, model, tools, session id, MCP servers, hooks or settings)"),
+        error.InvalidSpec => be.fail(H, protocol.code.bad_params, "invalid turn (prompt, model, tools or session id)"),
     };
     for (plan.files) |f| writeHomeFile(home_fd, f, ids.uid, ids.gid) catch |e|
         return if (isDiskFull(e)) diskFullMsg(m, a, name, std.fmt.allocPrint(a, "agent home: write {s}", .{f.path}) catch "agent home", e) else failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
-    // d5-mcp: an MCP config or hooks file from an earlier turn that this
-    // plan no longer has (server or hooks removed) must stop applying.
-    if (is_builtin) for (agents.optionalFiles(kind)) |opt| {
-        const planned = for (plan.files) |f| {
-            if (std.mem.eql(u8, f.path, opt)) break true;
-        } else false;
-        if (!planned) unlinkHomeFile(home_fd, opt) catch |e|
-            return failMsg(a, protocol.code.internal, "agent home: cannot remove a stale {s} ({s})", .{ opt, @errorName(e) });
-    };
-    // API-key (gateway) mode: an auth.json left from codex_auth_json mode
-    // would hold a live credential the gateway no longer stands in for.
-    if (is_builtin and kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
-        return failMsg(a, protocol.code.internal, "agent home: cannot remove a stale {s}/auth.json ({s})", .{ agents.codex.config_dir, @errorName(e) });
+    // An MCP config an earlier version wrote must stop applying.
+    unlinkHomeFile(home_fd, agents.claude.stale_mcp_file) catch |e|
+        return failMsg(a, protocol.code.internal, "agent home: cannot remove a stale {s} ({s})", .{ agents.claude.stale_mcp_file, @errorName(e) });
 
     var env: std.ArrayList([]const u8) = .empty;
-    // codex's bundled tools (rg) come first on PATH, as its npm wrapper does.
-    const path_env = if (is_builtin and kind == .codex and pkg != null) blk: {
-        const r = pkg.?;
-        break :blk
-        std.fmt.allocPrint(a, "PATH={s}/codex-path:{s}", .{ if (rung == .full) full_dst else r, modules.default_path["PATH=".len..] }) catch return be.fail(H, protocol.code.internal, "out of memory");
-    } else modules.default_path;
-    env.append(a, path_env) catch return be.fail(H, protocol.code.internal, "out of memory");
+    env.append(a, modules.default_path) catch return be.fail(H, protocol.code.internal, "out of memory");
     for (plan.env) |e| env.append(a, std.fmt.allocPrint(a, "{s}={s}", .{ e.name, e.value }) catch return be.fail(H, protocol.code.internal, "out of memory")) catch return be.fail(H, protocol.code.internal, "out of memory");
     for (git_env) |e| env.append(a, std.fmt.allocPrint(a, "{s}={s}", .{ e[0], e[1] }) catch return be.fail(H, protocol.code.internal, "out of memory")) catch return be.fail(H, protocol.code.internal, "out of memory");
     env.append(a, std.fmt.allocPrint(a, "PELICAN_INSTANCE={s}", .{name}) catch "PELICAN_INSTANCE=") catch {};
@@ -1449,7 +1200,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         var failed: []const u8 = "";
         const src = root_dir;
         bin_binds = images.store.openBinds(a, &.{.{ .src = src, .dst = full_dst }}, &failed) catch |e|
-            return failMsg(a, protocol.code.permission_denied, "{s} binary {s}: cannot bind it read-only into the instance ({s}); every directory on its path must be root-owned and not group/other-writable", .{ ad.name, src, @errorName(e) });
+            return failMsg(a, protocol.code.permission_denied, "claude binary {s}: cannot bind it read-only into the instance ({s}); every directory on its path must be root-owned and not group/other-writable", .{ src, @errorName(e) });
         const binds = a.alloc(isolation.Bind, 2) catch return be.fail(H, protocol.code.internal, "out of memory");
         binds[0] = .{ .src = src, .src_fd = bin_binds[0].src_fd, .dst = full_dst[1..] };
         binds[1] = .{ .src = host_home, .src_fd = home_fd, .dst = full_home, .writable = true };
@@ -1554,7 +1305,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     iso_backend.destroy(owned);
     meta.last_active_ms = loop_mod.wallMs();
 
-    const t = Turn.create(m, name, sess, &ad, am, secret, proxy, gw, meta.created_ms, h.exec.pidfd, if (g) |grp| grp.fd else -1, leaf_fd) catch {
+    const t = Turn.create(m, name, sess, am, secret, proxy, gw, meta.created_ms, h.exec.pidfd, if (g) |grp| grp.fd else -1, leaf_fd) catch {
         if (gw) |x| x.stop();
         if (proxy) |px| px.stop();
         _ = linux.pidfd_send_signal(h.exec.pidfd, .KILL, null, 0);
@@ -1571,7 +1322,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     going = true;
     t.notices = t.dupeAll(notices.items);
     t.pid_record = g == null and holder == null;
-    m.say("turn on {s}: {s} started (session {s}, harness session {s}{s})", .{ name, ad.name, sess, am.session orelse "new", if (holder != null) ", joined the instance's namespaces" else "" });
+    m.say("turn on {s}: {s} started (session {s}, harness session {s}{s})", .{ name, agent_name, sess, am.session orelse "new", if (holder != null) ", joined the instance's namespaces" else "" });
     return .{ .ok = h };
 }
 
@@ -1598,24 +1349,23 @@ pub fn anchorExtra(m: *Modules, a: std.mem.Allocator, name: []const u8, x: *modu
     x.private_net = m.wantNetns();
     var binds: std.ArrayList(isolation.Bind) = .empty;
     var ro: std.ArrayList([]const u8) = .empty;
-    var seen = [_]bool{false} ** @typeInfo(agents.Kind).@"enum".fields.len;
-    for (names) |s| {
+    const claude_session = for (names) |s| {
         const sm = session_mod.read(m, a, name, s) orelse continue;
-        const kind = agents.Kind.parse(sm.kind) orelse continue;
-        if (seen[@intFromEnum(kind)]) continue;
-        seen[@intFromEnum(kind)] = true;
-        // Not resolvable now: the turn reports it with the full message.
-        const real_bin = resolveBin(m, a, kind) catch continue;
-        const pkg = packageRoot(a, kind, real_bin);
+        if (sm.refused == null) break true;
+    } else false;
+    // Not resolvable now: the turn reports it with the full message.
+    if (claude_session) if (resolveBin(m, a)) |real_bin| {
+        const pkg = packageRoot(real_bin);
         const root_dir = pkg orelse (std.fs.path.dirname(real_bin) orelse "/");
         if (rung == .full) {
-            const dst = try std.fmt.allocPrint(a, "/" ++ full_bin_dir ++ "/{s}", .{@tagName(kind)});
+            const dst = "/" ++ full_bin_dir ++ "/" ++ agent_name;
             var failed: []const u8 = "";
-            const ob = images.store.openBinds(a, &.{.{ .src = root_dir, .dst = dst }}, &failed) catch continue;
-            try out.binds.append(a, ob[0]);
-            try binds.append(a, .{ .src = root_dir, .src_fd = ob[0].src_fd, .dst = dst[1..] });
+            if (images.store.openBinds(a, &.{.{ .src = root_dir, .dst = dst }}, &failed)) |ob| {
+                try out.binds.append(a, ob[0]);
+                try binds.append(a, .{ .src = root_dir, .src_fd = ob[0].src_fd, .dst = dst[1..] });
+            } else |_| {}
         } else try ro.append(a, pkg orelse real_bin);
-    }
+    } else |_| {};
     const ids = try m.instanceIds(name);
     out.home_fd = try openHome(m, name, ids.uid, ids.gid);
     const host_home = try std.fmt.allocPrint(a, "{s}/instances/{s}/agent", .{ m.st.abs_dir, name });
@@ -1636,16 +1386,8 @@ pub const Turn = struct {
     /// Holds name, meta copy, session, result message.
     arena: std.heap.ArenaAllocator,
     name: []const u8,
-    /// The admission class (a generic adapter counts as claude).
-    kind: agents.Kind,
-    /// The adapter name (`agent` in events; the v0.2 kind for built-ins).
-    agent: []const u8 = "",
-    /// A built-in (claude/codex): session files are checked in the home.
-    builtin: bool = true,
-    /// `result = "exit-code"`: no result event needed; the exit decides.
-    exit_result: bool = false,
-    /// `session_id = "none"`: session events are ignored.
-    no_session: bool = false,
+    /// `agent` in events.
+    agent: []const u8 = agent_name,
     meta: Meta,
     parser: agents.Parser,
     secret: []const u8,
@@ -1722,17 +1464,13 @@ pub const Turn = struct {
         t.killTree();
     }
 
-    fn create(m: *Modules, name: []const u8, sess: []const u8, ad: *const agents.Adapter, am: Meta, secret: []const u8, proxy: ?*egress.Proxy, gw: ?*gateway.Gateway, created_ms: i64, pidfd: i32, cg_fd: i32, leaf_fd: i32) !*Turn {
+    fn create(m: *Modules, name: []const u8, sess: []const u8, am: Meta, secret: []const u8, proxy: ?*egress.Proxy, gw: ?*gateway.Gateway, created_ms: i64, pidfd: i32, cg_fd: i32, leaf_fd: i32) !*Turn {
         const t = try m.gpa.create(Turn);
         errdefer m.gpa.destroy(t);
         t.* = .{
             .m = m,
             .arena = .init(m.gpa),
             .name = undefined,
-            .kind = ad.builtin orelse .claude,
-            .builtin = ad.builtin != null,
-            .exit_result = ad.result == .exit_code,
-            .no_session = ad.session_id != .event,
             .meta = undefined,
             .parser = undefined,
             .secret = undefined,
@@ -1752,14 +1490,13 @@ pub const Turn = struct {
         const a = t.arena.allocator();
         t.name = try a.dupe(u8, name);
         t.sess = try a.dupe(u8, sess);
-        t.agent = try a.dupe(u8, ad.name);
         t.secret = try a.dupe(u8, secret);
         // A deep copy of every field (d5-mcp added nested ones): the end of
         // the turn rewrites agent.json from it.
         const blob = try std.json.Stringify.valueAlloc(m.gpa, am, .{ .emit_null_optional_fields = false });
         defer m.gpa.free(blob);
         t.meta = std.json.parseFromSliceLeaky(Meta, a, blob, .{ .allocate = .alloc_always }) catch return error.OutOfMemory;
-        t.parser = try agents.Parser.init(m.gpa, ad.protocol, ad.max_line);
+        t.parser = try agents.Parser.init(m.gpa, agents.default_max_line);
         errdefer t.parser.deinit();
         try m.turns.map.put(m.gpa, t.name, t);
         // Owned from here on (stopped by destroy); not on the error paths.
@@ -1914,7 +1651,6 @@ pub const Turn = struct {
         var o = protocol.Obj.init(a);
         switch (ev) {
             .session => |id| {
-                if (t.no_session) return;
                 if (!validSession(id, t.secret)) {
                     // Never persisted nor resumed: the turn fails.
                     t.bad_session = true;
@@ -1976,12 +1712,6 @@ pub const Turn = struct {
             .notice => |s| {
                 try o.str(a, "message", try t.cut(a, s));
                 try t.push(a, out, "notice", o);
-            },
-            .progress => |s| {
-                // Already JSON (pelican-jsonl progress.data, <= 64 KiB).
-                const v = std.json.parseFromSliceLeaky(std.json.Value, a, try a.dupe(u8, s), .{}) catch return;
-                try o.put(a, "data", v);
-                try t.push(a, out, "progress", o);
             },
             .overlong => |n| {
                 try o.str(a, "message", try std.fmt.allocPrint(a, "an output line over {d} bytes was dropped ({d} bytes)", .{ agents.default_max_line, n }));
@@ -2135,7 +1865,7 @@ pub const Turn = struct {
         const resumable = if (t.session()) |s| t.result != null or blk: {
             const hfd = openHomeRo(m, t.name) orelse break :blk false;
             defer fsx.closeFd(hfd);
-            break :blk !t.builtin or sessionPresence(hfd, t.kind, s) != .missing;
+            break :blk sessionPresence(hfd, s) != .missing;
         } else false;
         if (t.session() != null and !resumable) {
             m.say("turn on {s}: session {s} not saved: the turn ended before {s} wrote it", .{ t.name, t.session().?, t.agent });
@@ -2180,7 +1910,6 @@ pub const Turn = struct {
             if (m.st.get(t.name)) |_| {
                 if (new_session) {
                     meta.session = t.session();
-                    meta.fork_session = false;
                 }
                 session_mod.write(m, a, t.name, t.sess, meta) catch |e| {
                     if (new_session) persisted = false;
@@ -2211,20 +1940,16 @@ pub const Turn = struct {
             return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} printed an invalid session id (allowed: [A-Za-z0-9._:-], no leading '-', at most {d} bytes); it was not saved", .{ t.agent, max_session }) catch "invalid session id");
         }
         if (end.oom and t.result == null) {
-            const lim = if (end.memory_max) |mx| std.fmt.allocPrint(a, "memory_max {d} MiB", .{mx >> 20}) catch "memory_max" else "memory_max unlimited";
-            m.say("turn on {s}: killed: out of memory ({s})", .{ t.name, lim });
-            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} was killed: out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max){s}", .{ t.agent, lim, tail_msg }) catch "killed: out of memory");
+            const msg = Modules.oomMessage(a, .{ .signal = 9, .memory_max = end.memory_max orelse 0 });
+            m.say("turn on {s}: {s}", .{ t.name, msg });
+            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s}{s}", .{ msg, tail_msg }) catch msg);
         }
         if (t.storage_stop and t.result == null) {
             const msg = storageStopMsg(m, a, t.name);
             m.say("turn on {s}: {s}", .{ t.name, msg });
             return fail(t, a, &out, protocol.code.limit_reached, msg);
         }
-        const exit_r: ?CliResult = if (t.result == null and t.exit_result and end.exited and end.signal == 0) blk: {
-            const er = t.parser.exitResult(end.exit_code);
-            break :blk .{ .ok = er.ok, .message = t.cut(a, er.message) catch "" };
-        } else null;
-        const r = t.result orelse exit_r orelse {
+        const r = t.result orelse {
             const how = if (!end.exited) "with an unknown status" else if (end.signal != 0) std.fmt.allocPrint(a, "on signal {d}", .{end.signal}) catch "on a signal" else std.fmt.allocPrint(a, "with code {d}", .{end.exit_code}) catch "";
             m.say("turn on {s}: {s} exited {s} without a result", .{ t.name, t.agent, how });
             return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} exited {s} without a result event{s}", .{ t.agent, how, tail_msg }) catch "turn failed");
@@ -2349,10 +2074,7 @@ pub fn stopMessage(a: std.mem.Allocator, why: []const u8, end: be.TurnEnd) struc
         .code = if (std.mem.indexOf(u8, why, "out of memory") != null) protocol.code.turn_failed else protocol.code.invalid_state,
         .msg = std.fmt.allocPrint(a, "turn stopped: {s}; its process tree was killed and nothing was saved", .{why}) catch "turn stopped",
     };
-    if (end.oom) {
-        const lim = if (end.memory_max) |mx| std.fmt.allocPrint(a, "memory_max {d} MiB", .{mx >> 20}) catch "memory_max" else "memory_max unlimited";
-        return .{ .code = protocol.code.turn_failed, .msg = std.fmt.allocPrint(a, "turn stopped: instance killed for running out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max)", .{lim}) catch "turn stopped: out of memory" };
-    }
+    if (end.oom) return .{ .code = protocol.code.turn_failed, .msg = Modules.oomMessage(a, .{ .signal = 9, .memory_max = end.memory_max orelse 0 }) };
     return .{ .code = protocol.code.invalid_state, .msg = "turn stopped: instance stopped (hibernated, destroyed or evicted) during the turn; its process tree was killed and nothing was saved" };
 }
 
@@ -2367,7 +2089,7 @@ test "stopMessage names the recorded cause, then an OOM, then the generic stop" 
     try std.testing.expectEqualStrings(protocol.code.invalid_state, ev.code);
     try std.testing.expect(std.mem.indexOf(u8, ev.msg, "stopped by the daemon: host") != null);
     const seen = stopMessage(a, "", .{ .oom = true, .memory_max = 128 << 20 });
-    try std.testing.expect(std.mem.indexOf(u8, seen.msg, "out of memory (memory_max 128 MiB)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.msg, "reached its memory limit of 128 MiB") != null);
     try std.testing.expect(std.mem.indexOf(u8, stopMessage(a, "", .{}).msg, "hibernated, destroyed or evicted") != null);
 }
 
@@ -2437,27 +2159,20 @@ test "validSession" {
     try std.testing.expect(validSession("a" ** max_session, ""));
 }
 
-test "jf2-turn: sessionFileExists finds only a written session file (claude and codex layouts)" {
+test "jf2-turn: sessionFileExists finds only a written claude session file" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, ".claude/projects/-workspace");
     try tmp.dir.writeFile(io, .{ .sub_path = ".claude/projects/-workspace/abc-123.jsonl", .data = "{}\n" });
     try tmp.dir.createDirPath(io, ".claude/projects/-other/dir-not-file.jsonl");
-    try tmp.dir.createDirPath(io, ".codex/sessions/2026/12/01");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".codex/sessions/2026/12/01/rollout-2026-12-01T00-30-21-01a22ecb-8a61.jsonl", .data = "{}\n" });
     const fd = tmp.dir.handle;
-    try std.testing.expect(sessionFileExists(fd, .claude, "abc-123"));
-    try std.testing.expect(!sessionFileExists(fd, .claude, "abc-12"));
-    try std.testing.expect(!sessionFileExists(fd, .claude, "dir-not-file"));
-    try std.testing.expect(sessionFileExists(fd, .codex, "01a22ecb-8a61"));
-    try std.testing.expect(!sessionFileExists(fd, .codex, "a22ecb-8a61"));
-    try std.testing.expect(!sessionFileExists(fd, .codex, "abc-123"));
-    try std.testing.expect(!sessionFileExists(fd, .claude, ""));
+    try std.testing.expect(sessionFileExists(fd, "abc-123"));
+    try std.testing.expect(!sessionFileExists(fd, "abc-12"));
+    try std.testing.expect(!sessionFileExists(fd, "dir-not-file"));
+    try std.testing.expect(!sessionFileExists(fd, ""));
     // Inconclusive: the entry budget runs out before the scan ends.
-    try std.testing.expectEqual(Presence.unknown, sessionPresenceBudget(fd, .codex, "nope", 2));
-    try std.testing.expectEqual(Presence.missing, sessionPresenceBudget(fd, .codex, "nope", 1000));
-    try std.testing.expectEqual(Presence.unknown, sessionPresenceBudget(fd, .claude, "nope", 1));
+    try std.testing.expectEqual(Presence.unknown, sessionPresenceBudget(fd, "nope", 1));
 }
 
 test "jf2-turn: lostSession recognises the CLIs' missing-session messages" {
@@ -2474,13 +2189,11 @@ test "checkSpawn" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, false) == null);
-    try std.testing.expect(checkSpawn(a, .{ .kind = "codex", .model = "gpt-5" }, false) == null);
-    try std.testing.expect(checkSpawn(a, .{ .kind = "Gemini!" }, false) != null);
-    // dx-env: agent and argv together are allowed.
-    try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, true) == null);
-    try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .model = "a\nb" }, false) != null);
-    try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .tools = &.{"Bash,Edit"} }, false) != null);
+    try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }) == null);
+    try std.testing.expect(checkSpawn(a, .{ .kind = "codex", .model = "gpt-5" }) != null);
+    try std.testing.expect(checkSpawn(a, .{ .kind = "Gemini!" }) != null);
+    try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .model = "a\nb" }) != null);
+    try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .tools = &.{"Bash,Edit"} }) != null);
 }
 
 test "addUsage: totals and the UTC day counter" {

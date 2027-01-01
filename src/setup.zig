@@ -650,12 +650,12 @@ const Claude = union(enum) {
 /// What the daemon would make of `claude` with `configured` as `agents.claude`,
 /// and failing that, the first of `dirs` that holds one it can run.
 fn findClaude(arena: std.mem.Allocator, io: std.Io, configured: []const u8, service_path: []const u8, dirs: []const []const u8, privileged: bool) error{OutOfMemory}!Claude {
-    if (try agents.resolveDaemonCli(arena, io, false, configured, service_path, privileged) == .ok) return .fine;
+    if (try agents.resolveDaemonCli(arena, io, configured, service_path, privileged) == .ok) return .fine;
     if (configured.len > 0) return .{ .unusable = configured };
     for (dirs) |d| {
         if (!std.fs.path.isAbsolute(d)) continue;
         const p = try std.fs.path.join(arena, &.{ d, "claude" });
-        if (try agents.resolveDaemonCli(arena, io, false, p, service_path, privileged) == .ok) return .{ .use = p };
+        if (try agents.resolveDaemonCli(arena, io, p, service_path, privileged) == .ok) return .{ .use = p };
     }
     return .missing;
 }
@@ -817,11 +817,11 @@ test "peck setup: writing the key path keeps the rest of the file and adds no se
     try testing.expectEqualStrings("", cfg.agents.@"creds.claude_oauth_token_file");
 
     // Round-trip on a file that already sets other agent keys.
-    const text = "[agents]\ncodex = \"/usr/bin/codex\"\ncreds.openai_api_key_file = \"/etc/pelican/openai.key\"\n";
+    const text = "[agents]\nclaude = \"/usr/bin/claude\"\nmax_tokens_per_day = 7\n";
     const out2 = try config.setTexts(a, text, &.{.{ .key = config_key, .value = "/srv/pelican/claude.key" }}, &d);
     const cfg2 = try config.parseDiag(a, out2, &d);
-    try testing.expectEqualStrings("/usr/bin/codex", cfg2.agents.codex);
-    try testing.expectEqualStrings("/etc/pelican/openai.key", cfg2.agents.@"creds.openai_api_key_file");
+    try testing.expectEqualStrings("/usr/bin/claude", cfg2.agents.claude);
+    try testing.expectEqual(@as(u64, 7), cfg2.agents.max_tokens_per_day);
     try testing.expectEqualStrings("/srv/pelican/claude.key", cfg2.agents.@"creds.claude_api_key_file");
 }
 
