@@ -959,13 +959,13 @@ pub fn allowPeck(m: *Modules, a: std.mem.Allocator, name: []const u8, domain: []
 
 // ---------------------------------------------------------------- port forwards
 
-/// A listening TCP socket on `bind`:`port` (0 = kernel's choice; the
-/// chosen port is written back). The caller owns the fd.
 /// A non-blocking listener on this host's loopback only; `port` 0 picks one.
 pub fn listenLoopback(port: *u16) !i32 {
     return listenTcp(.{ 127, 0, 0, 1 }, port);
 }
 
+/// A listening TCP socket on `bind`:`port` (0 = kernel's choice; the
+/// chosen port is written back). The caller owns the fd.
 fn listenTcp(bind: [4]u8, port: *u16) !i32 {
     const fd_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return error.SystemResources;
