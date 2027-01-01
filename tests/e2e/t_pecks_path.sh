@@ -44,7 +44,7 @@ export HOME="$work/home" PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/
 mkdir -p "$HOME" "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"
 chmod 700 "$HOME" "$PELICAN_RUN_DIR"
 is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
-logf="$work/daemon.log" cg="" cg_ours=0 daemon_pid="" sshd_pid="" mock_pid=""
+logf="$work/daemon.log" cg="" cg_ours=0 daemon_pid="" sshd_pid="" mock_pid="" relay_pid=""
 
 n=0 failed=0
 ok()     { n=$((n+1)); echo "ok $n - $*"; }
@@ -65,7 +65,7 @@ cleanup() {
   for s in "$work"/ctl/*; do
     [[ -S $s ]] && ssh -F /dev/null -o ControlPath="$s" -O exit x >/dev/null 2>&1
   done
-  for p in "$sshd_pid" "$daemon_pid" "$mock_pid"; do
+  for p in "$sshd_pid" "$daemon_pid" "$mock_pid" "$relay_pid"; do
     [[ -n $p ]] && kill -0 "$p" 2>/dev/null || continue
     kill -TERM "$p" 2>/dev/null
     for _ in $(seq 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
@@ -686,6 +686,101 @@ first_copy() {
   cd "$work" || exit 1
 }
 
+# ---------------------------------------------------------------- the first look fails
+# A relay in front of the daemon holds the first command a creator runs in its
+# new peck until the test lets go, and then makes it fail the way a look does
+# that never got the workspace's lock. Everything else goes through untouched.
+hold_look() { # id: sets $creator, and returns once its look is held
+  local d="$work/relay"
+  rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
+  cat >"$work/relay.py" <<'EOF'
+import json, os, socket, sys, threading, time
+
+listen, real, held, go = sys.argv[1:5]
+
+def answers(up, down):
+    try:
+        while True:
+            data = up.recv(65536)
+            if not data:
+                break
+            down.sendall(data)
+        down.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+def serve(down):
+    up = socket.socket(socket.AF_UNIX)
+    up.connect(real)
+    threading.Thread(target=answers, args=(up, down), daemon=True).start()
+    try:
+        for line in down.makefile("rb"):
+            msg = json.loads(line)
+            if msg.get("method") == "exec" and not os.path.exists(held):
+                msg["params"]["argv"] = ["/bin/sh", "-c", 'echo "the workspace stayed locked; try again"; exit 5']
+                line = (json.dumps(msg) + "\n").encode()
+                open(held, "w").close()
+                while not os.path.exists(go):
+                    time.sleep(0.05)
+            up.sendall(line)
+    except OSError:
+        pass
+
+server = socket.socket(socket.AF_UNIX)
+server.bind(listen)
+server.listen(8)
+while True:
+    conn, _ = server.accept()
+    threading.Thread(target=serve, args=(conn,), daemon=True).start()
+EOF
+  python3 -I "$work/relay.py" "$d/pelican.sock" "$PELICAN_RUN_DIR/pelican.sock" "$d/held" "$d/go" >"$d/log" 2>&1 &
+  relay_pid=$!
+  for _ in $(seq 100); do [[ -S $d/pelican.sock ]] && break; sleep 0.05; done
+  PELICAN_RUN_DIR="$d" timeout 180 "$PELICAN" peck open "$1" >"$d/out" 2>"$d/err" </dev/null &
+  creator=$!
+  for _ in $(seq 600); do [[ -e $d/held ]] && return 0; kill -0 "$creator" 2>/dev/null || break; sleep 0.05; done
+  diag "$(cat "$d/err" "$d/log")"
+  return 1
+}
+release_look() { # sets $rc to the creator's exit status
+  : >"$work/relay/go"
+  wait "$creator"; rc=$?
+  kill "$relay_pid" 2>/dev/null; wait "$relay_pid" 2>/dev/null; relay_pid=""
+}
+first_look() {
+  mode=local
+  local creator rc ws sent out
+  if ! have command -v python3; then notrun "a failed first look (needs python3)"; return; fi
+  new_repo "$work/racer"; printf 'theirs\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  "$git_bin" branch pelican; "$git_bin" bundle create -q "$work/racer.bundle" refs/heads/pelican
+  sent="$("$git_bin" rev-parse HEAD)"
+  hold_look racer && ok "a creator is held at its first look" || notok "a creator is held at its first look"
+  # Meanwhile another run fills the same peck, and Claude works in it.
+  opened racer >/dev/null
+  out="$(timeout 120 "$PELICAN" peck put racer <"$work/racer.bundle" 2>&1)" || diag "$out"
+  timeout 60 "$PELICAN" exec peck-racer -- /bin/sh -c 'echo mine >/workspace/sentinel' </dev/null >/dev/null 2>&1
+  ws="$PELICAN_DATA_DIR/instances/peck-racer/workspace"
+  [[ -f $ws/sentinel && -f $ws/a.txt ]] && ok "another run's copy and work are in it" || notok "another run's copy and work are in it"
+  release_look
+  [[ $rc -eq 1 && "$(cat "$work/relay/err")" == *"stayed locked"* && ! -s $work/relay/out ]] \
+    && ok "the creator whose look failed says why" || { notok "the failed look (got $rc)"; diag "$(cat "$work/relay/err" "$work/relay/out")"; }
+  [[ "$("$PELICAN" peck list --json)" == *racer* && "$(cat "$ws/sentinel" 2>/dev/null)" == mine && "$(cat "$ws/a.txt" 2>/dev/null)" == theirs ]] \
+    && ok "the other run's peck and its work survive" || notok "the other run's peck or its work is gone"
+  out="$(opened racer)"
+  [[ $out == *'"new":false,'*"\"base\":\"$sent\"}" ]] && ok "the next open finds that work" || { notok "the next open after a failed look"; diag "$out"; }
+  "$PELICAN" peck rm racer >/dev/null 2>&1
+  # The daemon goes away during the look: the next open has an empty peck.
+  hold_look gone || notok "a second creator is held at its first look"
+  kill -KILL "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
+  release_look
+  [[ $rc -eq 1 && "$(cat "$work/relay/err")" == *"lost connection to the daemon"* ]] && ok "a daemon that goes away during the look is reported" || { notok "daemon gone during the look (got $rc)"; diag "$(cat "$work/relay/err")"; }
+  restart_daemon && ok "the daemon starts again after the look" || { notok "the daemon starts again after the look"; diag "$(tail -20 "$logf")"; }
+  out="$(opened gone)"
+  [[ $out == *'"new":true,'* ]] && ok "the next open gets that peck, still empty" || { notok "open after the daemon went away"; diag "$out"; }
+  "$PELICAN" peck rm gone >/dev/null 2>&1
+  cd "$work" || exit 1
+}
+
 # ---------------------------------------------------------------- the look
 # `open` never calls a copy that is still arriving work.
 opened() { timeout 180 "$PELICAN" peck open "$1" 2>&1; }
@@ -940,7 +1035,7 @@ refused() { # label, verb, id: exit 1 and a plain message
 }
 guards() {
   mode=local
-  local v id out set
+  local v id out set rc
   # An instance that only has the name is not a peck.
   "$PELICAN" spawn peck-legacy --image host >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
   for v in open get rm live; do refused "an unrelated peck-legacy" "$v" legacy; done
@@ -955,14 +1050,38 @@ guards() {
   cp "$cfg" "$work/cfg.net"
   for set in "security.network host" "security.network allow" "instance.network.mode host" "instance.network.mode isolated"; do
     cp "$work/cfg.net" "$cfg"
-    # shellcheck disable=SC2086
-    out="$("$PELICAN" config set $set 2>&1 && "$PELICAN" config reload 2>&1)" || diag "$out"
+    # `config set` knows no [instance.network] key: that table goes in by hand.
+    if [[ $set == instance.* ]]; then
+      printf '\n[instance.network]\nmode = "%s"\n' "${set##* }" >>"$cfg"
+    else
+      # shellcheck disable=SC2086
+      out="$("$PELICAN" config set $set 2>&1)" || diag "$out"
+    fi
+    out="$("$PELICAN" config reload 2>&1)" || diag "$out"
     refused "$set, new peck" open netcheck
-    [[ "$("$PELICAN" peck list --json)" != *netcheck* ]] && ok "$set: no peck was left behind" || { notok "$set: a peck was made"; "$PELICAN" destroy peck-netcheck >/dev/null 2>&1; }
+    # The peck is made and then left: nothing ran in it, and `open` never
+    # removes one, because another run may have filled it by then.
+    [[ "$("$PELICAN" peck list --json)" == *netcheck* && -z "$(ls -A "$PELICAN_DATA_DIR/instances/peck-netcheck/workspace" 2>/dev/null)" ]] \
+      && ok "$set: the new peck is left, and empty" || notok "$set: the new peck is gone, or something ran in it"
+    refused "$set, that peck again" open netcheck
     refused "$set, existing peck" open "$id"
     refused "$set, existing peck" get "$id"
+    cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
+    out="$(opened netcheck)"
+    [[ $out == *'"new":true,'* ]] && ok "$set: the same peck opens once the setting is fixed" || { notok "$set: open after the fix"; diag "$out"; }
+    "$PELICAN" peck rm netcheck >/dev/null 2>&1
   done
-  cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
+  # The same with the daemon restarted, as the refusal asks.
+  "$PELICAN" config set security.network host >/dev/null 2>&1; "$PELICAN" config reload >/dev/null 2>&1
+  timeout 60 "$PELICAN" peck open netboot </dev/null >/dev/null 2>"$work/ref.err"; rc=$?
+  [[ $rc -eq 1 && "$(cat "$work/ref.err")" == *'set the default network to "deny"'*"restart pelican"* ]] \
+    && ok "the refusal tells the user what to change and to restart" || { notok "the network refusal (got $rc)"; diag "$(cat "$work/ref.err")"; }
+  cp "$work/cfg.net" "$cfg"
+  kill -TERM "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
+  restart_daemon && ok "the daemon restarts on the fixed setting" || { notok "the daemon restarts on the fixed setting"; diag "$(tail -20 "$logf")"; }
+  out="$(opened netboot)"
+  [[ $out == *'"new":true,'* ]] && ok "the refused peck opens after the restart" || { notok "open after the restart"; diag "$out"; }
+  "$PELICAN" peck rm netboot >/dev/null 2>&1
   # A peck program is refused at spawn on a shared network, so no peck is
   # ever left holding the host's.
   "$PELICAN" config set security.network host >/dev/null 2>&1; "$PELICAN" config reload >/dev/null 2>&1
@@ -1026,6 +1145,7 @@ else
   copies
   first_copy
   look
+  first_look
   receipts
   work_of_claude
   guards

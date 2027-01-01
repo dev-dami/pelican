@@ -411,13 +411,10 @@ pub fn openPeck(ctx: *Ctx, id: []const u8) anyerror!u8 {
         }
         return die(ctx, "cannot make the peck: {s}", .{try plainMessage(a, id, err)});
     }
-    _ = inspect(ctx, &c, name) catch |e| {
-        // It holds nothing yet: do not leave a peck we would refuse to use.
-        var d = protocol.Obj.init(a);
-        try d.str(a, "name", name);
-        _ = c.call(a, .destroy, d.value()) catch null;
-        return e;
-    };
+    // A look that fails leaves the peck where it is. Another run may have
+    // found it by now, copied a repo in and started Claude, so removing it by
+    // name could destroy that work. The next `open` looks again.
+    _ = try inspect(ctx, &c, name);
     const state = protocol.getStr(spawned.result, "state") orelse "created";
     try writeOpened(ctx.out, id, true, state, "");
     return exit.ok;
