@@ -838,9 +838,10 @@ fn restoreAdopted(m: *Modules, name: []const u8, netns_fd: i32) void {
 /// A peck also has no network of its own beyond `peck allow`: what a launch
 /// would get now and what a running one already has must both say so.
 pub fn peckRefusal(m: *Modules, name: []const u8) ?[]const u8 {
-    // No instance: nothing to read, and nothing to cache under its name.
-    _ = m.st.get(name) catch return null;
-    if (netName(m, name).ptr == unusable_network.ptr) return unread_record;
+    // A name with no instance is not read, so nothing is cached under it.
+    if (m.st.get(name)) |_| {
+        if (netName(m, name).ptr == unusable_network.ptr) return unread_record;
+    } else |_| {}
     if (!isPeck(m, name)) return null;
     if (policyOf(m, name).mode != .deny) return peck_open_network;
     if (m.rung == .limits_only or m.net_fallback.contains(name)) return peck_host_network;
