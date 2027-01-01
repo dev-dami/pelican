@@ -181,6 +181,8 @@ def make_fixture():
     git("init", "-q", "-b", "main")
     git("add", "-A")
     git("commit", "-q", "-m", "fixture")
+    # Packed, like a real clone; in the foreground, so nothing is left running.
+    git("gc", "-q")
     put_file("dirty.txt", "dirty\n")
     put_file("untracked.txt", "untracked\n")
     put_file("ignored.sentinel", "never sent\n")
