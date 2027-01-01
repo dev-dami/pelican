@@ -259,7 +259,12 @@ hide_key_when_running() {
   for _ in $(seq 200); do [[ -n $(inst_procs d3) ]] && break; sleep 0.02; done
   mv "$work/etc/claude.key" "$work/etc/claude.key.away"
 }
-journaled() { sleep 5; kill "$aw" 2>/dev/null; wait "$aw" 2>/dev/null; results "$work/d3.ev"; }
+# Waits for the turn's result (up to 50 s, a busy box is slow to start claude
+# twice), then 3 s more for a second one that must not come.
+journaled() {
+  for _ in $(seq 250); do [[ $(results "$work/d3.ev") -ge 1 ]] && break; sleep 0.2; done
+  sleep 3; kill "$aw" 2>/dev/null; wait "$aw" 2>/dev/null; results "$work/d3.ev"
+}
 follow() { "$PELICAN" await d3.agent.result --count 0 --timeout 60s --json >"$work/d3.ev" 2>&1 & aw=$!; sleep 0.5; }
 for mode in attached detached; do
   for retry in works refused; do

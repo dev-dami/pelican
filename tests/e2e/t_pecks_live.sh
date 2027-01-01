@@ -948,11 +948,12 @@ mock_usage() { # urls.log offset, requests.jsonl offset
   echo "$((streamed * 150 + whole * 11 + counts * 100)) $calls"
 }
 # True once all the mock answered since a start is saved on top of what was saved
-# then. Leaves the saved figures, and the offsets they were read at.
+# then. Leaves both figures, and the log offsets they were read at.
 caught_up() { # urls.log offset, requests.jsonl offset, tokens and requests saved then
   local tokens calls
   now_uoff="$(urloff)" now_moff="$(reqoff)"
   read -r tokens calls <<<"$(mock_usage "$1" "$2")"
+  now_answered="$tokens $calls"
   read -r now_day now_tokens <<<"$(day_usage)"
   now_requests="$(sess_requests)"
   # Nothing new came in between, so offsets and figures belong together.
@@ -964,7 +965,7 @@ logged() { tail -n "+$((mark + 1))" "$logf" | grep -aq "$1"; }
 # read: the count starts over then, so nothing daily is judged.
 rotate() { # pass number
   local q="$work/rot-q$1" t="rot$1" msg="pecks-rotate$1-$$"
-  local off day before rbefore after_day after rafter later_day later rlater
+  local off day before rbefore after_day after rafter later_day
   local uoff moff cut tokens calls caught
   rm -f "$q"
   # The peck sleeps: all it used is saved.
@@ -996,18 +997,20 @@ rotate() { # pass number
   # If it never adds up, the checks below say so.
   poll 60 caught_up "$uoff" "$moff" "$before" "$rbefore"
   after_day="$now_day" after="$now_tokens" rafter="$now_requests"
-  read -r tokens calls <<<"$(mock_usage "$uoff" "$moff")"
+  read -r tokens calls <<<"$now_answered"
   check "rotate: the mock completed every answer it began" test "$(aborted)" = "$cut"
+  # Another save or more. Anything asked for since is in both figures.
   sleep 6
-  read -r later_day later <<<"$(day_usage)"
-  rlater="$(sess_requests)"
+  caught=yes
+  poll 60 caught_up "$uoff" "$moff" "$before" "$rbefore" || caught=no
+  later_day="$now_day"
   printf '%s\n' "$KEY" >"$work/etc/claude.key"
   kill_client "$t"
   driver_done "$t" 60
   [[ $after_day == "$day" && $later_day == "$day" ]] || return 1
   check "rotate: the day's tokens are saved once each ($before + $tokens = $after)" test "$tokens" -ge 150 -a "$after" -eq "$((before + tokens))"
   check "rotate: and the session's requests ($rbefore + $calls = $rafter)" test "$rafter" -eq "$((rbefore + calls))"
-  check "rotate: nothing is counted again later" test "$later $rlater" = "$after $rafter"
+  check "rotate: nothing is counted again later" test "$caught" = yes
 }
 if ! rotate 1; then
   diag "rotate: the UTC day changed; once more, from a new baseline"
