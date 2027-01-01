@@ -191,7 +191,7 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     try f.bad("[security]\nuid_range = \"4294967000:1000\"\n", 2, "security.uid_range must be");
     try f.bad("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/../x\"]\n", 2, "agents.gateway.extra_paths");
     try f.bad("[agents.gateway]\nextra_paths = [\"post /openai/v1/files\"]\n", 2, "upper-case method");
-    _ = try f.ok("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/messages/batches\", \"GET /openai/v1/files\"]\n");
+    _ = try f.ok("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/messages/batches\", \"GET /anthropic/v1/files\"]\n");
     try t.expectEqual(@as(u64, 8 << 20), (try f.ok("")).agents.@"gateway.max_request_body");
     try t.expectEqual(@as(u64, 32 << 20), (try f.ok("[agents.gateway]\nmax_request_body = \"32MiB\"\n")).agents.@"gateway.max_request_body");
     try f.bad("[agents.gateway]\nmax_request_body = \"1KiB\"\n", 2, "between 64KiB and 32MiB");
@@ -223,11 +223,11 @@ test "dump round-trips" {
 test "unknown keys warn, do not fail" {
     var f = Fx.init();
     defer f.deinit();
-    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[providers.p]\nupstream = \"https://x.example\"\nauth = \"none\"\nextra = true\n");
+    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[future.p]\nextra = true\n");
     try t.expectEqual(6 * GiB, cfg.host.memory);
     try t.expectEqual(@as(usize, 3), f.d.warnings.len);
     try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "2:1: unknown key 'host.memroy'") != null);
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[2], "providers.p.extra") != null);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[2], "future.p.extra") != null);
 }
 
 test "type errors carry the key position" {
@@ -241,7 +241,7 @@ test "type errors carry the key position" {
     try f.bad("[runtime]\nmax_instances = 4294967296\n", 2, "fits in u32");
     try f.bad("[security]\nnetwork = \"open\"\n", 2, "one of: \"deny\" \"allow\" \"host\"");
     try f.bad("[host]\ncpu = \"3\"\n", 2, "a number");
-    try f.bad("[providers.p]\nextra_calls = \"POST /x\"\n", 2, "array of strings");
+    try f.bad("[security]\negress_allow = \"api.anthropic.com\"\n", 2, "array of strings");
     try f.bad("[host]\nmemory = \"6GiB\" junk\n", 2, "expected end of line");
 }
 
