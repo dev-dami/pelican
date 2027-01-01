@@ -6,6 +6,11 @@
 //! failure is explained before anything is read from the terminal. Setup
 //! never changes a host security setting, and the key only ever reaches the
 //! daemon's own file: it is not put in argv, in the environment, or on stdout.
+//!
+//! The config's directory is pinned and locked before either file is written,
+//! and the whole proposed config is checked before the key is installed, so a
+//! refusal really does leave both files as they were and two setups at once
+//! still leave one key and one config that agree.
 const std = @import("std");
 const linux = std.os.linux;
 const ctx_mod = @import("ctx.zig");
@@ -54,6 +59,14 @@ fn parseArgs(args: []const []const u8) ?Options {
     return o;
 }
 
+/// Report why a safefile call failed: its own message when it has one.
+fn failMsg(ctx: *Ctx, f: *const safefile.Fail, path: []const u8, e: safefile.Error) !void {
+    if (f.msg.len > 0)
+        try ctx.err.print("pelican setup: {s}\n", .{f.msg})
+    else
+        try ctx.err.print("pelican setup: {s}: {s}\n", .{ path, @errorName(e) });
+}
+
 /// `pelican setup [--key-file PATH] [--config PATH]`.
 pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
@@ -74,14 +87,35 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
 
     const config_path = (try configPath(ctx, arena, opts.config)) orelse return exit.failure;
 
-    // 2. The key, into a buffer that is zeroed before this returns.
+    // 2. The config's own directory, pinned and locked, before anything is
+    // written: a second setup waits here, and every refusal below leaves both
+    // files byte for byte as they were.
+    var f: safefile.Fail = .{};
+    var cfg = config.openConfig(arena, config_path, &f) catch |e| {
+        try failMsg(ctx, &f, config_path, e);
+        return exit.failure;
+    };
+    defer cfg.close();
+    cfg.lock(arena, safefile.lock_timeout_ms, &f) catch |e| {
+        try failMsg(ctx, &f, config_path, e);
+        return exit.failure;
+    };
+
+    // 3. The key lives beside the real config file. The path comes from the
+    // pinned target, so it is absolute, and every operation below uses the
+    // literal name in that directory: no symlink is ever followed.
+    const key_path = (try keyPath(arena, ctx, &cfg)) orelse return exit.failure;
+
+    // 4. The whole proposed config is checked before the key is installed.
+    const next = (try proposedConfig(arena, ctx, &f, &cfg, key_path)) orelse return exit.failure;
+
+    // 5. The key, into a buffer that is zeroed before this returns.
     var buf: [max_key_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &buf);
-    const key = (try readKey(arena, ctx, &buf, opts.key_file)) orelse return exit.failure;
+    const key = (try readKey(ctx, &buf, opts.key_file)) orelse return exit.failure;
 
-    // 3. Install it beside the config, then point the config at it.
-    const key_path = (try installKey(arena, ctx, config_path, key)) orelse return exit.failure;
-    if (!try writeConfigPath(ctx, arena, config_path, key_path)) return exit.failure;
+    // 6. Install both under the lock, or put the key back.
+    if (!try installBoth(arena, ctx, &f, &cfg, key_path, key, next)) return exit.failure;
 
     try ctx.err.print("pelican setup: next: `pelican config reload` if the daemon is running, else `pelican daemon start`\n", .{});
     return exit.ok;
@@ -191,8 +225,7 @@ pub fn validateKey(raw: []const u8) KeyError![]const u8 {
 /// Read the key from `--key-file` (a regular file, no symlink) or from a
 /// hidden terminal prompt with echo restored on every path out, including an
 /// interrupted one. Bytes stay in `buf`; nothing is copied to the arena.
-pub fn readKey(arena: std.mem.Allocator, ctx: *Ctx, buf: []u8, key_file: ?[]const u8) anyerror!?[]const u8 {
-    _ = arena;
+pub fn readKey(ctx: *Ctx, buf: []u8, key_file: ?[]const u8) anyerror!?[]const u8 {
     const raw = (if (key_file) |path| try readKeyFile(ctx, path, buf) else try promptKey(ctx, buf)) orelse return null;
     return validateKey(raw) catch |e| {
         switch (e) {
@@ -251,10 +284,11 @@ fn readKeyFile(ctx: *Ctx, path: []const u8, buf: []u8) anyerror!?[]const u8 {
     return buf[0..n];
 }
 
-/// Read one hidden line from the terminal. Signals that would kill us are
-/// blocked for the duration and watched through a signalfd, so Ctrl-C ends the
-/// prompt at once. The `defer`s restore the terminal and then the signal mask,
-/// and only then is the still-pending signal delivered.
+/// Read one hidden line from the terminal. Signals that would kill or stop us
+/// are blocked for the duration and watched through a signalfd, so Ctrl-C,
+/// Ctrl-Z, Ctrl-\ and a hangup all end the prompt at once and the `defer`s
+/// restore the terminal before the process returns. The prompt is flushed
+/// before the wait, so it is visible while nothing is being read.
 fn promptKey(ctx: *Ctx, buf: []u8) anyerror!?[]const u8 {
     var saved: linux.termios = undefined;
     if (linux.errno(linux.tcgetattr(0, &saved)) != .SUCCESS) {
@@ -263,7 +297,9 @@ fn promptKey(ctx: *Ctx, buf: []u8) anyerror!?[]const u8 {
     }
     var old_set: linux.sigset_t = undefined;
     var block = linux.sigemptyset();
-    for ([_]linux.SIG{ .INT, .QUIT, .TERM, .HUP }) |s| linux.sigaddset(&block, s);
+    // TSTP as well: a suspended setup would otherwise leave echo off for as
+    // long as it stays stopped. Suspending ends the prompt like Ctrl-C does.
+    for ([_]linux.SIG{ .INT, .QUIT, .TERM, .HUP, .TSTP }) |s| linux.sigaddset(&block, s);
     if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &block, &old_set)) != .SUCCESS) {
         try ctx.err.print("pelican setup: cannot block signals while reading the key\n", .{});
         return null;
@@ -306,8 +342,12 @@ fn promptKey(ctx: *Ctx, buf: []u8) anyerror!?[]const u8 {
         const pr = linux.poll(&fds, fds.len, -1);
         if (linux.errno(pr) == .INTR) continue;
         if (linux.errno(pr) != .SUCCESS or fds[1].revents != 0) {
-            // Left pending on purpose: restoring the mask delivers it.
-            try ctx.err.print("\npelican setup: interrupted; no key taken\n", .{});
+            // Take the signal out of the signalfd: it is consumed here, so
+            // the restored mask has nothing left to deliver and no signal
+            // stops or kills a process that is already leaving.
+            var si: [@sizeOf(linux.signalfd_siginfo)]u8 align(@alignOf(linux.signalfd_siginfo)) = undefined;
+            _ = linux.read(sfd, &si, si.len);
+            try ctx.err.print("\npelican setup: interrupted; no key taken (run setup again)\n", .{});
             try ctx.err.flush();
             return null;
         }
@@ -336,35 +376,88 @@ fn promptKey(ctx: *Ctx, buf: []u8) anyerror!?[]const u8 {
 
 fn statName(dir: i32, name: [:0]const u8) ?linux.Statx {
     var st: linux.Statx = undefined;
-    const r = linux.statx(dir, name, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true, .SIZE = true, .NLINK = true }, &st);
+    const r = linux.statx(dir, name, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true, .SIZE = true, .NLINK = true, .INO = true }, &st);
     return if (linux.errno(r) == .SUCCESS) st else null;
 }
 
-/// Write `key` as `<config dir>/claude.key`, owned by us, mode 0600, through
-/// an exclusive no-follow temp file and an atomic rename in a pinned
-/// directory. `safefile` keeps an old file's mode when it replaces one, so a
-/// plain config write could not promise 0600 for a secret: this does its own
-/// fchmod and refuses an existing target that is not already a private
-/// regular file. Returns the absolute path, or null after printing why.
-pub fn installKey(arena: std.mem.Allocator, ctx: *Ctx, config_path: []const u8, key: []const u8) anyerror!?[]const u8 {
-    const dir = std.fs.path.dirname(config_path) orelse ".";
-    const key_path = try std.fs.path.join(arena, &.{ dir, key_file_name });
-
-    var f: safefile.Fail = .{};
-    var tg = safefile.open(arena, key_path, true, &f) catch |e| {
-        if (f.msg.len > 0)
-            try ctx.err.print("pelican setup: {s}\n", .{f.msg})
-        else
-            try ctx.err.print("pelican setup: {s}: {s}\n", .{ key_path, @errorName(e) });
+/// The key file path for the pinned config target. The last component is
+/// always the literal file name in the config's own directory.
+fn keyPath(arena: std.mem.Allocator, ctx: *Ctx, cfg: *const safefile.Target) anyerror!?[]const u8 {
+    const dir = std.fs.path.dirname(cfg.path) orelse "/";
+    const p = try std.fs.path.join(arena, &.{ dir, key_file_name });
+    if (p.len > std.fs.max_path_bytes) {
+        try ctx.err.print("pelican setup: {s}: the path is too long\n", .{p});
         return null;
-    };
-    defer tg.close();
+    }
+    return p;
+}
 
-    if (statName(tg.dir, tg.name)) |st| {
-        const bad: ?[]const u8 = if (!linux.S.ISREG(st.mode)) "not a regular file" else if (st.nlink != 1) "has more than one hard link" else if (st.uid != linux.geteuid()) "is owned by another user" else if (st.mode & 0o077 != 0) "is readable by group or others" else null;
+/// The literal key entry as it is now: its bytes and its mode and owner, or
+/// null when there is none. A symlink is refused rather than followed, so a
+/// private file elsewhere can never be read through it either.
+const Entry = struct { bytes: []u8, mode: u32, uid: u32 };
+
+fn entryBytes(arena: std.mem.Allocator, ctx: *Ctx, dir: i32, shown: []const u8) anyerror!?Entry {
+    const r = linux.openat(dir, key_file_name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .NOENT => return null,
+        .LOOP => {
+            try ctx.err.print("pelican setup: refusing to replace {s}: it is a symlink; move it aside first\n", .{shown});
+            return error.Refused;
+        },
+        else => |e| {
+            try ctx.err.print("pelican setup: {s}: cannot open it ({s})\n", .{ shown, @tagName(e) });
+            return error.Refused;
+        },
+    }
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    var st: linux.Statx = undefined;
+    const sr = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true }, &st);
+    if (linux.errno(sr) != .SUCCESS or !linux.S.ISREG(st.mode)) {
+        try ctx.err.print("pelican setup: refusing to replace {s}: it is not a regular file\n", .{shown});
+        return error.Refused;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var b: [4096]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &b, b.len);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |e| {
+                try ctx.err.print("pelican setup: {s}: cannot read it ({s})\n", .{ shown, @tagName(e) });
+                return error.Refused;
+            },
+        }
+        if (n == 0) break;
+        if (out.items.len + n > max_key_bytes + 1) {
+            try ctx.err.print("pelican setup: refusing to replace {s}: it is larger than a key file\n", .{shown});
+            return error.Refused;
+        }
+        try out.appendSlice(arena, b[0..n]);
+    }
+    return .{ .bytes = out.items, .mode = st.mode & 0o777, .uid = st.uid };
+}
+
+/// Write `bytes` as the literal `claude.key` entry of the pinned config
+/// directory: an exclusive 0600 temp file, fsync, and a rename inside that
+/// same directory. An entry that is not already a private regular file of
+/// ours is refused, and a symlink is never followed or replaced, so setup
+/// cannot overwrite another private file through one.
+fn writeKeyEntry(arena: std.mem.Allocator, ctx: *Ctx, dir: i32, shown: []const u8, bytes: []const u8) anyerror!bool {
+    if (statName(dir, key_file_name)) |st| {
+        const bad: ?[]const u8 =
+            if (linux.S.ISLNK(st.mode)) "is a symlink (setup never follows or replaces one)"
+            else if (!linux.S.ISREG(st.mode)) "is not a regular file"
+            else if (st.nlink != 1) "has more than one hard link"
+            else if (st.uid != linux.geteuid()) "is owned by another user"
+            else if (st.mode & 0o077 != 0) "is readable by group or others"
+            else null;
         if (bad) |why| {
-            try ctx.err.print("pelican setup: refusing to replace {s}: it {s}; move it aside first (setup will not change its mode)\n", .{ key_path, why });
-            return null;
+            try ctx.err.print("pelican setup: refusing to replace {s}: it {s}; move it aside first (setup will not change its mode)\n", .{ shown, why });
+            return false;
         }
     }
 
@@ -374,64 +467,134 @@ pub fn installKey(arena: std.mem.Allocator, ctx: *Ctx, config_path: []const u8, 
     if (linux.getrandom(&rnd, rnd.len, 0) == rnd.len) {} else {
         std.mem.writeInt(u64, &rnd, @as(u64, @intCast(linux.getpid())), .little);
     }
-    const tmp_name = try std.fmt.allocPrintSentinel(arena, "{s}.tmp.{d}.{x}", .{ tg.name, linux.getpid(), std.mem.readInt(u64, &rnd, .little) }, 0);
-    const tmp_path = try std.fs.path.join(arena, &.{ dir, tmp_name });
-    const cr = linux.openat(tg.dir, tmp_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+    const tmp_name = try std.fmt.allocPrintSentinel(arena, "{s}.tmp.{d}.{x}", .{ key_file_name, linux.getpid(), std.mem.readInt(u64, &rnd, .little) }, 0);
+    const cr = linux.openat(dir, tmp_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
     if (linux.errno(cr) != .SUCCESS) {
-        try ctx.err.print("pelican setup: {s}: cannot create the temporary file ({s})\n", .{ tmp_path, @tagName(linux.errno(cr)) });
-        return null;
+        try ctx.err.print("pelican setup: {s}: cannot create the temporary file ({s})\n", .{ shown, @tagName(linux.errno(cr)) });
+        return false;
     }
     const tfd: i32 = @intCast(cr);
     var closed = false;
     defer {
         if (!closed) _ = linux.close(tfd);
     }
-    errdefer _ = linux.unlinkat(tg.dir, tmp_name, 0);
 
     if (linux.errno(linux.fchmod(tfd, 0o600)) != .SUCCESS) {
-        _ = linux.unlinkat(tg.dir, tmp_name, 0);
-        try ctx.err.print("pelican setup: {s}: cannot set mode 0600\n", .{tmp_path});
-        return null;
+        _ = linux.unlinkat(dir, tmp_name, 0);
+        try ctx.err.print("pelican setup: {s}: cannot set mode 0600\n", .{shown});
+        return false;
     }
     var off: usize = 0;
-    while (off < key.len) {
-        const w = linux.write(tfd, key[off..].ptr, key.len - off);
+    while (off < bytes.len) {
+        const w = linux.write(tfd, bytes[off..].ptr, bytes.len - off);
         if (linux.errno(w) == .INTR) continue;
         if (linux.errno(w) != .SUCCESS) {
-            _ = linux.unlinkat(tg.dir, tmp_name, 0);
-            try ctx.err.print("pelican setup: {s}: write failed ({s})\n", .{ tmp_path, @tagName(linux.errno(w)) });
-            return null;
+            _ = linux.unlinkat(dir, tmp_name, 0);
+            try ctx.err.print("pelican setup: {s}: write failed ({s})\n", .{ shown, @tagName(linux.errno(w)) });
+            return false;
         }
         off += w;
     }
-    // One trailing newline, like every other key file the daemon reads.
-    if (linux.errno(linux.write(tfd, "\n", 1)) != .SUCCESS or linux.errno(linux.fsync(tfd)) != .SUCCESS) {
-        _ = linux.unlinkat(tg.dir, tmp_name, 0);
-        try ctx.err.print("pelican setup: {s}: could not flush\n", .{tmp_path});
-        return null;
+    if (linux.errno(linux.fsync(tfd)) != .SUCCESS) {
+        _ = linux.unlinkat(dir, tmp_name, 0);
+        try ctx.err.print("pelican setup: {s}: could not flush\n", .{shown});
+        return false;
     }
     _ = linux.close(tfd);
     closed = true;
 
-    if (linux.errno(linux.renameat(tg.dir, tmp_name, tg.dir, tg.name)) != .SUCCESS) {
-        _ = linux.unlinkat(tg.dir, tmp_name, 0);
-        try ctx.err.print("pelican setup: {s}: cannot install over the old file\n", .{key_path});
-        return null;
+    if (linux.errno(linux.renameat(dir, tmp_name, dir, key_file_name)) != .SUCCESS) {
+        _ = linux.unlinkat(dir, tmp_name, 0);
+        try ctx.err.print("pelican setup: {s}: cannot install over the old file\n", .{shown});
+        return false;
     }
-    if (linux.errno(linux.fsync(tg.dir)) != .SUCCESS) try ctx.err.print("pelican setup: {s}: installed, but the directory fsync failed (not durable)\n", .{key_path});
+    if (linux.errno(linux.fsync(dir)) != .SUCCESS) try ctx.err.print("pelican setup: {s}: installed, but the directory fsync failed (not durable)\n", .{shown});
 
     // Read back what landed: a mode that is not 0600 is not acceptable for a
     // secret, and the daemon would refuse the file anyway.
-    const st = statName(tg.dir, tg.name) orelse {
-        try ctx.err.print("pelican setup: {s}: cannot stat the installed file\n", .{key_path});
-        return null;
+    const st = statName(dir, key_file_name) orelse {
+        try ctx.err.print("pelican setup: {s}: cannot stat the installed file\n", .{shown});
+        return false;
     };
-    if (!linux.S.ISREG(st.mode) or st.uid != linux.geteuid() or st.mode & 0o777 != 0o600 or st.size != key.len + 1) {
-        try ctx.err.print("pelican setup: {s}: installed with mode {o:0>4}, owner {d}, size {d}; expected 0600, owner {d}, size {d}; fix it by hand\n", .{ key_path, st.mode & 0o777, st.uid, st.size, linux.geteuid(), key.len + 1 });
-        return null;
+    if (!linux.S.ISREG(st.mode) or st.uid != linux.geteuid() or st.mode & 0o777 != 0o600 or st.size != bytes.len) {
+        try ctx.err.print("pelican setup: {s}: installed with mode {o:0>4}, owner {d}, size {d}; expected 0600, owner {d}, size {d}; fix it by hand\n", .{ shown, st.mode & 0o777, st.uid, st.size, linux.geteuid(), bytes.len });
+        return false;
     }
+    return true;
+}
+
+/// Install `key` as the daemon's file in the pinned config directory: the key
+/// plus its one trailing newline, 0600. Returns the absolute path, or null
+/// after printing why nothing was written.
+pub fn installKey(arena: std.mem.Allocator, ctx: *Ctx, cfg: *safefile.Target, key_path: []const u8, key: []const u8) anyerror!?[]const u8 {
+    const want = try std.mem.concat(arena, u8, &.{ key, "\n" });
+    defer std.crypto.secureZero(u8, want);
+    if (!try writeKeyEntry(arena, ctx, cfg.dir, key_path, want)) return null;
     try ctx.err.print("pelican setup: wrote {s} (0600)\n", .{key_path});
     return key_path;
+}
+
+/// The key and the config, in that order, both under the held lock. A failed
+/// config write puts the key file back (or removes it when there was none),
+/// so setup never leaves a key that no config points at.
+fn installBoth(
+    arena: std.mem.Allocator,
+    ctx: *Ctx,
+    f: *safefile.Fail,
+    cfg: *safefile.Target,
+    key_path: []const u8,
+    key: []const u8,
+    next: Proposed,
+) anyerror!bool {
+    const want = try std.mem.concat(arena, u8, &.{ key, "\n" });
+    defer std.crypto.secureZero(u8, want);
+
+    const prev = entryBytes(arena, ctx, cfg.dir, key_path) catch |e| switch (e) {
+        error.Refused => return false,
+        else => return e,
+    };
+    defer if (prev) |p| std.crypto.secureZero(u8, p.bytes);
+
+    // Already exactly this key, with the mode the daemon needs: leave the
+    // file — and its inode — alone.
+    const same = if (prev) |p| std.mem.eql(u8, p.bytes, want) and p.mode == 0o600 and p.uid == linux.geteuid() else false;
+    if (same) {
+        try ctx.err.print("pelican setup: {s} already holds this key (0600); left as it is\n", .{key_path});
+    } else if (!try writeKeyEntry(arena, ctx, cfg.dir, key_path, want)) {
+        return false;
+    } else {
+        try ctx.err.print("pelican setup: wrote {s} (0600)\n", .{key_path});
+    }
+
+    if (!next.change) {
+        try ctx.err.print("pelican setup: {s} already sets {s}; nothing changed\n", .{ cfg.path, config_key });
+        return true;
+    }
+    var cfg_err: ?safefile.Error = null;
+    cfg.write(arena, next.text, f) catch |e| {
+        cfg_err = e;
+    };
+    if (cfg_err) |e| {
+        try failMsg(ctx, f, cfg.path, e);
+        if (e == error.WrittenNotDurable) {
+            // The rename happened: the config is this new text, so the key
+            // must stay as installed.
+            try ctx.err.print("pelican setup: the config is in place; only its durability is in doubt\n", .{});
+            return true;
+        }
+        if (same) return false;
+        const put_back = if (prev) |p| try writeKeyEntry(arena, ctx, cfg.dir, key_path, p.bytes) else blk: {
+            if (linux.errno(linux.unlinkat(cfg.dir, key_file_name, 0)) != .SUCCESS) {
+                try ctx.err.print("pelican setup: {s}: could not be removed again\n", .{key_path});
+                return false;
+            }
+            break :blk true;
+        };
+        if (put_back) try ctx.err.print("pelican setup: {s} was left as it was\n", .{key_path});
+        return false;
+    }
+    try ctx.err.print("pelican setup: set {s} = \"{s}\" in {s}\n", .{ config_key, key_path, cfg.path });
+    return true;
 }
 
 // ---------------------------------------------------------------- config
@@ -453,73 +616,53 @@ fn configPath(ctx: *Ctx, arena: std.mem.Allocator, override: ?[]const u8) anyerr
     };
 }
 
-/// Point `agents.creds.claude_api_key_file` at `key_path`, keeping every
-/// other setting and comment. A configured OAuth token is refused rather
-/// than silently left in place beside an API key.
-fn writeConfigPath(ctx: *Ctx, arena: std.mem.Allocator, config_path: []const u8, key_path: []const u8) anyerror!bool {
-    var f: safefile.Fail = .{};
-    var tg = config.openConfig(arena, config_path, &f) catch |e| {
-        if (f.msg.len > 0)
-            try ctx.err.print("pelican setup: {s}\n", .{f.msg})
-        else
-            try ctx.err.print("pelican setup: {s}: {s}\n", .{ config_path, @errorName(e) });
-        return false;
-    };
-    defer tg.close();
-    tg.lock(arena, safefile.lock_timeout_ms, &f) catch |e| {
-        if (f.msg.len > 0)
-            try ctx.err.print("pelican setup: {s}\n", .{f.msg})
-        else
-            try ctx.err.print("pelican setup: {s}: {s}\n", .{ config_path, @errorName(e) });
-        return false;
-    };
-    // A missing file gets the commented default, not an empty one, so the
-    // result is readable and the key lands under [agents].
-    const text = (tg.read(arena, config.max_file_bytes, &f) catch |e| {
-        if (f.msg.len > 0)
-            try ctx.err.print("pelican setup: {s}\n", .{f.msg})
-        else
-            try ctx.err.print("pelican setup: {s}: {s}\n", .{ config_path, @errorName(e) });
-        return false;
+/// What setup would write: the whole file text, and whether it differs from
+/// what is on disk.
+const Proposed = struct { text: []const u8, change: bool };
+
+/// Read the config under the lock, refuse what a key cannot live beside
+/// (an OAuth token, invalid TOML), and compute the complete new text. Nothing
+/// is written here: a refusal leaves every file as it was.
+fn proposedConfig(
+    arena: std.mem.Allocator,
+    ctx: *Ctx,
+    f: *safefile.Fail,
+    cfg: *safefile.Target,
+    key_path: []const u8,
+) anyerror!?Proposed {
+    const text = (cfg.readTrusted(arena, config.max_file_bytes, f) catch |e| {
+        try failMsg(ctx, f, cfg.path, e);
+        return null;
     }) orelse config.default_template;
 
     var d: config.Diag = .{};
     const cur = config.parseDiag(arena, text, &d) catch {
-        try ctx.err.print("pelican setup: {s}: ", .{config_path});
-        try d.print(ctx.err, config_path);
+        try ctx.err.print("pelican setup: {s}: ", .{cfg.path});
+        try d.print(ctx.err, cfg.path);
         try ctx.err.print("pelican setup: fix the config first; nothing changed\n", .{});
-        return false;
+        return null;
     };
     if (cur.agents.@"creds.claude_oauth_token_file".len > 0) {
-        try ctx.err.print("pelican setup: {s} sets {s} ({s}); an API key and an OAuth token cannot both be configured: remove the OAuth line and retry (nothing changed)\n", .{ config_path, config_key_oauth, cur.agents.@"creds.claude_oauth_token_file" });
-        return false;
+        try ctx.err.print("pelican setup: {s} sets {s} ({s}); an API key and an OAuth token cannot both be configured: remove the OAuth line and retry (nothing changed)\n", .{ cfg.path, config_key_oauth, cur.agents.@"creds.claude_oauth_token_file" });
+        return null;
     }
 
-    const value = try std.fmt.allocPrint(arena, "\"{s}\"", .{key_path});
-    const out = config.setTexts(arena, text, &.{.{ .key = config_key, .value = value }}, &d) catch |e| switch (e) {
+    // The raw absolute path: setTexts quotes the TOML literal itself.
+    const out = config.setTexts(arena, text, &.{.{ .key = config_key, .value = key_path }}, &d) catch |e| switch (e) {
         error.InvalidConfig, error.UnknownKey => {
-            try ctx.err.print("pelican setup: {s}: ", .{config_path});
-            try d.print(ctx.err, config_path);
+            try ctx.err.print("pelican setup: {s}: ", .{cfg.path});
+            try d.print(ctx.err, cfg.path);
             try ctx.err.print("pelican setup: nothing changed\n", .{});
-            return false;
+            return null;
         },
         else => return e,
     };
-    tg.write(arena, out, &f) catch |e| {
-        if (f.msg.len > 0)
-            try ctx.err.print("pelican setup: {s}\n", .{f.msg})
-        else
-            try ctx.err.print("pelican setup: {s}: {s}\n", .{ config_path, @errorName(e) });
-        return false;
-    };
-    try ctx.err.print("pelican setup: set {s} = {s} in {s}\n", .{ config_key, value, config_path });
-    return true;
+    return .{ .text = out, .change = !std.mem.eql(u8, out, text) };
 }
 
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
-const config_tests = @import("config/root.zig");
 
 fn badCfg(c: Checks) Checks {
     return c;
@@ -581,7 +724,8 @@ test "peck setup: writing the key path keeps the rest of the file and adds no se
     const a = arena_state.allocator();
 
     var d: config.Diag = .{};
-    const out = try config.setTexts(a, config.default_template, &.{.{ .key = config_key, .value = "\"/etc/pelican/claude.key\"" }}, &d);
+    // The raw path: setTexts does the TOML quoting.
+    const out = try config.setTexts(a, config.default_template, &.{.{ .key = config_key, .value = "/etc/pelican/claude.key" }}, &d);
     try testing.expect(std.mem.indexOf(u8, out, "creds.claude_api_key_file = \"/etc/pelican/claude.key\"") != null);
     // Exactly one [agents] table: the key is edited in place, not appended.
     var count: usize = 0;
@@ -600,11 +744,21 @@ test "peck setup: writing the key path keeps the rest of the file and adds no se
 
     // Round-trip on a file that already sets other agent keys.
     const text = "[agents]\ncodex = \"/usr/bin/codex\"\ncreds.openai_api_key_file = \"/etc/pelican/openai.key\"\n";
-    const out2 = try config.setTexts(a, text, &.{.{ .key = config_key, .value = "\"/srv/pelican/claude.key\"" }}, &d);
+    const out2 = try config.setTexts(a, text, &.{.{ .key = config_key, .value = "/srv/pelican/claude.key" }}, &d);
     const cfg2 = try config.parseDiag(a, out2, &d);
     try testing.expectEqualStrings("/usr/bin/codex", cfg2.agents.codex);
     try testing.expectEqualStrings("/etc/pelican/openai.key", cfg2.agents.@"creds.openai_api_key_file");
     try testing.expectEqualStrings("/srv/pelican/claude.key", cfg2.agents.@"creds.claude_api_key_file");
+}
+
+test "peck setup: an already-set key path is a no-op that changes no bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: config.Diag = .{};
+    const once = try config.setTexts(a, config.default_template, &.{.{ .key = config_key, .value = "/etc/pelican/claude.key" }}, &d);
+    const twice = try config.setTexts(a, once, &.{.{ .key = config_key, .value = "/etc/pelican/claude.key" }}, &d);
+    try testing.expectEqualStrings(once, twice);
 }
 
 test "peck setup: a configured OAuth token is a conflict, detected before the write" {
@@ -625,12 +779,10 @@ test "peck setup: installKey writes 0600 and refuses an unsafe existing target" 
     const dirz = try std.fmt.allocPrintSentinel(a, "{s}", .{dir}, 0);
     if (linux.errno(linux.mkdir(dirz.ptr, 0o700)) != .SUCCESS) return error.SkipZigTest;
     const key_plain = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, key_file_name }, 0);
-    const key_lock = try std.fmt.allocPrintSentinel(a, "{s}/{s}.lock", .{ dir, key_file_name }, 0);
     const cfg_plain = try std.fmt.allocPrintSentinel(a, "{s}/pelican.toml", .{ dir }, 0);
     const cfg_lock = try std.fmt.allocPrintSentinel(a, "{s}/pelican.toml.lock", .{ dir }, 0);
     defer {
         _ = linux.unlinkat(linux.AT.FDCWD, key_plain, 0);
-        _ = linux.unlinkat(linux.AT.FDCWD, key_lock, 0);
         _ = linux.unlinkat(linux.AT.FDCWD, cfg_plain, 0);
         _ = linux.unlinkat(linux.AT.FDCWD, cfg_lock, 0);
         _ = linux.rmdir(dirz.ptr);
@@ -644,7 +796,12 @@ test "peck setup: installKey writes 0600 and refuses an unsafe existing target" 
     var env = std.process.Environ.Map.init(a);
     var ctx = ctx_mod.testing(&out, &err, &env);
 
-    const got = (try installKey(a, &ctx, config_path, "sk-ant-test")).?;
+    var f: safefile.Fail = .{};
+    var cfg = try config.openConfig(a, config_path, &f);
+    defer cfg.close();
+
+    const key_path = try std.fs.path.join(a, &.{ dir, key_file_name });
+    const got = (try installKey(a, &ctx, &cfg, key_path, "sk-ant-test")).?;
     try testing.expect(std.mem.endsWith(u8, got, key_file_name));
     try testing.expect(std.mem.indexOf(u8, err.buffered(), "0600") != null);
     // Nothing about the key itself is printed.
@@ -655,17 +812,29 @@ test "peck setup: installKey writes 0600 and refuses an unsafe existing target" 
     try testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
     try testing.expectEqual(@as(u64, linux.geteuid()), st.uid);
 
-    // A symlink in the way is refused, not followed.
+    // A symlink in the way is refused, not followed: the file it points at
+    // keeps its bytes, mode and inode.
+    const target = try std.fmt.allocPrintSentinel(a, "{s}/other-private-file", .{dir}, 0);
+    const tfd = linux.openat(linux.AT.FDCWD, target, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(tfd));
+    _ = linux.write(@intCast(tfd), "keep me", 7);
+    _ = linux.close(@intCast(tfd));
+    defer _ = linux.unlinkat(linux.AT.FDCWD, target, 0);
+    const before = statName(linux.AT.FDCWD, target).?;
+
     var out2_buf: [4096]u8 = undefined;
     var out2: std.Io.Writer = .fixed(&out2_buf);
     var err2_buf: [4096]u8 = undefined;
     var err2: std.Io.Writer = .fixed(&err2_buf);
     var ctx2 = ctx_mod.testing(&out2, &err2, &env);
     _ = linux.unlinkat(linux.AT.FDCWD, key_plain, 0);
-    _ = linux.symlink("/etc/hostname", key_plain);
-    try testing.expect((try installKey(a, &ctx2, config_path, "sk-ant-test")) == null);
-    // As root `safefile.open` refuses the symlink itself; below root our own
-    // target check does. Either way the symlink is not replaced.
-    const said = err2.buffered();
-    try testing.expect(std.mem.indexOf(u8, said, "symlink") != null or std.mem.indexOf(u8, said, "refusing to replace") != null);
+    _ = linux.symlink(target, key_plain);
+    try testing.expect((try installKey(a, &ctx2, &cfg, key_path, "sk-ant-test")) == null);
+    try testing.expect(std.mem.indexOf(u8, err2.buffered(), "symlink") != null);
+    const after = statName(linux.AT.FDCWD, target).?;
+    try testing.expectEqual(before.ino, after.ino);
+    try testing.expectEqual(before.mode, after.mode);
+    try testing.expectEqual(before.size, after.size);
+    const link = statName(linux.AT.FDCWD, key_plain).?;
+    try testing.expect(linux.S.ISLNK(link.mode));
 }
