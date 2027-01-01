@@ -21,7 +21,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--network NAME] [--project NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--network NAME] [--project NAME] [--agent KIND] [--model M] [--tools LIST] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -39,24 +39,13 @@ pub const commands = [_]Command{
     \\                    [instance.network]
     \\  --project NAME    join [projects.NAME] (only its listed owners may);
     \\                    project: grants for providers and secrets match it
-    \\  --agent KIND      a per-turn agent instance (claude or codex): no
-    \\                    program; each `pelican turn` runs the CLI once
-    \\  --model M         agent model (default: the CLI's); codex offers
-    \\                    its shell tool only for a model it knows, e.g.
-    \\                    --model gpt-5.1-codex
+    \\  --agent claude    a per-turn Claude Code instance: no program; each
+    \\                    `pelican turn` runs the CLI once
+    \\  --model M         Claude model (default: the CLI's)
     \\  --tools LIST      claude tools allowed without a prompt (a,b,c)
-    \\  --mcp NAME=SPEC   an MCP server for this agent (repeatable). SPEC is a
-    \\                    command line (stdio: runs inside the instance), an
-    \\                    http(s) URL (remote: through the network policy), or
-    \\                    JSON {"command","args","env"} / {"url","headers"}
-    \\  --hooks FILE      Claude Code hooks JSON (codex reads the same schema);
-    \\                    the hooks run inside the instance
-    \\  --settings FILE   settings fragment (JSON) merged into the CLI's own
-    \\                    config; only known-safe keys (model, presentation,
-    \\                    checked env) are accepted, others are refused
     \\  --instructions FILE
-    \\                    written to the workspace as CLAUDE.md (claude) or
-    \\                    AGENTS.md (codex), which the CLI reads every turn
+    \\                    written to the workspace as CLAUDE.md, which Claude
+    \\                    reads every turn
     \\
     \\Example:
     \\  pelican spawn review-agent --memory 1G -- sleep infinity
@@ -131,7 +120,7 @@ pub const commands = [_]Command{
     \\
     },
     .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--prompt-file FILE] [--session S] [--timeout DURATION] [--wake] [--detach] [--json]", .body =
-    \\Runs the instance's agent CLI (claude or codex) once, headless, on
+    \\Runs the instance's Claude Code once, headless, on
     \\<prompt>, resuming the agent's session from the previous turn. The
     \\reply streams to stdout; tool calls and usage go to stderr. Between
     \\turns nothing runs in the instance. One turn at a time per instance.
@@ -197,13 +186,13 @@ pub const commands = [_]Command{
     },
     .{ .name = "proc input", .group = .instances, .summary = "write to a process's stdin", .usage = "proc input <name> <proc> [<text>] [--eof]" },
     .{ .name = "proc kill", .group = .instances, .summary = "signal a process (default TERM)", .usage = "proc kill <name> <proc> [--signal TERM|KILL|INT|HUP|STOP|CONT]" },
-    .{ .name = "session open", .group = .instances, .summary = "open another agent session in an instance", .usage = "session open <name> <session> --agent claude|codex [--model M] [--tools a,b]", .body =
+    .{ .name = "session open", .group = .instances, .summary = "open another agent session in an instance", .usage = "session open <name> <session> --agent claude [--model M] [--tools a,b]", .body =
     \\An instance holds any number of agent sessions, each with its own
-    \\agent, model, harness session and usage; `turn --session S` runs in
+    \\model, Claude session and usage; `turn --session S` runs in
     \\one. Turns of one instance still run one at a time.
     \\
     \\Example:
-    \\  pelican session open helper review --agent codex
+    \\  pelican session open helper review --agent claude
     \\  pelican turn helper "review the last commit" --session review
     \\
     },
@@ -330,7 +319,7 @@ pub const commands = [_]Command{
     \\                       build a base image (alias: build, or build --base
     \\                       KIND); agent = busybox + bash + git + CA certs
     \\                       (+ ssh, rg) copied from the host, for
-    \\                       claude/codex turns
+    \\                       claude turns
     \\  image extend BASE --with SPEC... [--name NAME]
     \\                       add layers; SPEC: dir:/abs/path, host:<binary>,
     \\                       bind:/host/path:/dst, node, python, zig

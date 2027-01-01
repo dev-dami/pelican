@@ -60,33 +60,19 @@ uid_range = ""             # root, full rung: "<start>:<count>" host ids, one pe
 #                            # (default: only root and the daemon's own user)
 
 [agents]
-# Claude Code / Codex as per-turn agents (`pelican spawn <n> --agent claude`, `pelican turn`).
+# Claude Code as a per-turn agent (`pelican spawn <n> --agent claude`, `pelican turn`).
 claude = ""                # claude binary; "" = found in the daemon's PATH (symlinks resolved)
-codex = ""                 # native codex binary; "" = PATH (an npm wrapper is resolved)
 claude_base_url = ""       # API base URL override (trusted: the API key is sent there)
-codex_base_url = ""
 # API keys: files owned by the daemon user, mode 0600, read at each turn.
 creds.claude_api_key_file = ""
-creds.openai_api_key_file = ""
 creds.claude_oauth_token_file = ""   # instead of the API key (CLAUDE_CODE_OAUTH_TOKEN form)
-creds.codex_auth_json_file = ""      # ChatGPT login: the instance CAN read it (no gateway); off by default
 # Credential gateway: the keys above never enter an instance. Each turn's CLI gets a
 # per-instance placeholder token and talks to 127.0.0.1:3129 in its own netns; the
 # daemon swaps in the real key and forwards over TLS to these upstreams.
 gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
-gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
 gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
 gateway.max_request_body = "8MiB"    # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
 max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
-hooks_file = ""                    # Claude Code hooks JSON for every agent instance (codex reads the same schema)
-# MCP servers every agent instance gets (a spawn's --mcp <name>=... wins). Example:
-# [agents.mcp.docs]
-# command = "python3"                # stdio: runs inside the instance, cwd = the workspace
-# args = ["tools/mcp_docs.py"]
-# env = ["DOCS_DIR=/workspace/docs"]
-# [agents.mcp.github]
-# url = "https://api.githubcopilot.com/mcp/"   # remote: needs network = "allow" + egress_allow
-# headers = ["Authorization: Bearer <token>"]
 
 [limits]
 # Protocol limits are operator ceilings: a client asks per connection (hello.limits)
@@ -107,26 +93,6 @@ on_disconnect = "cancel"   # "cancel" kills a dropped client's execs; "detach" k
 proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
 max_durable_procs = 32     # durable processes (exec --detach) per instance
 auto_wake = false          # true: a turn or exec on a hibernated instance resumes it first
-
-# Harness adapters: any executable as an agent (`pelican spawn <n> --agent <name>`).
-# claude and codex are built in; [agents.claude] command = "..." is the same as
-# agents.claude = "..." above (keep one). Example:
-# [agents.aider]
-# command = "/opt/aider/bin/aider"   # absolute, or a name in the daemon's PATH
-# args = ["--yes-always", "--message-file", "{prompt_file}"]
-# resume_args = []           # turns that resume a session; empty = args
-# env = ["AIDER_ANALYTICS=false"]
-# protocol = "text"          # pelican-jsonl (default) | text (each stdout line is text)
-# session = "per-turn"       # per-turn (persistent needs the process manager, not yet)
-# prompt = "file"            # argv ({prompt}) | stdin | file ({prompt_file})
-# session_id = "none"        # event (a pelican-jsonl session line) | none
-# result = "exit-code"       # event (a pelican-jsonl result line) | exit-code (0 = ok)
-# max_line = "256KiB"        # longest stdout line kept
-# Placeholders: {prompt} {prompt_file} {session} {model} {workspace} {home};
-# a token whose {session} or {model} is unset is dropped. No shell.
-# provider = "openrouter"   # a [providers.*] table: the agent gets a placeholder
-# key_env = "OPENAI_API_KEY" #   token in key_env and http://127.0.0.1:<port>/p/<provider>
-# base_url_env = "OPENAI_API_BASE" # in base_url_env; the real key stays in the daemon
 
 # Providers and secrets (the credential gateway; values never enter an instance).
 # [secrets.or-key]

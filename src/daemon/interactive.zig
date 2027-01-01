@@ -549,14 +549,15 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
     }
     // Before envRefusal, which words a running turn differently.
     if (m.turns.map.contains(instance)) return be.fail(R, protocol.code.busy, busy_msg);
+    // An old peck's record is refused before anything is woken or launched.
+    const sess = session_mod.implicit(m, a, instance) orelse session_mod.default_name;
+    if (session_mod.read(m, a, instance, sess)) |x| if (x.refused) |why| return be.fail(R, protocol.code.invalid_state, why);
     if (m.envRefusal(a, instance, "proc.start")) |f| return .{ .fail = f };
 
     const meta = m.st.get(instance) catch |e| return be.lookupError(R, a, instance, e);
     const created_ms = meta.created_ms;
-    const sess = session_mod.implicit(m, a, instance) orelse session_mod.default_name;
     const am = session_mod.read(m, a, instance, sess) orelse
         return refuse(a, protocol.code.invalid_state, "instance '{s}' has no Claude session; it must be spawned with --agent claude", .{instance});
-    if (am.refused) |why| return be.fail(R, protocol.code.invalid_state, why);
 
     const rung = m.rung orelse return be.fail(R, protocol.code.unsupported, "isolation rung unknown; see pelican doctor");
     if (rung == .limits_only or !m.wantNetnsFor(instance))
@@ -1507,4 +1508,69 @@ test "pecks interactive: counts a failed save could not write carry over to the 
     try testing.expectEqual(@as(u64, 165), got.usage_input_tokens);
     try testing.expectEqual(@as(u64, 24), got.usage_output_tokens);
     try testing.expectEqual(@as(u64, 0), got.usage_day_tokens);
+}
+
+test "round2-claude: removed agents and settings are refused by request, and a claude session keeps the fixed isolation flags" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.ar.allocator();
+    const removed = @import("../config/removed.zig");
+    for ([_][]const u8{ "codex", "aider", "Claude", "" }) |kind| {
+        try testing.expect(turn_mod.checkSpawn(a, .{ .kind = kind }) != null);
+        try testing.expect(f.m.backend().spawn(a, .{ .name = "web", .agent = .{ .kind = kind } }) == .fail);
+        try testing.expectError(error.NotFound, f.m.st.get("web"));
+    }
+    for ([_]protocol.Method{ .spawn, .session_open }) |method| for ([_][]const u8{ "{\"mcp\":[\"a=b\"]}", "{\"hooks\":\"{}\"}", "{\"settings\":{}}", "{\"mcp\":7}" }) |raw| {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        try testing.expect(try removed.inParams(a, method, v) != null);
+    };
+    try testing.expect(session_mod.read(f.m, a, Fixture.name, "default").?.refused == null);
+    const flags = [_][]const u8{ "--setting-sources", "user", "--strict-mcp-config", "--add-dir", "." };
+    try testing.expectEqual(flags.len, claude.isolation_flags.len);
+    for (flags, claude.isolation_flags) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "round2-claude: an old peck's record in either version is refused, not run and not rewritten" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const name = Fixture.name;
+    const io = testing.io;
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    const v2 = "instances/" ++ name ++ "/sessions/default.json";
+    const v1 = "instances/" ++ name ++ "/agent.json";
+    const old = [_][]const u8{
+        "\"agent\":\"codex\"",
+        "\"agent\":\"aider\"",
+        "\"agent\":\"claude\",\"mcp\":[{\"name\":\"d\",\"command\":\"x\"}]",
+        "\"agent\":\"claude\",\"hooks\":\"{}\"",
+        "\"agent\":\"claude\",\"settings\":\"{}\"",
+        "\"agent\":\"claude\",\"harness_session\":\"abc\",\"fork_session\":true",
+    };
+    for ([_]bool{ false, true }) |legacy| for (old) |fields| {
+        const path: []const u8 = if (legacy) v1 else v2;
+        const bytes = if (legacy)
+            try std.fmt.allocPrint(a, "{{\"pelican_agent\":1,{s}}}", .{try std.mem.replaceOwned(u8, a, fields, "\"agent\"", "\"kind\"")})
+        else
+            try std.fmt.allocPrint(a, "{{\"v\":2,\"session\":\"default\",{s}}}", .{fields});
+        data.deleteFile(io, v2) catch {};
+        data.deleteFile(io, v1) catch {};
+        try data.writeFile(io, .{ .sub_path = path, .data = bytes });
+        // A second, good session is not a way around a refused `default`.
+        const am = turn_mod.readMeta(m, a, name).?;
+        const why = am.refused.?;
+        const turn = turn_mod.start(m, a, .{ .uid = linux.geteuid(), .gid = linux.getegid() }, .{ .name = name, .prompt = "hi" });
+        try testing.expectEqualStrings(why, turn.fail.message);
+        const live = f.startVt(name, .{ .name = proc_name, .argv = &.{}, .pty = .{ .rows = 24, .cols = 80 }, .agent = true });
+        try testing.expectEqualStrings(why, live.fail.message);
+        try testing.expect(!isLive(m, name));
+        try testing.expectError(error.RemovedSession, session_mod.write(m, a, name, "default", am));
+        try testing.expectEqualStrings(bytes, try data.readFileAlloc(io, path, a, .limited(4096)));
+    };
+    // The only session, under another name: the implicit one is refused too.
+    data.deleteFile(io, v1) catch {};
+    try data.writeFile(io, .{ .sub_path = "instances/" ++ name ++ "/sessions/review.json", .data = "{\"v\":2,\"session\":\"review\",\"agent\":\"codex\"}" });
+    const turn = turn_mod.start(m, a, .{ .uid = linux.geteuid(), .gid = linux.getegid() }, .{ .name = name, .prompt = "hi" });
+    try testing.expect(std.mem.indexOf(u8, turn.fail.message, "removed") != null);
 }

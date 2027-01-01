@@ -502,8 +502,6 @@ const Parsed = struct {
     flags: std.StringHashMapUnmanaged([]const u8) = .empty,
     rest: []const []const u8 = &.{},
     has_dashdash: bool = false,
-    /// d5-mcp: every `--mcp` value, in order (the only repeatable flag).
-    mcp: std.ArrayList([]const u8) = .empty,
 
     fn get(self: *const Parsed, name: []const u8) ?[]const u8 {
         return self.flags.get(name);
@@ -534,7 +532,6 @@ fn parseArgs(a: std.mem.Allocator, args: []const []const u8, valued: []const []c
                     val = args[i];
                 }
                 try p.flags.put(a, name, val.?);
-                if (std.mem.eql(u8, name, "mcp")) try p.mcp.append(a, val.?);
             } else if (inList(booleans, name)) {
                 if (val) |v| if (!std.mem.eql(u8, v, "true")) return error.BadArgs;
                 try p.flags.put(a, name, "true");
@@ -564,7 +561,7 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
-        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "network", "project", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
+        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "network", "project", "agent", "model", "tools", "instructions", "session" } },
         .turn => .{ .valued = &.{ "prompt-file", "timeout", "session" }, .booleans = &.{ "wake", "json", "detach" } },
         .exec => .{ .valued = &.{"name"}, .booleans = &.{ "detach", "wake" } },
         .upload_begin => .{ .valued = &.{"resume"} },
@@ -640,14 +637,11 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
                 while (it.next()) |t| try list.append(a, std.mem.trim(u8, t, " "));
                 try o.put(a, "tools", try strArray(a, list.items));
             }
-            // d5-mcp: agent-only; the files are read by `run` (the caller's
-            // own rights) and sent as their contents.
-            const agent_only = p.mcp.items.len > 0 or p.get("hooks") != null or p.get("settings") != null or p.get("instructions") != null or p.get("session") != null;
+            // Agent-only; the instructions file is read by `run` (the
+            // caller's own rights).
+            const agent_only = p.get("instructions") != null or p.get("session") != null;
             if (agent_only and p.get("agent") == null) return error.BadArgs;
             if (p.get("session")) |v| try o.str(a, "session", v);
-            if (p.mcp.items.len > 0) try o.put(a, "mcp", try strArray(a, p.mcp.items));
-            if (p.get("hooks")) |v| try o.str(a, "hooks_file", v);
-            if (p.get("settings")) |v| try o.str(a, "settings_file", v);
             if (p.get("instructions")) |v| try o.str(a, "instructions_file", v);
         },
         .turn => {
@@ -1366,7 +1360,7 @@ fn readAllFd(a: std.mem.Allocator, fd: i32, limit: usize) ![]u8 {
     return list.items;
 }
 
-/// A local file named on the command line (spawn --hooks etc.).
+/// A local file named on the command line (spawn --instructions etc.).
 fn readLocalFile(a: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
     const z = try a.dupeZ(u8, path);
     const r = linux.open(z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -1568,22 +1562,16 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     if (until != null) _ = params.?.object.orderedRemove("until");
     if (method == .status and status_name != null) params = null;
 
-    // d5-mcp: spawn --hooks/--settings/--instructions name local files,
-    // read here with the caller's rights; hooks and settings travel as
-    // their contents, instructions are written after the spawn.
+    // spawn --instructions names a local file, read here with the caller's
+    // rights and written into the instance after the spawn.
     var instructions: ?[]const u8 = null;
-    if (method == .spawn) {
-        const files = [_][2][]const u8{ .{ "hooks_file", "hooks" }, .{ "settings_file", "settings" }, .{ "instructions_file", "" } };
-        for (files) |f| {
-            const path = protocol.getStr(params, f[0]) orelse continue;
-            _ = params.?.object.orderedRemove(f[0]);
-            const data = readLocalFile(a, path, if (f[1].len == 0) protocol.max_raw else 64 * 1024) catch |e| {
-                try ctx.err.print("pelican spawn: cannot read {s}: {s}\n", .{ path, if (e == error.TooLarge) "too large" else @errorName(e) });
-                return 1;
-            };
-            if (f[1].len == 0) instructions = data else try params.?.object.put(a, f[1], .{ .string = data });
-        }
-    }
+    if (method == .spawn) if (protocol.getStr(params, "instructions_file")) |path| {
+        _ = params.?.object.orderedRemove("instructions_file");
+        instructions = readLocalFile(a, path, protocol.max_raw) catch |e| {
+            try ctx.err.print("pelican spawn: cannot read {s}: {s}\n", .{ path, if (e == error.TooLarge) "too large" else @errorName(e) });
+            return 1;
+        };
+    };
 
     // write: body from stdin, sent raw after the request line.
     var raw: ?[]const u8 = null;
@@ -1874,8 +1862,8 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             if (protocol.getField(params, "argv") == null and protocol.getField(params, "agent") == null)
                 try ctx.err.print("pelican spawn: note: '{s}' has no program (no `-- <command>` given); exec needs one: pelican spawn <name> -- <command>\n", .{protocol.getStr(r, "name") orelse "?"});
             if (instructions) |data| {
-                // d5-mcp: the project instructions file each CLI reads from its cwd.
-                const file = if (std.mem.eql(u8, protocol.getStr(params, "agent") orelse "", "codex")) "AGENTS.md" else "CLAUDE.md";
+                // The project instructions file Claude reads from its cwd.
+                const file = "CLAUDE.md";
                 var wo = protocol.Obj.init(a);
                 try wo.str(a, "name", protocol.getStr(params, "name") orelse "");
                 try wo.str(a, "path", file);
