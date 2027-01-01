@@ -148,7 +148,7 @@ redact() { sed -e "s/$KEY/<key>/g" -e "s/${KEY:0:24}/<key>/g"; }
 
 # ---- the mock LLM ----------------------------------------------------------
 PORT=$((20000 + ($$ * 7919) % 20000))
-REQLOG="$reqlog" PORT="$PORT" STREAM_SECS=1 setsid node "$MOCK" >"$work/mock.log" 2>&1 </dev/null &
+REQLOG="$reqlog" URLLOG="$work/urls.log" PORT="$PORT" STREAM_SECS=1 setsid node "$MOCK" >"$work/mock.log" 2>&1 </dev/null &
 mock_pid=$!; own "$mock_pid"
 mockup() { (exec 3<>/dev/tcp/127.0.0.1/"$PORT") 2>/dev/null; }
 poll 100 mockup || { echo "t_pecks_live: the mock did not listen on 127.0.0.1:$PORT" >&2; diag "$(cat "$work/mock.log" 2>/dev/null)"; exit 1; }
@@ -920,9 +920,10 @@ unset PELICAN_TEST_CRASH_AT
 check "idle (mid-freeze): peck open wakes the peck" wake_peck
 driver_start idleE 24 80 "$(plan_next "pecks-idle-midfreeze-$$")"
 daemon_dead() { [[ ! -e /proc/$daemon_pid ]] || grep -q '^State:.Z' "/proc/$daemon_pid/status" 2>/dev/null; }
-check "idle (mid-freeze): the daemon dies at the freeze" poll 90 daemon_dead || driver_diag idleE
+died=yes
+check "idle (mid-freeze): the daemon dies at the freeze" poll 90 daemon_dead || { driver_diag idleE; died=no; kill -KILL "$daemon_pid"; }
 wait "$daemon_pid" 2>/dev/null; rc=$?
-check "idle (mid-freeze): it was killed" test "$rc" = 137
+check "idle (mid-freeze): it was killed" test "$died $rc" = "yes 137"
 check "idle (mid-freeze): the daemon is up again" start_daemon || diag "$(tail -20 "$logf" | redact)"
 sleep 4
 check "idle (mid-freeze): an idle Claude does not come back by itself" no_claude || diag "$(grep -a 'peck live' "$logf" | tail -5 | redact)"
@@ -933,18 +934,33 @@ idir="$PELICAN_DATA_DIR/instances/$inst"
 # The day and its count, from one reading.
 day_usage() { jq -r '"\(.day) \(.day_tokens)"' "$idir/usage.json"; }
 sess_requests() { jq -r '.usage_requests' "$idir/sessions/default.json"; }
+urloff() { wc -l <"$work/urls.log" | tr -d ' '; }
+aborted() { jq -r '.aborted' <<<"$(stats_line)"; }
+# The tokens and requests the mock's answers since the two offsets add up to:
+# 150 for a streamed message, 11 for a whole one, 100 for a token count, and
+# one request for every call.
+mock_usage() { # urls.log offset, requests.jsonl offset
+  local calls counts streamed whole
+  calls="$(tail -n "+$(($1 + 1))" "$work/urls.log" | grep -vc ' /__')"
+  counts="$(tail -n "+$(($1 + 1))" "$work/urls.log" | grep -c ' /v1/messages/count_tokens')"
+  read -r streamed whole <<<"$(tail -n "+$(($2 + 1))" "$reqlog" | jq -rs \
+    '[.[] | select(.url | test("/v1/messages")) | .body | fromjson] | "\(map(select(.stream == true)) | length) \(map(select(.stream != true)) | length)"')"
+  echo "$((streamed * 150 + whole * 11 + counts * 100)) $calls"
+}
 logged() { tail -n "+$((mark + 1))" "$logf" | grep -aq "$1"; }
 # One pass. False when the UTC day changed before the last daily figure was
 # read: the count starts over then, so nothing daily is judged.
 rotate() { # pass number
   local q="$work/rot-q$1" t="rot$1" msg="pecks-rotate$1-$$"
   local off day before rbefore after_day after rafter later_day later rlater
+  local uoff moff cut tokens calls
   rm -f "$q"
   check "rotate: peck open wakes the peck" wake_peck
   driver_start "$t" 24 80 "$(jq -cn --arg q "$q" '{argv:[], steps:['"$ready_step"', {op:"sendfile", path:$q, secs:120, settle:1.0},
       {op:"linger", secs:180}]}')"
   check "rotate: Claude is live with a client" driver_step_ok "$t" 0 150 || driver_diag "$t"
   sleep 8
+  uoff="$(urloff)" moff="$(reqoff)" cut="$(aborted)"
   read -r day before <<<"$(day_usage)"
   rbefore="$(sess_requests)" mark="$(wc -l <"$logf")"
   mkdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
@@ -958,6 +974,8 @@ rotate() { # pass number
   sleep 8
   read -r after_day after <<<"$(day_usage)"
   rafter="$(sess_requests)"
+  read -r tokens calls <<<"$(mock_usage "$uoff" "$moff")"
+  check "rotate: the mock completed every answer it began" test "$(aborted)" = "$cut"
   sleep 6
   read -r later_day later <<<"$(day_usage)"
   rlater="$(sess_requests)"
@@ -965,8 +983,8 @@ rotate() { # pass number
   kill_client "$t"
   driver_done "$t" 60
   [[ $after_day == "$day" && $later_day == "$day" ]] || return 1
-  check "rotate: the day's tokens from before the change are saved ($before -> $after)" test "$after" -ge "$((before + 150))"
-  check "rotate: and the session's requests ($rbefore -> $rafter)" test "$rafter" -gt "$rbefore"
+  check "rotate: the day's tokens are saved once each ($before + $tokens = $after)" test "$tokens" -ge 150 -a "$after" -eq "$((before + tokens))"
+  check "rotate: and the session's requests ($rbefore + $calls = $rafter)" test "$rafter" -eq "$((rbefore + calls))"
   check "rotate: nothing is counted again later" test "$later $rlater" = "$after $rafter"
 }
 if ! rotate 1; then
