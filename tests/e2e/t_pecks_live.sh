@@ -209,7 +209,12 @@ check "the daemon runs on the full rung" bash -c '[[ "$1" == full* ]]' _ "$drung
 inst=peck-live1 id=live1
 out="$(P spawn "$inst" --image host --agent claude 2>&1)"; rc=$?
 check "spawn $inst --image host --agent claude" test $rc -eq 0 || diag "$out"
-check "list shows the peck's instance under its daemon name ($inst)" bash -c 'grep -q -- "$1" <<<"$2"' _ "$inst" "$(P list 2>&1)" || diag "$(P list 2>&1)"
+# docs/PECKS.md: `list` is the list of pecks and people only see <id>; the
+# daemon name shows in `list --json`.
+check "list --json has the peck's instance under its daemon name ($inst)" \
+  bash -c 'jq -e --arg i "$1" ".instances[] | select(.name==\$i)" >/dev/null <<<"$2"' _ "$inst" "$(P list --json 2>&1)" || diag "$(P list --json 2>&1 | head -c 600)"
+check "list shows the peck by its bare id ($id), not the daemon name" \
+  bash -c 'grep -qE "^$1[[:space:]]" <<<"$3" && ! grep -qF -- "$2" <<<"$3"' _ "$id" "$inst" "$(P list 2>&1)" || diag "$(P list 2>&1)"
 check "the peck's workspace starts empty" bash -c '[[ -z "$1" ]]' _ "$(P exec "$inst" -- sh -c 'ls -A' 2>/dev/null)"
 
 # ---- peck-side and process inspection helpers ------------------------------
@@ -554,7 +559,7 @@ toolcmd "ls -la"
 mockset "/__set?always=0"
 plan1="$(jq -cn --arg m "$msg1" --arg r "$REPLY" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"send", text:$m},
     {op:"expect", text:$r, secs:180},
     {op:"linger", secs:300}]}')"
@@ -590,7 +595,7 @@ check "the raw PTY output of the session holds no key" scan_pty "$work/live1.raw
 # ---- a second live client, the busy turn, and the detach -------------------
 plan2="$(jq -cn --arg r "$REPLY" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"expect", text:$r, min:1, secs:60},
     {op:"key", key:"ctrl-]", settle:2.0},
     {op:"expect", text:"Detached from Claude.", secs:30},
@@ -620,7 +625,7 @@ check "it is still the same Claude process (pid $cp1)" test "$(claude_pid "$inst
 msg2="pecks-live-second-$$"
 plan3="$(jq -cn --arg m "$msg2" --arg r "$REPLY" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"expect", text:$r, min:1, secs:60},
     {op:"send", text:$m},
     {op:"expect", text:$r, min:2, secs:180},
@@ -655,7 +660,7 @@ out="$(P resume "$inst" 2>&1)"; rc=$?
 check "resume $inst" test $rc -eq 0 || diag "$out"
 plan4="$(jq -cn --arg m "$msg1" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"expect", text:$m, min:1, secs:25},
     {op:"exit", secs:5}]}')"
 driver_start live4 24 80 "$plan4"
@@ -683,7 +688,7 @@ rm -f "$qfile" "$qfile2"
 toolcmd "ls -la"
 plan5="$(jq -cn --arg r "$REPLY" --arg q1 "$qfile" --arg q2 "$qfile2" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"send", text:"hello there"},
     {op:"expect", text:$r, min:1, secs:180},
     {op:"sendfile", path:$q1, secs:180},
@@ -733,7 +738,7 @@ P write "$inst2" notes.txt >/dev/null 2>&1 <<<"$plain_marker"
 off3="$(reqoff)"
 plan7="$(jq -cn --arg q "$question" --arg r "$REPLY" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"send", text:$q},
     {op:"expect", text:$r, min:1, secs:180},
     {op:"linger", secs:120}]}')"
