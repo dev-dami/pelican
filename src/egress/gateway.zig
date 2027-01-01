@@ -381,6 +381,7 @@ pub fn validExtraPath(x: []const u8) bool {
     if (sp == 0) return false;
     for (x[0..sp]) |c| if (!std.ascii.isUpper(c)) return false;
     const r = routeOf(x[sp + 1 ..]) orelse return false;
+    if (r.provider != .anthropic) return false;
     return std.mem.indexOfScalar(u8, r.rest, '?') == null and canonicalPath(r.rest);
 }
 

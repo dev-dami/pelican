@@ -27,55 +27,39 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     try t.expect(!c.diff(&cfg, &again).any());
 }
 
-test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
+test "round2-gateway: old provider, secret and project tables fail to load, and no value is printed" {
     var f = Fx.init();
     defer f.deinit();
-    const good =
-        \\[projects.web]
-        \\owners = ["1000", "alice"]
-        \\[secrets.k]
-        \\file = "/etc/k"
-        \\grant = ["project:web"]
-        \\[providers.or]
-        \\preset = "openrouter"
-        \\secret = "k"
-        \\instance_requests_per_day = 2
-        \\models = ["a/b"]
-        \\
-    ;
-    const cf = try f.ok(good);
-    try t.expectEqual(@as(usize, 1), cf.providers.len);
-    try t.expectEqualStrings("openrouter", cf.providers[0].preset);
-    try t.expectEqual(@as(u64, 2), cf.providers[0].instance_requests_per_day);
-    try t.expectEqualStrings("project:web", cf.secrets[0].grant[0]);
-    try f.bad("[providers.p]\nupstream = \"https://h\"\n", 0, "needs secret");
-    try f.bad("[secrets.s]\nfile = \"/x\"\n", 0, "needs grant");
-    try f.bad("[secrets.s]\nfile = \"/x\"\nfrom_env = \"V\"\ngrant = [\"*\"]\n", 2, "exactly one of file");
-    try f.bad("[secrets.s]\nkind = \"env\"\nfile = \"/x\"\ngrant = [\"*\"]\n", 2, "never placed inside");
-    try f.bad("[secrets.s]\nkind = \"git-token\"\nfile = \"/x\"\ngrant = [\"*\"]\n", 0, "needs 1 to 16 hosts");
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"team:x\"]\n", 3, "grant entry");
-    try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://ollama.lan:1/v1\"\n", 3, "IP address you write down");
-    _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:11434/v1\"\n");
-    try f.bad("[providers.p]\npreset = \"nope\"\n", 2, "preset must be");
-    try f.bad("[providers.anthropic]\nupstream = \"https://h\"\n", 2, "built-in provider takes only");
-    _ = try f.ok("[providers.anthropic]\ninstance_tokens_per_day = 5\ngrant = [\"owner:1000\"]\n");
-    try f.bad("[secrets.k]\nfile = \"/k\"\ngrant = [\"*\"]\n[providers.p]\nupstream = \"https://h\"\nsecret = \"k\"\nheaders = [\"Authorization: x\"]\n", 7, "Name: value");
-    // r1: projects are declared; instance: takes the unique id; agent: only narrows.
-    try t.expectEqualStrings("alice", cf.projects[0].owners[1]);
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"project:web\"]\n", 3, "grant entry");
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"instance:web-1\"]\n", 3, "16-hex id");
-    _ = try f.ok("[secrets.s]\nfile = \"/x\"\ngrant = [\"instance:0123456789abcdef\"]\n");
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"agent:aider\"]\n", 3, "agent: alone");
-    _ = try f.ok("[secrets.s]\nfile = \"/x\"\ngrant = [\"agent:aider\", \"owner:1000\"]\n");
-    try f.bad("[projects.web]\nowners = []\n", 2, "needs 1 to 64 owners");
-    try f.bad("[projects.web]\nowners = [\"Bad Name\"]\n", 2, "not a uid or a user name");
-    // usage = "none" cannot carry a token budget.
-    try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_tokens_per_day = 5\n", 4, "token budget cannot be enforced");
-    _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_requests_per_day = 5\n");
+    const old = [_][]const u8{
+        "[providers.anthropic]\ngrant = [\"owner:1000\"]\n",
+        "[providers.anthropic]\n",
+        "[providers.or]\nupstream = \"https://sk-very-secret\"\n",
+        "[providers]\n",
+        "providers.anthropic.grant = [\"owner:1000\"]\n",
+        "providers = {}\n",
+        "providers.anthropic = {}\n",
+        "providers = { anthropic = { grant = [] } }\n",
+        "[secrets.k]\nfile = \"/sk-very-secret\"\n",
+        "[secrets.k]\n",
+        "secrets = {}\n",
+        "secrets.k.from_env = \"sk-very-secret\"\n",
+        "[projects.web]\nowners = [\"1000\"]\n",
+        "[projects]\n",
+        "projects.web = {}\n",
+    };
+    for (old) |text| {
+        var d: c.Diag = .{};
+        try t.expectError(error.InvalidConfig, c.parseDiag(f.a(), text, &d));
+        try t.expect(std.mem.indexOf(u8, d.msg, "This config uses old provider grants or secrets. This Pelican serves Claude only. Review those permissions before removing them.") != null);
+        try t.expect(std.mem.indexOf(u8, d.msg, "sk-very-secret") == null);
+    }
+    try f.bad("[agents]\ngateway.extra_paths = [\"POST /openai/v1/batches\"]\n", 2, "METHOD /anthropic/<path>");
+    try f.bad("[agents]\ngateway.extra_paths = [\"POST /anthropicx/v1/batches\"]\n", 2, "METHOD /anthropic/<path>");
+    _ = try f.ok("[agents]\ngateway.extra_paths = [\"POST /anthropic/v1/messages/batches\"]\n");
 }
 
-const GiB: u64 = 1 << 30;
-const MiB: u64 = 1 << 20;
+const MiB = 1 << 20;
+const GiB = 1 << 30;
 
 const Fx = struct {
     arena: std.heap.ArenaAllocator,
