@@ -2381,6 +2381,13 @@ pub const Gateway = struct {
         };
     }
 
+    /// A client connection is being served now. Reads the slots' flags
+    /// only, never their threads.
+    pub fn busy(g: *const Gateway) bool {
+        for (g.slots) |*s| if (s.busy.load(.acquire) and !s.done.load(.acquire)) return true;
+        return false;
+    }
+
     /// Measured tokens so far (input + output).
     pub fn tokensUsed(g: *Gateway) u64 {
         return g.usage.input_tokens.load(.acquire) + g.usage.output_tokens.load(.acquire);
