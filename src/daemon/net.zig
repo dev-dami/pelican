@@ -849,25 +849,34 @@ pub const peck_old_network = "this peck still has the network of an older config
 
 /// `peck.allow` (the server checked ownership): add one domain to what the
 /// Claude peck `name` may reach, live and for its later launches. Nothing is
-/// restarted.
-pub fn allowPeck(m: *Modules, a: std.mem.Allocator, name: []const u8, domain: []const u8) be.Outcome(void) {
-    const R = void;
+/// restarted. No domain changes nothing. Answers the domains added so far.
+pub fn allowPeck(m: *Modules, a: std.mem.Allocator, name: []const u8, domain: []const u8) be.Outcome([]const []const u8) {
+    const R = []const []const u8;
     const oom = be.fail(R, protocol.code.internal, "out of memory");
-    const d = (peckDomain(a, domain) catch return oom) orelse return be.fail(R, protocol.code.bad_params, "expected one DNS domain");
+    const damaged = "the peck's saved domain list is damaged; nothing was changed";
+    if (domain.len == 0) {
+        _ = m.st.get(name) catch return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "no instance '{s}'", .{name}) catch "no such instance");
+        if (!isPeck(m, name)) return be.fail(R, protocol.code.invalid_state, std.fmt.allocPrint(a, "'{s}' is not a Claude peck", .{name}) catch "not a Claude peck");
+        return .{ .ok = readGrants(m.data_fd, a, name) catch |e| switch (e) {
+            error.OutOfMemory => return oom,
+            error.BadGrants => return be.fail(R, protocol.code.internal, damaged),
+        } };
+    }
+    const d = (peckDomain(a, domain) catch return oom) orelse return be.fail(R, protocol.code.bad_params, "give one site name, such as pypi.org (no https://, path, * or IP address)");
     _ = m.st.get(name) catch return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "no instance '{s}'", .{name}) catch "no such instance");
     if (!isPeck(m, name)) return be.fail(R, protocol.code.invalid_state, std.fmt.allocPrint(a, "'{s}' is not a Claude peck", .{name}) catch "not a Claude peck");
     if (peckRefusal(m, name)) |why| return be.fail(R, protocol.code.invalid_state, why);
     const owner = m.owners.get(name) orelse linux.geteuid();
     const n = netName(m, name);
     const ports = grantPorts(&m.cfg, n, owner) orelse {
-        if (alreadyReaches(&m.cfg, n, owner, d)) return .{ .ok = {} };
+        if (alreadyReaches(&m.cfg, n, owner, d)) return .{ .ok = &.{} };
         return be.fail(R, protocol.code.permission_denied, "the server's network config decides what this peck reaches; it does not take added domains");
     };
     const no_netns = "this host gave the peck no network of its own, so no domain can be allowed";
     if (m.net_fallback.contains(name)) return be.fail(R, protocol.code.unsupported, no_netns);
     const have = readGrants(m.data_fd, a, name) catch |e| switch (e) {
         error.OutOfMemory => return oom,
-        error.BadGrants => return be.fail(R, protocol.code.internal, "the peck's saved domain list is damaged; nothing was changed"),
+        error.BadGrants => return be.fail(R, protocol.code.internal, damaged),
     };
     var list = have;
     if (!containsDomain(have, d)) {
@@ -904,7 +913,7 @@ pub fn allowPeck(m: *Modules, a: std.mem.Allocator, name: []const u8, domain: []
         holder.?.egress = px;
         fresh = null;
     }
-    return .{ .ok = {} };
+    return .{ .ok = list };
 }
 
 // ---------------------------------------------------------------- port forwards

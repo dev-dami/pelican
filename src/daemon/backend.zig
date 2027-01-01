@@ -627,7 +627,7 @@ pub const Backend = struct {
         /// Whether `instance` has a live Claude (proc name `claude`).
         proc_agent_live: ?*const fn (ptr: *anyopaque, instance: []const u8) bool = null,
         /// `peck.allow`: let `instance` reach one more domain.
-        peck_allow: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, domain: []const u8) Outcome(void) = null,
+        peck_allow: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, domain: []const u8) Outcome([]const []const u8) = null,
         /// c4-gc: sweep agent session transcripts now (feature `gc`).
         gc: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: GcRequest) Outcome(GcResult) = null,
         /// dx-limits: the live `[limits]` and the effective default turn
