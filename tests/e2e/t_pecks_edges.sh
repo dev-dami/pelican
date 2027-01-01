@@ -7,8 +7,10 @@
 # setup finds a claude that is not on the service's PATH, status and config
 # set are quiet, run says how to leave, a later run says the peck's copy is
 # old, apply works twice and its second work merges on top of the first, allow
-# and rm answer, errors use public names, and ssh's "Shared connection ...
-# closed." never reaches the user.
+# and rm answer, errors use public names, ssh's "Shared connection ... closed."
+# never reaches the user, apply never moves a branch the user or a worktree is
+# using and never drops a commit Claude made in the peck, and no escape
+# sequence reaches the terminal.
 #
 # Creates: a mktemp dir under /tmp, cgroup
 # /sys/fs/cgroup/pelican-test-pecksedges-<pid> and a throwaway sshd. Removes
@@ -69,6 +71,8 @@ diag()  { sed 's/^/# /' <<<"$*"; }
 check() { local what=$1; shift; if "$@"; then ok "$what"; else notok "$what"; diag "$out"; fi; }
 has()   { [[ $out == *"$1"* ]]; }
 hasno() { [[ $out != *"$1"* ]]; }
+# An escape sequence from a peck or from ssh must never reach the terminal.
+has_no_esc() { local s=$1; [[ $s != *$'\033'* ]]; }
 P()     { timeout 120 "$PELICAN" "$@"; }
 # The client script where the server's own user sits.
 C()     { PELICAN_BIN="$PELICAN" timeout 120 sh "$repo/src/client/pecks.sh" "$@"; }
@@ -224,6 +228,68 @@ git branch -q -f "$branch" "$held^"
 out="$(C apply 2>&1)"; rc=$?
 check "3: an ancestor of the new work moves forward" eval '[[ $rc -eq 0 && $(git show "$branch:notes.txt") == *third* ]]'
 
+# The user moves the branch from another terminal between the read and the
+# write. Only the guarded compare-and-swap writes, so their commit survives.
+peck 'echo raced >>/workspace/notes.txt'
+keep="$(git rev-parse "$branch")"
+mkdir -p "$work/wrap"
+cat >"$work/wrap/git" <<EOF
+#!/bin/sh
+real='$(command -v git)'
+state='$work/wrap.state'
+if [ -e "\$state" ]; then
+  case " \$* " in
+  *" rev-parse -q --verify refs/heads/$branch "*)
+    "\$real" "\$@"; rc=\$?
+    rm -f "\$state"
+    cur=\$("\$real" rev-parse "refs/heads/$branch")
+    new=\$("\$real" commit-tree "refs/heads/$branch^{tree}" -p "\$cur" -m 'the user, in another terminal')
+    "\$real" update-ref "refs/heads/$branch" "\$new" "\$cur"
+    exit \$rc
+    ;;
+  esac
+fi
+exec "\$real" "\$@"
+EOF
+chmod 755 "$work/wrap/git"
+: >"$work/wrap.state"
+out="$(PATH="$work/wrap:$PATH" C apply 2>&1)"; rc=$?
+check "3: a branch the user moved between the read and the write keeps their commit" \
+  eval '[[ $rc -eq 1 && "$(git log -1 --format=%s "$branch")" == "the user, in another terminal" ]]'
+check "3: ...and the race did happen" test ! -e "$work/wrap.state"
+git branch -q -f "$branch" "$keep"
+
+# A branch a second worktree is rebasing is in use there, even though `git
+# worktree list` shows that worktree as detached. The branch itself has not
+# moved: a rebase only moves it at the end. The path holds a space, as a
+# worktree's path may.
+peck 'echo rebasing >>/workspace/notes.txt'
+held="$(git rev-parse "$branch")"
+git worktree add -q "$work/wt rb" "$branch"
+GIT_SEQUENCE_EDITOR=true git -C "$work/wt rb" rebase -i --exec false HEAD~1 >/dev/null 2>&1
+rbdir="$(git -C "$work/wt rb" rev-parse --absolute-git-dir)"
+check "3: the second worktree is mid-rebase (control)" eval '[[ -d "$rbdir/rebase-merge" || -d "$rbdir/rebase-apply" ]]'
+out="$(C apply 2>&1)"; rc=$?
+check "3: a branch a worktree is rebasing is not moved" \
+  eval '[[ $rc -eq 1 && $(git rev-parse "$branch") == "$held" ]] && has "checked out"'
+git -C "$work/wt rb" rebase --abort >/dev/null 2>&1
+git worktree remove -f "$work/wt rb"
+
+# The same for a worktree mid-bisect, which git records in BISECT_START.
+peck 'echo bisecting >>/workspace/notes.txt'
+held="$(git rev-parse "$branch")"
+git worktree add -q "$work/wt-bs" "$branch"
+git -C "$work/wt-bs" bisect start >/dev/null 2>&1
+git -C "$work/wt-bs" bisect bad >/dev/null 2>&1
+git -C "$work/wt-bs" bisect good "$(git -C "$work/wt-bs" rev-list --max-parents=0 HEAD)" >/dev/null 2>&1
+check "3: the second worktree is mid-bisect (control)" \
+  test -e "$(git -C "$work/wt-bs" rev-parse --absolute-git-dir)/BISECT_START"
+out="$(C apply 2>&1)"; rc=$?
+check "3: a branch a worktree is bisecting is not moved" \
+  eval '[[ $rc -eq 1 && $(git rev-parse "$branch") == "$held" ]] && has "checked out"'
+git -C "$work/wt-bs" bisect reset >/dev/null 2>&1
+git worktree remove -f "$work/wt-bs"
+
 # ---------------------------------------------------------------- merging a second apply
 # Claude leaves its work uncommitted, so each apply wraps the whole work tree in
 # one commit on top of the copy that was sent. A second apply must build on the
@@ -278,6 +344,25 @@ merge "after the branch was deleted"
 check "9: ...merges" test $rc -eq 0
 out="$(cat together.txt 2>&1)"
 check "9: ...with the new line" has four
+
+# ---------------------------------------------------------------- a commit in the peck
+# Claude commits exactly the content, and on exactly the base, of the snapshot
+# the last apply already wrapped. It is still a new commit, and the branch has
+# to hold it, or merging the branch later drops Claude's work.
+git switch -q main
+peck 'cd /workspace && printf "%s\n" twin >twin.txt'
+peck 'cd /workspace && git checkout -q --detach HEAD'
+check "10: the peck is on a detached HEAD (control)" eval '[[ "$(peck "cd /workspace && git symbolic-ref -q HEAD")" != refs/heads/* ]]'
+out="$(C apply 2>&1)"; rc=$?
+check "10: apply of uncommitted work in a peck on a detached HEAD" test $rc -eq 0
+twin="$(peck 'cd /workspace && git add -A && git -c user.name=Claude -c user.email=claude@example.invalid commit -qm "the same content, committed" && git rev-parse HEAD' | tail -n 1)"
+out="$(C apply 2>&1)"; rc=$?
+check "10: a commit in the peck lands in the branch's history" \
+  eval '[[ $rc -eq 0 ]] && git merge-base --is-ancestor "$twin" "refs/heads/$branch"'
+before="$(git rev-parse "$branch")"
+out="$(C apply 2>&1)"; rc=$?
+check "10: applying again with no new work still moves nothing" \
+  eval '[[ $rc -eq 0 && $(git rev-parse "$branch") == "$before" ]]'
 
 # ---------------------------------------------------------------- over ssh
 d="$work/ssh" laptop="$work/laptop" sport=$((20000 + RANDOM % 20000))
@@ -338,6 +423,7 @@ cat >"$work/badbin/ssh" <<EOF
 #!/bin/sh
 [ "\$1" != -t ] && exec "$work/bin/ssh" "\$@"
 echo 'ssh: a real error' >&2
+printf 'ssh: not in my terminal \033[2J\033[H\033[1mred\033[0m\n' >&2
 printf 'Shared connection to pecks-test closed.\r\n' >&2
 printf 'Connection to pecks-test closed by remote host.\r\n' >&2
 exit 255
@@ -346,6 +432,7 @@ chmod 755 "$work/badbin/ssh"
 out="$(L env PATH="$work/badbin:/usr/bin:/bin" sh "$repo/src/client/pecks.sh" run </dev/null 2>&1)"; rc=$?
 check "7: a failed screen still shows ssh's errors" eval '[[ $rc -eq 1 ]] && has "ssh: a real error" && has "closed by remote host" && has "connection lost"'
 check "7: ...but not the closing line" hasno 'Shared connection to'
+check "7: ...and an escape sequence from ssh never reaches the terminal" has_no_esc "$out"
 
 # ---------------------------------------------------------------- rm
 out="$(C rm 2>&1)"; rc=$?
