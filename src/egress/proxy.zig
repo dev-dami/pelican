@@ -642,6 +642,18 @@ pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16, expect: ?NsId) 
 /// and listening when `do_listen`; else unbound, for the caller to
 /// connect (a relay into another instance's loopback).
 pub fn socketInNetns(netns_fd: fd_t, userns_fd: fd_t, addr: [4]u8, port: u16, expect: ?NsId, do_listen: bool) Error!fd_t {
+    return namespaceSocket(netns_fd, userns_fd, linux.AF.INET, addr, port, expect, do_listen);
+}
+
+/// An unbound TCP socket of address family `af` (`AF.INET` or `AF.INET6`)
+/// made in the namespace of `netns_fd`, for the caller to connect to that
+/// namespace's loopback. The expected identity is required.
+pub fn dialSocketInNetns(netns_fd: fd_t, userns_fd: fd_t, af: u32, expect: NsId) Error!fd_t {
+    return namespaceSocket(netns_fd, userns_fd, af, .{ 0, 0, 0, 0 }, 0, expect, false);
+}
+
+/// `addr` and `port` are used only when `do_listen`, which is IPv4 only.
+fn namespaceSocket(netns_fd: fd_t, userns_fd: fd_t, af: u32, addr: [4]u8, port: u16, expect: ?NsId, do_listen: bool) Error!fd_t {
     var sp: [2]i32 = undefined;
     if (!ok(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &sp))) return error.SystemResources;
     defer closeFd(sp[0]);
@@ -653,7 +665,7 @@ pub fn socketInNetns(netns_fd: fd_t, userns_fd: fd_t, addr: [4]u8, port: u16, ex
     if (pid_rc == 0) {
         // Child: report an errno byte or the fd, then exit.
         var code: u8 = 0;
-        const fd = childListen(userns_fd, netns_fd, addr, port, expect, do_listen, &code);
+        const fd = childListen(userns_fd, netns_fd, af, addr, port, expect, do_listen, &code);
         sendFd(sp[1], fd, code);
         linux.exit_group(0);
     }
@@ -671,7 +683,7 @@ pub fn socketInNetns(netns_fd: fd_t, userns_fd: fd_t, addr: [4]u8, port: u16, ex
     };
 }
 
-fn childListen(userns_fd: fd_t, netns_fd: fd_t, addr: [4]u8, port: u16, expect: ?NsId, do_listen: bool, code: *u8) fd_t {
+fn childListen(userns_fd: fd_t, netns_fd: fd_t, af: u32, addr: [4]u8, port: u16, expect: ?NsId, do_listen: bool, code: *u8) fd_t {
     if (expect) |want| {
         const got = NsId.ofFd(netns_fd) orelse NsId{ .dev = 0, .ino = 0 };
         if (!got.eql(want)) {
@@ -700,7 +712,7 @@ fn childListen(userns_fd: fd_t, netns_fd: fd_t, addr: [4]u8, port: u16, expect: 
         code.* = 4;
         return -1;
     }
-    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    const rc = linux.socket(af, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (!ok(rc)) {
         code.* = 2;
         return -1;
@@ -794,7 +806,6 @@ fn fdLink(fd: fd_t, out: []u8) ![]const u8 {
     if (!ok(rc)) return error.Readlink;
     return out[0..rc];
 }
-
 
 test "proxy: loopback destination refused (403), slowloris bounded (408), cap gives 503, stop leaks no fd" {
     const before = openFds();
@@ -1067,4 +1078,8 @@ test "listenInNetns: listener lives in a fresh net namespace, not the host's (re
     const skns: fd_t = @intCast(nsc);
     defer closeFd(skns);
     try testing.expectEqualStrings(try fdLink(nfd, &a), try fdLink(skns, &b));
+}
+
+test {
+    _ = @import("preview_io.zig");
 }
