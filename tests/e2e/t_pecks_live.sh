@@ -621,6 +621,7 @@ plan2="$(jq -cn --arg r "$REPLY" '{
 driver_start live2 24 80 "$plan2"
 check "a second live client attaches to the running screen and sees it (replay)" driver_step_ok live2 1 150 \
   || { diag "$(driver_step live2 1)"; driver_diag live2; }
+driver_done live2 60
 check "Ctrl-] prints 'Detached from Claude.' and the client exits 0" bash -c \
   '[[ "$(jq -r .exit_code "$1")" == 0 ]] && [[ "$(jq -r .steps[3].ok "$1")" == true ]]' _ "$work/live2.json" \
   || diag "$(jq -c '{exit_code,steps}' "$work/live2.json")"
@@ -807,6 +808,101 @@ kill -TERM "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
 check "ended on purpose: the daemon is up again" start_daemon
 sleep 5
 check "ended on purpose: Claude does not come back" no_claude
+
+# ---- an idle detached Claude: frozen, woken, then let go -------------------
+# A short expiry (Debug test hook, not a setting); everything else as shipped.
+export PELICAN_TEST_CLAUDE_IDLE_MS=30000
+kill -TERM "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
+check "idle: the daemon is up with a short idle expiry" start_daemon || diag "$(tail -20 "$logf" | redact)"
+inst=peck-idle1; id=idle1
+P spawn "$inst" --image host --agent claude >/dev/null 2>&1
+mockset "/__set?always=1"; mockset "/__set?secs=1"; toolcmd "true"
+leaf() { find "$cg" -type d -path "*i-$inst*/p-claude" 2>/dev/null | head -1; }
+frozen() { grep -qx 'frozen 1' "$(leaf)/cgroup.events" 2>/dev/null; }
+running() { grep -qx 'frozen 0' "$(leaf)/cgroup.events" 2>/dev/null; }
+inst_pids() { find "$cg" -path "*i-$inst*" -name cgroup.procs -exec cat {} + 2>/dev/null; }
+no_inst_pids() { [[ -z "$(inst_pids)" ]]; }
+cmdline_of() { tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null; }
+now_ms() { date +%s%3N; }
+figures() { # label
+  local g; g="$(dirname "$(leaf)")"
+  diag "idle figures ($1): instance anon=$(awk '$1=="anon"{print $2}' "$g/memory.stat" 2>/dev/null) bytes, pids=$(inst_pids | wc -l)"
+}
+ready_step='{op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120}'
+msgA="pecks-idle-first-$$" msgB="pecks-idle-busy-$$" msgC="pecks-idle-woken-$$" msgD="pecks-idle-later-$$"
+q="$work/idle-q"; rm -f "$q"
+driver_start idleA 24 80 "$(jq -cn --arg m "$msgA" --arg r "$REPLY" --arg q "$q" '{argv:[], steps:['"$ready_step"',
+    {op:"send", text:$m}, {op:"expect", text:$r, secs:180}, {op:"sendfile", path:$q, secs:180, settle:1.5},
+    {op:"key", key:"ctrl-]", settle:1.0}, {op:"expect", text:"Detached from Claude.", secs:30}, {op:"exit", secs:30}]}')"
+check "idle: a first Claude answers" driver_step_ok idleA 2 200 || driver_diag idleA
+ip="$(claude_pid "$inst")"
+check "idle: a blank home is not continued (no --continue)" bash -c '[[ -n "$1" && "$1" != *" --continue"* ]]' _ "$(cmdline_of "$ip")"
+driver_start idleX 24 80 "$(jq -cn '{argv:[], steps:['"$ready_step"',
+    {op:"key", key:"ctrl-]", settle:1.0}, {op:"expect", text:"Detached from Claude.", secs:30}, {op:"exit", secs:30}]}')"
+check "idle: a second client attaches and detaches" driver_done idleX 90 || driver_diag idleX
+sleep 6
+check "idle: one of two clients detaching freezes nothing" running
+mockset "/__set?secs=10"; toolcmd "sleep 10; echo done > idle-tool-done"
+printf '%s\n' "$msgB" >"$q"
+check "idle: the last client detaches while Claude works" driver_done idleA 60 || driver_diag idleA
+sleep 4
+check "idle: a streaming reply is not frozen" running
+sleep 10
+check "idle: a running shell child is not frozen" running
+t0="$(now_ms)"
+check "idle: after the work ends the detached Claude's leaf is frozen" poll 40 frozen \
+  || diag "leaf=$(leaf) events=$(tr '\n' ' ' <"$(leaf)/cgroup.events" 2>/dev/null) procs=$(inst_pids | xargs -r ps -o pid=,args= -p | cut -c1-120 | redact)"
+check "idle: the busy detach completed its work before the freeze" bash -c '[[ "$1" == done ]]' _ "$(P exec "$inst" -- cat idle-tool-done 2>/dev/null)"
+check "idle: the freeze is of the same process" test "$(claude_pid "$inst")" = "$ip"
+figures frozen
+mockset "/__set?secs=1"; toolcmd "true"
+t0="$(now_ms)"
+rm -f "$q"
+driver_start idleC 24 80 "$(jq -cn --arg q "$q" '{argv:[], steps:['"$ready_step"', {op:"sendfile", path:$q, secs:60, settle:6},
+    {op:"key", key:"ctrl-]", settle:1.0}, {op:"expect", text:"Detached from Claude.", secs:30}, {op:"exit", secs:30}]}')"
+check "idle: reconnecting thaws the leaf" poll 30 running
+diag "idle figures: client start to thawed leaf $(( $(now_ms) - t0 )) ms"
+off="$(reqoff)"; t0="$(now_ms)"; printf '%s\n' "$msgC" >"$q"
+check "idle: the woken Claude sends fresh input to the model" poll 60 reqs_since_have "$off" "$msgC" || driver_diag idleC
+diag "idle figures: input to model request after wake $(( $(now_ms) - t0 )) ms"
+check "idle: woken with the identical PID" test "$(claude_pid "$inst")" = "$ip"
+check "idle: the woken client detaches" driver_done idleC 60 || driver_diag idleC
+t0="$(now_ms)"
+check "idle: final detach freezes the leaf promptly" poll 20 frozen
+diag "idle figures: detach to frozen $(( $(now_ms) - t0 )) ms"
+check "idle: expiry removes Claude" poll 60 no_claude || diag "$(proc_json "$inst")"
+check "idle: and then every process of the peck" poll 30 no_inst_pids || diag "$(inst_pids | xargs -r ps -o pid=,args= -p | cut -c1-120)"
+check "idle: nothing starts Claude again by itself" bash -c 'sleep 5; true' && check "idle: still no Claude" no_claude
+off="$(reqoff)"
+plan_next() { jq -cn --arg m "$1" '{argv:[], steps:['"$ready_step"', {op:"send", text:$m, settle:6},
+    {op:"key", key:"ctrl-]", settle:1.0}, {op:"expect", text:"Detached from Claude.", secs:30}, {op:"exit", secs:30}]}'; }
+driver_start idleD 24 80 "$(plan_next "$msgD")"
+check "idle: the next live starts Claude again" driver_step_ok idleD 1 150 || driver_diag idleD
+ip2="$(claude_pid "$inst")"
+check "idle: it is a different process" bash -c '[[ -n "$1" && "$1" != "$2" ]]' _ "$ip2" "$ip"
+check "idle: started with --continue" bash -c '[[ "$1 " == *" --continue "* ]]' _ "$(cmdline_of "$ip2")"
+check "idle: the earlier exchange is in the conversation the model gets" \
+  bash -c '[[ -n "$1" ]]' _ "$(poll 60 reqs_since_have "$off" "$msgD" >/dev/null && main_reqs_after "$off" | grep -F -- "$msgD" | grep -F -- "$msgA" | head -c 40)"
+check "idle: that client detaches" driver_done idleD 60
+# A daemon that stops, or dies, under a frozen Claude: it stays gone, and the
+# next live neither hangs in a frozen leaf nor loses the conversation.
+for how in TERM KILL; do
+  check "idle ($how): frozen before the daemon goes" poll 20 frozen
+  kill "-$how" "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
+  check "idle ($how): the daemon is up again" start_daemon || diag "$(tail -20 "$logf" | redact)"
+  sleep 4
+  check "idle ($how): an idle Claude does not come back by itself" no_claude || diag "$(grep -a 'peck live' "$logf" | tail -5 | redact)"
+  driver_start "idle$how" 24 80 "$(plan_next "pecks-idle-$how-$$")"
+  check "idle ($how): the next live is ready and answers" driver_step_ok "idle$how" 1 150 || driver_diag "idle$how"
+  check "idle ($how): with --continue" bash -c '[[ "$1 " == *" --continue "* ]]' _ "$(cmdline_of "$(claude_pid "$inst")")"
+  check "idle ($how): that client detaches" driver_done "idle$how" 60
+done
+check "idle: no process of the peck has the key" scan_procs $(inst_pids)
+for t in idleA idleC idleD idleKILL; do check "idle: the raw PTY output of $t holds no key" scan_pty "$work/$t.raw"; done
+check "idle: no writable file of the peck holds the key" scan_files $(peck_dirs "$inst")
+mockset "/__set?always=0"
+unset PELICAN_TEST_CLAUDE_IDLE_MS
+P hibernate "$inst" >/dev/null 2>&1
 
 if [[ $failed -gt 0 ]]; then
   diag "daemon log tail:"

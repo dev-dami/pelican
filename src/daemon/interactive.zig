@@ -31,6 +31,8 @@ const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
 const net_mod = @import("net.zig");
 const park_mod = @import("park.zig");
+const peck_idle = @import("peck_idle.zig");
+const test_hooks = @import("build_options").test_hooks;
 const proc_mod = @import("proc.zig");
 const session_mod = @import("session.zig");
 const turn_mod = @import("turn.zig");
@@ -44,6 +46,9 @@ pub const busy_msg = "another agent is running in this peck";
 /// `instances/<n>/claude.live`: Claude is live. Still there when the daemon
 /// starts, so the daemon stopped under it, and Claude is started again.
 pub const live_marker = "claude.live";
+/// Beside it while Claude is frozen for being idle: a daemon that starts
+/// then does not bring it back (the next `run` continues the conversation).
+pub const idle_marker = "claude.idle";
 
 const Snapshot = gateway.Gateway.Snapshot;
 
@@ -68,6 +73,7 @@ pub const Live = struct {
     token: gateway.Token = undefined,
     token_env: []const u8 = "",
     grants_h: u64 = 0,
+    idle: peck_idle.State = .{},
 
     /// Takes over `gw` on success only.
     pub fn create(gpa: std.mem.Allocator, instance: []const u8, created_ms: i64, session: []const u8, am: turn_mod.Meta, inst_day: u64, inst_day_base: u64, gw: *gateway.Gateway) error{OutOfMemory}!*Live {
@@ -92,7 +98,10 @@ pub const Live = struct {
     /// Claude is over: cut the gateway off, join it, save what it counted.
     /// Unless the daemon itself is stopping, it does not come back.
     pub fn finalize(l: *Live, m: *Modules) void {
-        if (!m.stopping) _ = turn_mod.setMarker(m, l.instance, live_marker, false);
+        if (!m.stopping) {
+            _ = turn_mod.setMarker(m, l.instance, live_marker, false);
+            _ = turn_mod.setMarker(m, l.instance, idle_marker, false);
+        }
         const g = l.gw orelse return;
         l.gw = null;
         _ = l.record(m, g.stopWithUsage());
@@ -169,7 +178,7 @@ pub fn liveEntry(m: *Modules, instance: []const u8) ?*proc_mod.Entry {
     const e = proc_mod.find(m, instance, proc_name) orelse return null;
     const l = e.live orelse return null;
     proc_mod.pumpEntry(m, e);
-    return if (!e.exited and l.gw != null) e else null;
+    return if (!e.exited and l.gw != null and l.idle.stage != .expired) e else null;
 }
 
 pub fn isLive(m: *Modules, instance: []const u8) bool {
@@ -228,11 +237,85 @@ pub fn persistUsage(m: *Modules, now_ms: i64) void {
     };
 }
 
-/// Input, resize or attach on a live Claude: a parked (frozen) instance is
-/// woken first, or the screen would hang. Null, or why it could not be.
+/// Input, resize or attach on a live Claude: one frozen for being idle, or
+/// a parked (frozen) instance, is woken first, or the screen would hang.
+/// Null, or why it could not be.
 pub fn wake(m: *Modules, a: std.mem.Allocator, instance: []const u8) ?[]const u8 {
-    if (!isLive(m, instance) or m.groupFor(instance) == null) return null;
+    const e = liveEntry(m, instance) orelse return null;
+    rouse(m, e);
+    if (m.groupFor(instance) == null) return null;
     return park_mod.ensureLaunchable(m, a, instance, "peck live");
+}
+
+// ---- idle: freeze, then let go --------------------------------------------------
+
+/// Something is about to reach Claude: undo our freeze and count it as busy.
+pub fn rouse(m: *Modules, e: *proc_mod.Entry) void {
+    const l = e.live orelse return;
+    if (l.idle.stage == .expired) return;
+    const was = l.idle.stage;
+    l.idle.touch(loop_mod.nowMs());
+    if (was != .awake) thawIdle(m, e);
+}
+
+/// Only the leaf's own freeze: a parked or storage-frozen instance stays so.
+fn thawIdle(m: *Modules, e: *proc_mod.Entry) void {
+    const l = e.live.?;
+    cgroup.thawStart(leafOf(e)) catch |err| {
+        // Still ours: the next tick tries again.
+        l.idle.stage = .freezing;
+        m.say("peck live {s}: cannot thaw idle Claude: {s}", .{ l.instance, @errorName(err) });
+        return;
+    };
+    _ = turn_mod.setMarker(m, l.instance, idle_marker, false);
+}
+
+fn leafOf(e: *const proc_mod.Entry) cgroup.Group {
+    return .{ .path = "", .fd = e.cg_fd };
+}
+
+/// Each fast tick, after the entry was pumped.
+pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
+    const l = e.live orelse return;
+    const gw = l.gw orelse return;
+    if (e.exited or e.cg_fd < 0 or !l.idle.seen_client) return;
+    var seen: peck_idle.Seen = .{
+        .attached = e.attached,
+        .output = e.ring.total,
+        .requests = gw.usage.requests.load(.acquire),
+        .busy = gw.busy() or e.inq.items.len > 0,
+    };
+    if (e.attached == 0) {
+        var pids: [2]linux.pid_t = undefined;
+        const in = cgroup.procs(leafOf(e), &pids) catch &.{};
+        var sb: [512]u8 = undefined;
+        const stat = cgroup.fs.read(e.cg_fd, "cpu.stat", &sb) catch "";
+        const cpu = cgroup.parse.keyed(stat, "usage_usec");
+        seen.sole = in.len == 1 and in[0] == e.pid and cpu != null;
+        seen.cpu_usec = cpu orelse 0;
+        seen.frozen = cgroup.isFrozen(leafOf(e)) catch false;
+    }
+    const now = loop_mod.nowMs();
+    switch (l.idle.step(now, seen)) {
+        .nothing => {},
+        .freeze => {
+            // A freeze somebody else put there is not claimed.
+            var fb: [8]u8 = undefined;
+            const bit = cgroup.fs.read(e.cg_fd, "cgroup.freeze", &fb) catch "";
+            if (!std.mem.startsWith(u8, bit, "0")) return l.idle.touch(now);
+            cgroup.freezeStart(leafOf(e)) catch l.idle.touch(now);
+        },
+        .confirmed => {
+            _ = turn_mod.setMarker(m, l.instance, idle_marker, true);
+            m.say("peck live {s}: claude is idle with no client; frozen", .{l.instance});
+        },
+        .thaw => thawIdle(m, e),
+        .expire => {
+            m.say("peck live {s}: claude stayed idle; stopped (`pelican run` continues the conversation)", .{l.instance});
+            // The pump collects it and finalizes the gateway and usage.
+            kill(e);
+        },
+    }
 }
 
 // ---- start ---------------------------------------------------------------------
@@ -410,6 +493,11 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
     if (shapeRefusal(spec)) |why| return be.fail(R, protocol.code.bad_params, why);
     if (net_mod.peckRefusal(m, instance)) |why| return be.fail(R, protocol.code.invalid_state, why);
     if (proc_mod.find(m, instance, proc_name)) |e| {
+        // Stopped for being idle, not yet collected: SIGKILL is quick.
+        if (e.live != null and e.live.?.idle.stage == .expired and e.pidfd >= 0) {
+            var pfd = [1]linux.pollfd{.{ .fd = e.pidfd, .events = linux.POLL.IN, .revents = 0 }};
+            _ = linux.poll(&pfd, 1, 1000);
+        }
         proc_mod.pumpEntry(m, e);
         if (!e.exited or e.restart_at != 0) {
             // Anything else under this name is not ours to reconnect to.
@@ -506,6 +594,10 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
     live.token = token;
     live.token_env = token_env;
     live.grants_h = got.hash(m);
+    // Debug builds only: tests cannot wait five minutes.
+    if (test_hooks) if (turn_mod.procEnv(a, "PELICAN_TEST_CLAUDE_IDLE_MS")) |v| {
+        live.idle.expire_ms = std.fmt.parseInt(i64, v, 10) catch peck_idle.default_expire_ms;
+    };
     var ps = spec;
     ps.argv = argv;
     ps.env = env;
@@ -517,6 +609,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
         },
         .ok => |ref| {
             going = true;
+            _ = turn_mod.setMarker(m, instance, idle_marker, false);
             if (!turn_mod.setMarker(m, instance, live_marker, true))
                 m.say("peck live {s}: cannot write {s}: Claude will not come back after a daemon restart", .{ instance, live_marker });
             m.say("peck live {s}: claude started (session {s})", .{ instance, sess });
@@ -536,6 +629,11 @@ pub fn restartLive(m: *Modules) void {
     for (ids) |id| {
         if (!turn_mod.hasMarker(m, id, live_marker)) continue;
         if (!turn_mod.setMarkerDurable(m, id, live_marker, false)) continue;
+        // It was frozen, idle, with nobody there: it stays gone.
+        if (turn_mod.hasMarker(m, id, idle_marker)) {
+            _ = turn_mod.setMarker(m, id, idle_marker, false);
+            continue;
+        }
         if (turn_mod.userHibernated(m, id)) continue;
         if (restartOne(m, a, id)) |why|
             m.say("peck live {s}: claude was not restarted ({s}); `pelican run` starts it", .{ id, why });

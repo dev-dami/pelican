@@ -556,6 +556,8 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
         var lb: [48]u8 = undefined;
         const leaf = std.fmt.bufPrint(&lb, cgroup.proc_prefix ++ "{s}", .{e.name}) catch return error.InvalidName;
         e.cg_fd = try cgroup.openLeaf(g.fd, leaf);
+        // A daemon that died under an idle Claude leaves its leaf frozen.
+        if (std.mem.eql(u8, e.name, interactive.proc_name)) cgroup.thawStart(.{ .path = "", .fd = e.cg_fd }) catch {};
     };
     var diag: isolation.Diag = .{};
     // A live Claude sets its own HOME, TERM and proxy: each name once.
@@ -793,6 +795,8 @@ pub fn signal(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []c
         return be.fail(void, protocol.code.invalid_state, std.fmt.allocPrint(a, "process '{s}' already exited", .{proc}) catch "process already exited");
     }
     if (sig == .TERM or sig == .KILL) e.stopped = true;
+    // A frozen Claude would not act on it.
+    interactive.rouse(m, e);
     // KILL takes the whole tree (its leaf), not only the leader.
     if (sig == .KILL and e.cg_fd >= 0) cgroup.killGroupFd(e.cg_fd) catch {};
     const r = linux.pidfd_send_signal(e.pidfd, sig, null, 0);
@@ -896,6 +900,9 @@ pub fn attachDelta(m: *Modules, instance: []const u8, proc: []const u8, serial: 
     const e = find(m, instance, proc) orelse return;
     if (e.serial != serial) return;
     if (up) e.attached += 1 else e.attached -|= 1;
+    if (e.live) |l| if (up) {
+        l.idle.seen_client = true;
+    };
 }
 
 /// Validate an attach target; the server then reads with `read`.
@@ -995,6 +1002,7 @@ pub fn pump(m: *Modules, a: std.mem.Allocator) i64 {
         const name = kv.key_ptr.*;
         for (kv.value_ptr.*.list.items) |e| {
             pumpEntry(m, e);
+            if (e.live != null) interactive.idleTick(m, e);
             if (!e.exited) want = @min(want, @as(i64, if (e.attached > 0 or e.inq.items.len > 0) 20 else 100));
             if (e.exited and e.restart_at != 0) {
                 if (loop_mod.nowMs() >= e.restart_at) {
