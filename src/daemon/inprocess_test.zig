@@ -295,10 +295,9 @@ const Fake = struct {
         return .{ .ok = .{ .seq = self.seq, .durable = false } };
     }
     fn status(p: *anyopaque, a: std.mem.Allocator) be.Outcome(be.Status) {
+        _ = a;
         const self = me(p);
-        const q = a.alloc(be.Status.Queued, self.names.items.len) catch return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = 0 } };
-        for (self.names.items, q) |n, *x| x.* = .{ .name = n, .reason = "memory" };
-        return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len), .queued = q } };
+        return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len) } };
     }
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
         _ = a;
@@ -937,12 +936,10 @@ test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only met
     const got = (try w.recv()).event;
     try testing.expectEqual(wid, got.id);
     try testing.expectEqualStrings("web.completed", got.topic);
-    // status lists only the caller's queued instances.
+    // Nothing is queued, and status does not speak of a queue.
     const st = (try c.call(.status, null)).result;
-    for (protocol.getField(st, "details").?.array.items) |d| {
-        try testing.expect(std.mem.indexOf(u8, d.string, "theirs") == null);
-        try testing.expect(std.mem.indexOf(u8, d.string, "sys") == null);
-    }
+    for (protocol.getField(st, "details").?.array.items) |d|
+        try testing.expect(std.mem.indexOf(u8, d.string, "queue") == null);
 }
 
 test "in-process daemon: admins act on any instance; backend events are drained to awaiters" {

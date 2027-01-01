@@ -65,16 +65,12 @@ pub const Instance = struct {
     swap_max: u64 = 0,
 };
 
-pub const Compression = enum { none, lz4 };
-
 pub const Hibernation = struct {
     enabled: bool = true,
     /// An instance with no CPU or IO activity for this long is hibernated.
     /// 5 min rides out a model call or a slow test run.
     idle_timeout_ms: u64 = 5 * 60_000,
     hibernate_on_await: bool = true,
-    compression: Compression = .lz4,
-    lazy_restore: bool = true,
 };
 
 /// deny: no network (own net namespace, loopback only).
@@ -529,7 +525,7 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
                 return error.InvalidConfig;
             },
         };
-        if (!found) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
+        if (!found and !removed.silent(e.path)) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
         // d5-migrate r2: the deprecated spelling keeps working; the daemon
         // never rewrites the file.
         if (std.mem.eql(u8, e.path, "agents.turn_timeout"))
@@ -1016,8 +1012,6 @@ pub const default_template =
     \\enabled = true
     \\idle_timeout = "5m"         # no CPU or IO activity this long -> hibernate
     \\hibernate_on_await = true
-    \\compression = "lz4"        # "lz4" or "none"
-    \\lazy_restore = true
     \\
     \\[security]
     \\network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)

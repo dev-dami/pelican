@@ -1245,14 +1245,6 @@ pub const Server = struct {
                     try o.put(a, "launch", lo.value());
                     var det = std.json.Array.init(a);
                     for (s.details) |x| try det.append(.{ .string = x });
-                    // Queued names: only those this caller may touch.
-                    var nq: usize = 0;
-                    for (s.queued) |q| if (self.mayTouch(c, q.name)) {
-                        nq += 1;
-                    };
-                    try det.append(.{ .string = try std.fmt.allocPrint(a, "queue: {d}", .{nq}) });
-                    for (s.queued) |q| if (self.mayTouch(c, q.name))
-                        try det.append(.{ .string = try std.fmt.allocPrint(a, "  queued {s} ({s})", .{ q.name, q.reason }) });
                     try o.put(a, "details", .{ .array = det });
                     var fa = std.json.Array.init(a);
                     for (protocol.features) |f| try fa.append(.{ .string = f });

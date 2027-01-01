@@ -141,7 +141,6 @@ test "every documented key parses" {
     try t.expectEqualStrings("/var/lib/sail", cfg.runtime.data_dir);
     try t.expectEqual(32 * MiB, cfg.instance.memory_min);
     try t.expectEqual(@as(u64, 15_000), cfg.hibernation.idle_timeout_ms);
-    try t.expectEqual(c.Compression.lz4, cfg.hibernation.compression);
     // Same values as the defaults apart from data_dir.
     var want: c.Config = .{};
     want.runtime.data_dir = "/var/lib/sail";

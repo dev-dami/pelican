@@ -13,6 +13,10 @@ const Setting = struct {
     table: bool = false,
     /// String values that mean what pelican does anyway; still accepted.
     same: []const []const u8 = &.{},
+    /// The same for a boolean.
+    same_bool: ?bool = null,
+    /// Our own template wrote that value: accepted without a warning.
+    silent: bool = false,
     advice: []const u8,
     /// Refused even when it defines nothing (`x = {}`, `x.y = {}`).
     empty_too: bool = false,
@@ -31,6 +35,8 @@ const settings = [_]Setting{
     .{ .path = "scheduler", .table = true, .advice = "the scheduler was removed: every peck holds a hard memory cap and a full server refuses the next one; delete the table" },
     .{ .path = "governor", .table = true, .advice = "the governor was removed, so no turn is queued or limited in number and nothing is parked; delete the table" },
     .{ .path = "instance.memory_elastic", .advice = "memory is no longer shared out between instances: each has its own hard cap (instance.memory_default, memory_max); delete the line" },
+    .{ .path = "hibernation.compression", .same = &.{"lz4"}, .silent = true, .advice = "nothing compresses a hibernated peck; delete the line" },
+    .{ .path = "hibernation.lazy_restore", .same_bool = true, .silent = true, .advice = "nothing restores lazily, so there is nothing to turn off; delete the line" },
     .{ .path = "gc", .table = true, .advice = "transcript GC was removed, so no transcript is deleted for you and they count against instance.storage_max; delete the table" },
     .{ .path = "agents.codex", .same = &.{""}, .advice = "Codex was removed and Claude Code is the only agent; delete the line" },
     .{ .path = "agents.codex_base_url", .same = &.{""}, .advice = "Codex was removed; delete the line" },
@@ -84,9 +90,10 @@ pub fn inDoc(doc: toml.Doc) ?Found {
     for (settings) |s| {
         for (doc.entries) |e| {
             if (!(std.mem.eql(u8, e.path, s.path) or (s.table and under(e.path, s.path)))) continue;
-            const same = e.value == .string and for (s.same) |v| {
-                if (std.mem.eql(u8, e.value.string, v)) break true;
-            } else false;
+            const same = (e.value == .boolean and s.same_bool != null and e.value.boolean == s.same_bool.?) or
+                (e.value == .string and for (s.same) |v| {
+                    if (std.mem.eql(u8, e.value.string, v)) break true;
+                } else false);
             if (!same) return .{ .path = e.path, .line = e.line, .col = e.col, .advice = s.advice };
         }
         if (s.empty_too) {
@@ -108,6 +115,12 @@ pub fn inDoc(doc: toml.Doc) ?Found {
     for (doc.entries) |e| if (customAgent(e.path, true)) return .{ .path = e.path, .line = e.line, .col = e.col, .advice = custom_agent_advice };
     for (doc.tables) |t| if (customAgent(t.path, false)) return .{ .path = t.path, .line = t.line, .col = 1, .advice = custom_agent_advice };
     return null;
+}
+
+/// An accepted (`inDoc` found nothing) old value that warrants no warning.
+pub fn silent(path: []const u8) bool {
+    for (settings) |s| if (s.silent and std.mem.eql(u8, path, s.path)) return true;
+    return false;
 }
 
 /// Why a request with `params` is refused, or null.
@@ -158,6 +171,9 @@ test "removed settings are refused by name; today's values and other unknown key
         .{ "[agents.aider]\n", "agents.aider" },
         .{ "agents.aider.command = \"/x\"\n", "agents.aider.command" },
         .{ "[agents.codex]\ncommand = \"/x\"\n", "agents.codex.command" },
+        .{ "[hibernation]\ncompression = \"none\"\n", "hibernation.compression" },
+        .{ "[hibernation]\nlazy_restore = false\n", "hibernation.lazy_restore" },
+        .{ "hibernation.lazy_restore = \"true\"\n", "hibernation.lazy_restore" },
     };
     for (refused) |c| {
         var d: config.Diag = .{};
@@ -178,4 +194,10 @@ test "removed settings are refused by name; today's values and other unknown key
         "[agents.claude]\ncommand = \"/c\"\n",
     };
     for (accepted) |text| _ = try config.parse(a, text);
+    // What our own template wrote: accepted without a word.
+    var d: config.Diag = .{};
+    _ = try config.parseDiag(a, "[hibernation]\ncompression = \"lz4\"\nlazy_restore = true\n", &d);
+    try std.testing.expectEqual(@as(usize, 0), d.warnings.len);
+    for ([_][]const u8{ "compression", "lazy_restore" }) |key|
+        try std.testing.expect(std.mem.indexOf(u8, config.default_template, key) == null);
 }

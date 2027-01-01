@@ -2806,8 +2806,8 @@ pub const Modules = struct {
         return me(p).st.j.takeSeq() catch 0;
     }
 
-    /// jf2-turn: a turn on an agent instance the daemon evicted (idle,
-    /// memory pressure) resumes it first, as `pelican resume` would.
+    /// jf2-turn: a turn on an agent instance the daemon put to sleep
+    /// resumes it first, as `pelican resume` would.
     pub fn resumeForTurn(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
         return lifecycle(self, a, name, .@"resume");
     }
