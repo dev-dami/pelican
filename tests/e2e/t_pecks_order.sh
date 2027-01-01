@@ -136,6 +136,18 @@ out="$(P hibernate "$inst" 2>&1)" && ok "hibernate" || { notok "hibernate"; diag
 run_ok "after hibernate"
 locked "after hibernate"
 
+# A resumed peck with nothing running in it keeps no process.
+idle_pids() { find "$cg" -path "*/i-$inst*" -name cgroup.procs -exec cat {} + 2>/dev/null | wc -l; }
+P hibernate "$inst" >/dev/null 2>&1 && P resume "$inst" >/dev/null 2>&1 && ok "hibernate and resume" || notok "hibernate and resume"
+[[ "$(idle_pids)" == 0 ]] && ok "a resumed peck starts no process" || notok "a resumed peck holds $(idle_pids) processes"
+P exec "$inst" -- true >/dev/null 2>&1 && ok "exec in the resumed peck" || notok "exec in the resumed peck"
+idle=no; for _ in $(seq 50); do [[ "$(idle_pids)" == 0 ]] && { idle=yes; break; }; sleep 0.1; done
+[[ $idle == yes && -d "$(find "$cg" -maxdepth 2 -type d -name "i-$inst*" | head -1)" ]] \
+  && ok "with nothing left running, the resumed peck holds no process" || notok "the resumed peck still holds $(idle_pids) processes"
+d="$(find "$cg" -maxdepth 2 -type d -name "i-$inst*" | head -1)"
+echo "# idle resumed peck: memory.current=$(cat "$d/memory.current" 2>/dev/null) anon=$(sed -n 's/^anon //p' "$d/memory.stat" 2>/dev/null) file=$(sed -n 's/^file //p' "$d/memory.stat" 2>/dev/null) memory.min=$(cat "$d/memory.min" 2>/dev/null)"
+run_ok "run after the idle resume"
+
 stop "$daemon_pid"; start_daemon && ok "daemon restarted" || { notok "daemon restart"; diag "$(tail -20 "$logf")"; }
 run_ok "after a daemon restart"
 locked "after a daemon restart"

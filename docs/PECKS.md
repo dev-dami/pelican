@@ -45,12 +45,26 @@ CLI arguments (it may be empty). The daemon picks the binary, environment, gatew
 ## Rules that must hold
 
 1. The real key never enters a peck: not its env, files, args or output. Claude gets a placeholder and the gateway.
-2. A peck can do nothing outside itself except ask the daemon. Network is off by default.
+2. A peck can do nothing outside itself except ask the daemon. Network is off by default. The daemon checks this
+   itself, in one place, before it runs anything in a peck (`exec`, `proc.start`, a turn) or allows a domain: the
+   default network is "deny", and a running peck has its own namespace and no proxy but the one for its grants.
 3. The host never runs git, or any program, on files a peck wrote. Git runs inside the peck. On the laptop a returned
-   bundle is fetched with `transfer.fsckObjects=true` into `refs/pelican/<id>`; nothing is checked out and no hook runs.
+   bundle is fetched with `transfer.fsckObjects=true` into `refs/peck/<id>`; nothing is checked out and no hook runs.
 4. The user's repo and working tree are never changed, except that `apply` creates a branch.
 5. `run` sends uncommitted and untracked work too, but never git-ignored files.
 6. Closing the terminal or losing ssh must not stop Claude. `run` reconnects.
 7. No KVM, no VMs, no LVM, no special disk setup.
 8. Never weaken an isolation, seccomp, Landlock, uid or path check to make something pass.
+
+## Speed
+
+- A peck that is waiting may be warmed up ahead of time, but Claude itself must start after the repo is in. A running
+  Claude does not load a `CLAUDE.md` written later; a fresh launch does.
+
+## Idle memory
+
+- A peck with nothing running in it holds no process: its namespace holder stops about a third of a second after the
+  last process ends, also after `resume`. Only reclaimable file cache stays charged to it.
+- A live Claude, or anything still running, keeps its memory until it ends, or the peck is hibernated or removed.
+  Neither idle eviction nor idle hibernation touches it. That stays so until freeze-when-idle lands.
 
