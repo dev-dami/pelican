@@ -76,10 +76,9 @@ fn mib(bytes: u64) u64 {
     return (bytes >> 20) + @intFromBool(bytes & ((1 << 20) - 1) != 0);
 }
 
-/// What the tree uses and cannot give back: file cache is reclaimed, not
-/// killed for. null = unreadable.
-fn usage(base_fd: i32) ?u64 {
-    const now = modules.readMax(base_fd, "memory.current") orelse return null;
+/// The file pages charged to the tree, which the kernel may be able to give
+/// back. null = unreadable.
+fn fileCache(base_fd: i32) ?u64 {
     var buf: [8192]u8 = undefined;
     const stat = cgroup.fs.read(base_fd, "memory.stat", &buf) catch return null;
     var cache: u64 = 0;
@@ -90,13 +89,49 @@ fn usage(base_fd: i32) ?u64 {
         if (!std.mem.eql(u8, key, "inactive_file") and !std.mem.eql(u8, key, "active_file")) continue;
         cache +|= std.fmt.parseInt(u64, f.next() orelse continue, 10) catch return null;
     }
-    return now -| cache;
+    return cache;
 }
+
+/// What the tree uses, all of it: not every file page can be given back. If
+/// only those are above `want`, the kernel is asked for them first. null =
+/// unreadable.
+fn usage(base_fd: i32, want: u64) ?u64 {
+    const now = modules.readMax(base_fd, "memory.current") orelse return null;
+    if (now <= want) return now;
+    if (now -| (fileCache(base_fd) orelse return now) > want) return now;
+    var b: [24]u8 = undefined;
+    // Not there before Linux 5.19; it fails when it cannot free that much.
+    cgroup.fs.write(base_fd, "memory.reclaim", std.fmt.bufPrint(&b, "{d}", .{now - want}) catch unreachable) catch {};
+    return modules.readMax(base_fd, "memory.current");
+}
+
+/// A child of the tree that holds processes and is no tracked peck's group:
+/// crash recovery could not match it, so its cap and slot are unknown.
+const Stray = struct {
+    m: *Modules,
+    base_fd: i32,
+    name: [255]u8 = undefined,
+    len: usize = 0,
+
+    fn each(s: *Stray, leaf: []const u8) cgroup.fs.Error!void {
+        if (s.len != 0 or std.mem.eql(u8, leaf, cgroup.runtime_child)) return;
+        if (std.mem.startsWith(u8, leaf, "i-") and s.m.groups.contains(leaf[2..])) return;
+        const fd = cgroup.fs.openDir(s.base_fd, leaf) catch |e| return if (e == error.NotFound) {} else e;
+        defer _ = linux.close(fd);
+        if (!(cgroup.isPopulated(.{ .path = "", .fd = fd }) catch true)) return;
+        s.len = @min(leaf.len, s.name.len);
+        @memcpy(s.name[0..s.len], leaf[0..s.len]);
+    }
+};
 
 const go_on = " Running pecks go on untouched; nothing new starts until this fits.";
 
 /// The first way today's settings cannot hold what is running; null = they can.
 fn misfit(m: *Modules, a: std.mem.Allocator, t: cgroup.Tree) ?[]const u8 {
+    var stray: Stray = .{ .m = m, .base_fd = t.base.fd };
+    cgroup.fs.eachSubdir(t.base.fd, &stray, Stray.each) catch return "The pecks' cgroups cannot be read." ++ go_on;
+    if (stray.len != 0)
+        return std.fmt.allocPrint(a, "{s}/{s} holds processes that Pelican cannot match to a peck. Stop them (echo 1 > {s}/{s}/cgroup.kill) or wait for them to end." ++ go_on, .{ t.base.path, stray.name[0..stray.len], t.base.path, stray.name[0..stray.len] }) catch full_msg;
     var slots: u32 = 0;
     var sum: u64 = 0;
     var it = m.groups.iterator();
@@ -123,11 +158,15 @@ fn misfit(m: *Modules, a: std.mem.Allocator, t: cgroup.Tree) ?[]const u8 {
         }
     }
     // Writing a lower limit than what is in use would kill.
-    const cur = modules.readMax(t.base.fd, "memory.max") orelse return null;
+    const cur = modules.readMax(t.base.fd, "memory.max") orelse {
+        // No such file (no memory controller): there is nothing to lower.
+        if (!cgroup.fs.exists(t.base.fd, "memory.max")) return null;
+        return "Pelican's memory limit cannot be read, so host.memory is not written." ++ go_on;
+    };
     if (want >= cur) return null;
-    const used = usage(t.base.fd) orelse return "Pelican's memory use cannot be read, so host.memory is not lowered." ++ go_on;
+    const used = usage(t.base.fd, want) orelse return "Pelican's memory use cannot be read, so host.memory is not lowered." ++ go_on;
     if (used <= want) return null;
-    return std.fmt.allocPrint(a, "The running pecks use {d} MiB, {d} MiB more than host.memory ({d} MiB). Raise host.memory and restart Pelican, or stop a peck." ++ go_on, .{ mib(used), mib(used - want), want >> 20 }) catch full_msg;
+    return std.fmt.allocPrint(a, "Pelican and its pecks use {d} MiB, {d} MiB more than host.memory ({d} MiB). Raise host.memory and restart Pelican, or stop a peck." ++ go_on, .{ mib(used), mib(used - want), want >> 20 }) catch full_msg;
 }
 
 /// After a restart: look at what was left running before writing the
@@ -359,9 +398,62 @@ test "capacity: the parent's limit is not lowered below what the running pecks u
     try std.testing.expect(std.mem.indexOf(u8, why, "host.memory") != null);
     try std.testing.expect(std.mem.indexOf(u8, why, "44 MiB") != null);
     try std.testing.expectEqualStrings("1073741824\n", try f.get(base, "memory.max"));
-    // The same bytes as file cache can be given back: that fits.
-    try f.put(base, "memory.stat", "anon 4096\ninactive_file 314568704\nactive_file 0\n");
+    // Once the use is below it, that fits.
+    try f.put(base, "memory.current", "4096\n");
     try std.testing.expectEqual(@as(?[]const u8, null), recovered(f.m, a));
+}
+
+test "capacity: file cache counts as used until the kernel has given it back" {
+    const f = try Fake.init(two_pecks ++ "2\n");
+    defer f.deinit();
+    const a = f.ar.allocator();
+    // 280 MiB charged, 40 MiB of it file pages that will not go.
+    const base = try f.group("base", &(base_files ++ .{
+        .{ "memory.max", "1073741824\n" },
+        .{ "memory.current", "293601280\n" },
+        .{ "memory.stat", "anon 251658240\ninactive_file 41943040\nactive_file 0\n" },
+    }));
+    f.tree(base);
+    // No memory.reclaim (an older kernel): nothing is assumed to come back.
+    try std.testing.expect(std.mem.indexOf(u8, recovered(f.m, a).?, "24 MiB more than") != null);
+    try std.testing.expectEqualStrings("1073741824\n", try f.get(base, "memory.max"));
+    // Asked for, and looked at again: these pages stayed.
+    try f.put(base, "memory.reclaim", "");
+    try std.testing.expect(held(f.m, a) != null);
+    try std.testing.expectEqualStrings("25165824", try f.get(base, "memory.reclaim"));
+    try std.testing.expectEqualStrings("1073741824\n", try f.get(base, "memory.max"));
+    // Process memory in the way: reclaiming cache cannot help, so none is asked.
+    try f.put(base, "memory.reclaim", "");
+    try f.put(base, "memory.stat", "anon 293601280\ninactive_file 0\nactive_file 0\n");
+    try std.testing.expect(held(f.m, a) != null);
+    try std.testing.expectEqualStrings("", try f.get(base, "memory.reclaim"));
+    // A use or a limit that cannot be read does not fit.
+    try f.put(base, "memory.current", "garbage\n");
+    try std.testing.expect(held(f.m, a) != null);
+    try f.put(base, "memory.current", "4096\n");
+    try f.put(base, "memory.max", "garbage\n");
+    try std.testing.expect(std.mem.indexOf(u8, held(f.m, a).?, "cannot be read") != null);
+    try f.put(base, "memory.max", "1073741824\n");
+    try std.testing.expectEqual(@as(?[]const u8, null), held(f.m, a));
+    try std.testing.expect(std.mem.startsWith(u8, try f.get(base, "memory.max"), "268435456"));
+}
+
+test "capacity: a group recovery could not match to a peck holds the limit and new launches" {
+    const f = try Fake.init(two_pecks ++ "2\n");
+    defer f.deinit();
+    const a = f.ar.allocator();
+    const base = try f.group("base", &(base_files ++ .{.{ "memory.max", "1073741824\n" }}));
+    f.tree(base);
+    var stray = try f.group("base/i-ghost", &.{ busy, .{ "memory.max", "134217728\n" } });
+    defer stray.close();
+    const why = recovered(f.m, a).?;
+    try std.testing.expect(std.mem.indexOf(u8, why, "base/i-ghost/cgroup.kill") != null);
+    try std.testing.expect(refusal(f.m, a, "three", 64 * MiB) != null);
+    try std.testing.expectEqualStrings("1073741824\n", try f.get(base, "memory.max"));
+    // Empty: nothing left to account for.
+    try f.put(stray, "cgroup.events", "populated 0\nfrozen 0\n");
+    try std.testing.expectEqual(@as(?[]const u8, null), refusal(f.m, a, "three", 64 * MiB));
+    try std.testing.expect(std.mem.startsWith(u8, try f.get(base, "memory.max"), "268435456"));
 }
 
 test "capacity: the out-of-memory report and status name the limit that was in force" {
