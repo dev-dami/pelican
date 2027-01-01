@@ -657,7 +657,7 @@ fn validId(id: []const u8) bool {
 pub const Service = struct {
     gpa: std.mem.Allocator,
     listen_fd: fd_t,
-    /// May be changed between pumps; `heads` and `streams` stay capped at 64.
+    /// May be changed between pumps; `heads` stays capped at 256, `streams` at 64.
     limits: Limits = .{},
     conns: []Conn,
     /// Stable for the Service's life: stream threads point into it.
