@@ -85,8 +85,8 @@ options.
   No Docker, KVM, Firecracker, Redis or Kubernetes.
 - **Claude Code and Codex built in** — any other executable can be an agent
   through one config table.
-- **Programmable** — resource profiles, lifecycle and scheduler policies,
-  networks, event rules, extensions and an HTTP API, all in `pelican.toml`.
+- **Configurable** — networks and allowlists, protocol limits, budgets and
+  metrics, all in `pelican.toml`.
 
 ## Agents: run Claude Code and Codex in sandboxes
 
@@ -178,42 +178,24 @@ pelican turn helper "review the last commit" --session review
 Everything in an instance shares its files. Move files with `pelican read`,
 `pelican write` (up to 16 MiB) and `pelican upload` (large and resumable).
 
-## Profiles, networks and lifecycles
+## Networks
 
 ```toml
-[profiles.small]
-memory_max = "512MiB"
-storage_max = "2GiB"
-cpu_max = 1.0
-network = "backend"
-
 [networks.backend]
 mode = "isolated"
 outbound = "allowlist"
 allow = ["github.com", "*.npmjs.org"]
-
-[lifecycle.quick]
-mode = "reactive"
-idle_timeout = "2m"
+forward = ["db.internal:5432"]
 ```
 
-Pick them at spawn with `--profile`, `--network` and `--lifecycle`.
-Lifecycles can be ephemeral, persistent, reactive, resident, scheduled or
-manual. Scheduler policies are fair-share, priority, deadline, bin-packing,
-reserved or external. The operator's ceilings clamp every value.
+Pick one at spawn with `--network`. The operator's ceilings clamp every
+value.
 
-## Run an agent on an event
+## Events
 
-```toml
-[actions.review]
-on = "github.pull_request.opened"
-instance = "review-agent"
-command = ["agent", "review"]
-hibernate_after = true
-```
-
-`pelican emit` raises events and `pelican await` waits for them. Extensions
-are any executable that speaks versioned JSON lines.
+`pelican emit` raises an event and `pelican await` waits for one, so a
+script, a CI job or another instance can drive an agent and follow it to its
+result.
 
 ## Watch every agent
 
@@ -222,10 +204,6 @@ pelican top                          # live view: pool memory, PSI, turn queue, 
 pelican top --once --sort mem        # one plain snapshot
 pelican metrics                      # Prometheus text
 ```
-
-[`contrib/swarm`](contrib/swarm/README.md) adds `pelican-dash`, a live
-terminal dashboard of every agent's turns, tool calls, tokens, CPU and
-memory.
 
 ## Use Pelican from Claude Code or Codex
 
@@ -239,17 +217,6 @@ claude mcp add pelican -- /path/to/contrib/swarm/pelican-mcp
 It gives the agent four tools: `spawn_agents`, `hibernate`, `destroy` and
 `list_agents`. Codex setup is in the
 [swarm README](contrib/swarm/README.md).
-
-## Drive it from your own backend
-
-```toml
-[api]
-listen = "127.0.0.1:7070"
-tokens_file = "/etc/pelican/api-tokens"
-```
-
-The HTTP API speaks the same protocol as the CLI, with bearer tokens, for a
-scheduler, CI or a web backend. See [Protocol](docs/PROTOCOL.md).
 
 ## Pelican vs Docker, microVMs and hosted sandboxes
 
@@ -275,7 +242,7 @@ inside a VM (see [Security](#security)).
 | `checkpoint`, `restore`, `fork` | snapshots, rollback, copies |
 | `emit`, `await` | events |
 | `top`, `metrics`, `doctor` | live view, Prometheus, host check |
-| `image`, `config`, `migrate`, `gc` | images, settings, upgrades, cleanup |
+| `image`, `config`, `gc` | images, settings, cleanup |
 
 ## Security
 
@@ -321,25 +288,15 @@ untrusted code.
 **Can I use agents other than Claude Code and Codex?**
 Yes. Any executable becomes an agent through an `[agents.<name>]` table.
 
-## Flock
-
-flock is a set of tools on top of pelican for working with AI helpers: a fiber
-runtime and agent layer in Zig (`zig-out/bin/flock-agent`, built by `zig build`), a headless desktop an agent
-can see and click (`contrib/desktop`), and a one-command setup with a plain
-menu behind a restricted SSH login (`flock/`). Demos live in `examples/demos`.
-Read [docs/FLOCK.md](docs/FLOCK.md) for what is tested and what is not.
-
 ## Documentation
 
 | Section | Description |
 |---|---|
 | [Install](docs/INSTALL.md) | root and rootless installs, every config key, upgrades, uninstall |
 | [Isolation rungs](docs/INSTALL.md#isolation-rungs) | what `full`, `light` and `limits_only` mean |
-| [Protocol](docs/PROTOCOL.md) | the socket protocol and the HTTP API |
-| [Extensions](docs/EXTENSIONS.md) | portable extensions, policies, isolation backends |
+| [Protocol](docs/PROTOCOL.md) | the socket protocol |
 | [Architecture](docs/ARCHITECTURE.md) | the design, related projects, performance targets |
 | [Developer guide](docs/DEV.md) | build, test, module map |
-| [Flock](docs/FLOCK.md) | the agent runtime, desktop and SSH front door |
 | [Roadmap](docs/ROADMAP.md) | what comes next |
 | [Changelog](CHANGELOG.md) | every release, and [v0.1.1 notes](docs/releases/v0.1.1.md) |
 

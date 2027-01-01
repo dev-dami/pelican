@@ -4,6 +4,8 @@
 const std = @import("std");
 const linux = std.os.linux;
 const be = @import("backend.zig");
+const store = @import("../store/root.zig");
+const version = @import("../cli/root.zig").version;
 const protocol = @import("../protocol/root.zig");
 
 /// NoSpace = ENOSPC, DiskQuota = EDQUOT (kept apart: jf2-root2).
@@ -147,12 +149,20 @@ pub fn trustedAncestor(st: Stat, euid: u32) bool {
 /// dir must be owned by our euid; it is chmod'ed to `mode` and must end up
 /// without group/other write.
 pub fn openTrustedDir(path: []const u8, mode: u32, create: bool, why: ?*[]const u8) TrustError!i32 {
+    const d = try pinTrustedDir(path, mode, create, why);
+    errdefer closeFd(d);
+    try setDirMode(d, mode, why);
+    return d;
+}
+
+fn say(why: ?*[]const u8, msg: []const u8) void {
+    if (why) |p| p.* = msg;
+}
+
+/// The checks of `openTrustedDir` that change nothing about a dir that
+/// already exists: the trusted walk and the final dir's owner and mode.
+fn pinTrustedDir(path: []const u8, mode: u32, create: bool, why: ?*[]const u8) TrustError!i32 {
     const euid = linux.geteuid();
-    const say = struct {
-        fn f(w: ?*[]const u8, m: []const u8) void {
-            if (w) |p| p.* = m;
-        }
-    }.f;
     if (path.len == 0 or path[0] != '/') {
         say(why, "path must be absolute");
         return error.BadPath;
@@ -203,7 +213,7 @@ pub fn openTrustedDir(path: []const u8, mode: u32, create: bool, why: ?*[]const 
         closeFd(cur);
         cur = @intCast(r);
     }
-    var st = fstat(cur) catch return error.IoFailed;
+    const st = fstat(cur) catch return error.IoFailed;
     if (st.uid != euid) {
         say(why, "owned by another user");
         return error.Untrusted;
@@ -214,13 +224,174 @@ pub fn openTrustedDir(path: []const u8, mode: u32, create: bool, why: ?*[]const 
         say(why, "it already existed group or world writable, so its contents cannot be trusted; remove it (or fix its mode and contents) and start again");
         return error.Untrusted;
     }
-    if (st.mode & 0o7777 != mode) _ = linux.fchmod(cur, mode);
-    st = fstat(cur) catch return error.IoFailed;
+    return cur;
+}
+
+fn setDirMode(fd: i32, mode: u32, why: ?*[]const u8) TrustError!void {
+    var st = fstat(fd) catch return error.IoFailed;
+    if (st.mode & 0o7777 != mode) _ = linux.fchmod(fd, mode);
+    st = fstat(fd) catch return error.IoFailed;
     if (st.mode & 0o022 != 0) {
         say(why, "group or world writable");
         return error.Untrusted;
     }
-    return cur;
+}
+
+// ---- data dir ----
+
+/// The data dir format this build reads and writes. There are no
+/// migrations: any other format is refused.
+pub const data_format: u32 = 4;
+const format_file = "FORMAT";
+const format_max = 4096;
+
+pub const DataDir = struct { fd: i32, lock: store.fsutil.Lock };
+
+const bad_format_msg = "invalid or unreadable FORMAT; expected format 4";
+const legacy_msg = "unversioned data directory contains existing state; expected format 4";
+
+/// Open the daemon's data dir: trusted chain, current format (or a fresh
+/// dir), store lock. A refused dir is left exactly as it was: no chmod, no
+/// lock file, no marker. On success the caller owns the fd and the lock.
+/// `why` is static or allocated in `a`.
+pub fn openDataDir(a: std.mem.Allocator, io: std.Io, path: []const u8, why: *[]const u8) !DataDir {
+    why.* = "cannot open or check the data directory";
+    const fd = try pinTrustedDir(path, 0o700, true, why);
+    errdefer closeFd(fd);
+    _ = try checkDataDir(a, io, fd, why);
+    try setDirMode(fd, 0o700, why);
+    const dir: std.Io.Dir = .{ .handle = fd };
+    var diag: store.fsutil.Diag = .{};
+    var lock = store.fsutil.Lock.acquire(dir, &diag) catch |e| {
+        why.* = try a.dupe(u8, diag.message());
+        return e;
+    };
+    errdefer lock.release();
+    // Again under the lock: another pelican may have changed it since.
+    if (try checkDataDir(a, io, fd, why) == .fresh) {
+        const text = try std.fmt.allocPrint(a, "format = {d}\nwritten_by = pelican {s}\n", .{ data_format, version });
+        store.fsutil.atomicWrite(io, dir, format_file, text) catch |e| {
+            why.* = try std.fmt.allocPrint(a, "cannot write FORMAT: {s}", .{@errorName(e)});
+            return e;
+        };
+    }
+    return .{ .fd = fd, .lock = lock };
+}
+
+/// Read-only. `.fresh`: no FORMAT and nothing that holds daemon state.
+fn checkDataDir(a: std.mem.Allocator, io: std.Io, data_fd: i32, why: *[]const u8) !enum { fresh, current } {
+    const found = readFormat(data_fd) catch {
+        why.* = bad_format_msg;
+        return error.BadFormat;
+    };
+    if (found) |v| {
+        if (v != data_format) {
+            why.* = try std.fmt.allocPrint(a, "unsupported data directory format: expected {d}, found {d}", .{ data_format, v });
+            return error.UnsupportedFormat;
+        }
+        try refuseOffloaded(a, io, data_fd, why);
+        return .current;
+    }
+    const d = try reopenDir(data_fd, ".", why);
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch return unreadable(why)) |e| {
+        if (!try freshEntry(d.handle, e.name)) {
+            why.* = legacy_msg;
+            return error.UnversionedState;
+        }
+    }
+    return .fresh;
+}
+
+/// What may be in a data dir before the daemon's first start: images built
+/// ahead of it, the installer's record and script copy (rootless install.sh
+/// keeps both here) and its temp files, and what an interrupted first start
+/// leaves. Anything else is state this build would take over unread.
+fn freshEntry(data_fd: i32, name: []const u8) !bool {
+    var b: [256]u8 = undefined;
+    const st = try lstatAt(data_fd, try toZ(&b, name)) orelse return true;
+    if (std.mem.eql(u8, name, "images") or std.mem.eql(u8, name, "lost+found")) return linux.S.ISDIR(st.mode);
+    for ([_][]const u8{ ".install-state", "install.sh", store.fsutil.lock_name, format_file ++ ".tmp" }) |ok| {
+        if (std.mem.eql(u8, name, ok)) return linux.S.ISREG(st.mode);
+    }
+    return std.mem.startsWith(u8, name, ".pelican.") and linux.S.ISREG(st.mode);
+}
+
+/// The FORMAT version; null when there is no FORMAT.
+fn readFormat(data_fd: i32) error{BadFormat}!?u32 {
+    const r = openat2(data_fd, format_file, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true }, 0, resolve_strict);
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .NOENT => return null,
+        else => return error.BadFormat,
+    }
+    const fd: i32 = @intCast(r);
+    defer closeFd(fd);
+    const st = fstat(fd) catch return error.BadFormat;
+    if (!linux.S.ISREG(st.mode)) return error.BadFormat;
+    var buf: [format_max + 1]u8 = undefined;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const got = linux.read(fd, buf[n..].ptr, buf.len - n);
+        switch (linux.errno(got)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.BadFormat,
+        }
+        if (got == 0) break;
+        n += got;
+    }
+    if (n > format_max) return error.BadFormat;
+    return parseFormat(buf[0..n]) orelse error.BadFormat;
+}
+
+/// `key = value` lines and `#` comments, exactly one numeric `format`.
+fn parseFormat(text: []const u8) ?u32 {
+    var version_found: ?u32 = null;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse return null;
+        if (!std.mem.eql(u8, std.mem.trim(u8, line[0..eq], " \t"), "format")) continue;
+        if (version_found != null) return null; // two versions: which one? refuse
+        version_found = std.fmt.parseInt(u32, std.mem.trim(u8, line[eq + 1 ..], " \t"), 10) catch return null;
+    }
+    return version_found;
+}
+
+/// An alpha could move a hibernated instance's workspace to remote storage
+/// and leave this marker in its dir. This build cannot fetch it back.
+fn refuseOffloaded(a: std.mem.Allocator, io: std.Io, data_fd: i32, why: *[]const u8) !void {
+    if (try lstatAt(data_fd, "instances") == null) return;
+    const d = try reopenDir(data_fd, "instances", why);
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch return unreadable(why)) |e| {
+        // Dot names are half-created or half-destroyed dirs, never adopted.
+        if (e.name.len == 0 or e.name[0] == '.') continue;
+        var b: [300]u8 = undefined;
+        const dir_st = try lstatAt(d.handle, try toZ(&b, e.name)) orelse continue;
+        if (!linux.S.ISDIR(dir_st.mode)) continue;
+        const marker = std.fmt.bufPrintZ(&b, "{s}/offloaded.json", .{e.name}) catch return unreadable(why);
+        if (try lstatAt(d.handle, marker) != null) {
+            why.* = try std.fmt.allocPrint(a, "instance '{s}' has its workspace in remote storage (instances/{s}/offloaded.json), which this version cannot read", .{ e.name, e.name });
+            return error.Offloaded;
+        }
+    }
+}
+
+fn unreadable(why: *[]const u8) error{IoFailed} {
+    why.* = "cannot list the data directory";
+    return error.IoFailed;
+}
+
+/// A fresh fd of `rel` under `dirfd` to iterate, so the pinned one is not moved.
+fn reopenDir(dirfd: i32, rel: [*:0]const u8, why: *[]const u8) !std.Io.Dir {
+    const r = openat2(dirfd, rel, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, resolve_strict);
+    if (linux.errno(r) != .SUCCESS) return unreadable(why);
+    return .{ .handle = @intCast(r) };
 }
 
 /// Open (creating when `create`) `instances/<id>/workspace` under the
@@ -950,4 +1121,168 @@ test "workspace opens from the data dir fd; a symlinked instance dir is refused"
     try testing.expectError(error.BadPath, openWorkspace(data, "..", true));
     try testing.expectError(error.BadPath, openWorkspace(data, "a/b", true));
     try testing.expectError(error.NotFound, openWorkspace(data, "missing", false));
+}
+
+/// Every entry under `path` with its mode and contents, in name order.
+fn testSnapshot(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var lines: std.ArrayList([]const u8) = .empty;
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |e| {
+        var b: [1024]u8 = undefined;
+        const st = (try lstatAt(dir.handle, try toZ(&b, e.path))).?;
+        const data = if (linux.S.ISREG(st.mode)) try dir.readFileAlloc(io, e.path, a, .limited(1 << 16)) else "";
+        try lines.append(a, try std.fmt.allocPrint(a, "{s} {o} {d} {s}", .{ e.path, st.mode, st.ino, data }));
+    }
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    const self = (try lstatAt(linux.AT.FDCWD, try toZ(try a.alloc(u8, path.len + 1), path))).?;
+    try lines.append(a, try std.fmt.allocPrint(a, ". {o}", .{self.mode}));
+    return std.mem.join(a, "\n", lines.items);
+}
+
+const TestData = struct {
+    a: std.mem.Allocator,
+    path: []const u8,
+    dir: std.Io.Dir,
+
+    /// A new empty data dir, mode 0750 so that a chmod on refusal shows.
+    fn make(a: std.mem.Allocator, root: []const u8, name: []const u8) !TestData {
+        const io = testing.io;
+        const path = try std.fs.path.join(a, &.{ root, name });
+        try std.Io.Dir.cwd().createDirPath(io, path);
+        _ = linux.chmod((try a.dupeZ(u8, path)).ptr, 0o750);
+        return .{ .a = a, .path = path, .dir = try std.Io.Dir.cwd().openDir(io, path, .{}) };
+    }
+    fn file(t: TestData, name: []const u8, data: []const u8) !void {
+        if (std.fs.path.dirname(name)) |d| try t.dir.createDirPath(testing.io, d);
+        try t.dir.writeFile(testing.io, .{ .sub_path = name, .data = data });
+    }
+    fn refused(t: TestData, want: anyerror, msg: []const u8) !void {
+        const before = try testSnapshot(t.a, testing.io, t.path);
+        var why: []const u8 = "";
+        try testing.expectError(want, openDataDir(t.a, testing.io, t.path, &why));
+        try testing.expectEqualStrings(msg, why);
+        try testing.expectEqualStrings(before, try testSnapshot(t.a, testing.io, t.path));
+    }
+    fn opened(t: TestData) !void {
+        var why: []const u8 = "";
+        var d = openDataDir(t.a, testing.io, t.path, &why) catch |e| {
+            std.debug.print("{s}: {s}\n", .{ t.path, why });
+            return e;
+        };
+        d.lock.release();
+        closeFd(d.fd);
+    }
+};
+
+test "FORMAT: a fresh data dir gets format 4; a current one is left alone" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const root = try tmpDir(a, "fmt-fresh");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    // Not there yet.
+    var why: []const u8 = "";
+    const new = try std.fs.path.join(a, &.{ root, "new/data" });
+    var d = try openDataDir(a, io, new, &why);
+    d.lock.release();
+    closeFd(d.fd);
+
+    // What the installer and `image create` leave before the first start.
+    const t = try TestData.make(a, root, "installed");
+    try t.file("images/host/layer/f", "x");
+    try t.file(".install-state", "v 1\n");
+    try t.file("install.sh", "#!/bin/sh\n");
+    try t.file(".pelican.a1b2c3", "");
+    try t.file("store.lock", "1\n");
+    try t.file("FORMAT.tmp", "form");
+    try t.opened();
+    const want = "format = 4\nwritten_by = pelican " ++ version ++ "\n";
+    try testing.expectEqualStrings(want, try t.dir.readFileAlloc(io, "FORMAT", a, .limited(4096)));
+
+    // Format 4 is accepted unchanged, with whatever state it holds.
+    const cur = try TestData.make(a, root, "current");
+    const text = "# c\nformat = 4\nwritten_by = pelican 0.0.1\nlater_key = y\n";
+    try cur.file("FORMAT", text);
+    try cur.file("instances/a/meta.json", "{}");
+    try cur.file("instances/.trash-b/offloaded.json", "{}");
+    try cur.file("journal/MANIFEST", "m");
+    try cur.opened();
+    try testing.expectEqualStrings(text, try cur.dir.readFileAlloc(io, "FORMAT", a, .limited(4096)));
+}
+
+test "FORMAT: other formats, unversioned state and bad markers are refused with nothing changed" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const root = try tmpDir(a, "fmt-refuse");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var n: usize = 0;
+    const next = struct {
+        fn f(al: std.mem.Allocator, r: []const u8, i: *usize) !TestData {
+            i.* += 1;
+            return TestData.make(al, r, try std.fmt.allocPrint(al, "d{d}", .{i.*}));
+        }
+    }.f;
+
+    for ([_]u32{ 0, 3, 5 }) |v| {
+        const t = try next(a, root, &n);
+        try t.file("FORMAT", try std.fmt.allocPrint(a, "format = {d}\n", .{v}));
+        try t.refused(error.UnsupportedFormat, try std.fmt.allocPrint(a, "unsupported data directory format: expected 4, found {d}", .{v}));
+    }
+    for ([_][]const u8{ "instances/a/meta.json", "journal/seg-1.log", "journal.seq", "daemon.starts", "store/x", "migrate-backup/x", "something-else" }) |p| {
+        const t = try next(a, root, &n);
+        try t.file(p, "old");
+        try t.refused(error.UnversionedState, legacy_msg);
+    }
+    // An allowed name of the wrong kind is not allowed.
+    const k = try next(a, root, &n);
+    try k.file("images", "not a dir");
+    try k.refused(error.UnversionedState, legacy_msg);
+
+    for ([_][]const u8{ "", "format = x\n", "format = 4\nformat = 4\n", "junk\n", "written_by = p\n", "format = 4\n" ++ "#" ** 5000 }) |text| {
+        const t = try next(a, root, &n);
+        try t.file("FORMAT", text);
+        try t.refused(error.BadFormat, bad_format_msg);
+    }
+    // Not a regular file: a symlink (even to a good marker) or a directory.
+    const s = try next(a, root, &n);
+    try s.file("real", "format = 4\n");
+    try symlink("real", try std.fs.path.join(a, &.{ s.path, "FORMAT" }));
+    try s.refused(error.BadFormat, bad_format_msg);
+    const dd = try next(a, root, &n);
+    try dd.file("FORMAT/x", "");
+    try dd.refused(error.BadFormat, bad_format_msg);
+
+    const off = try next(a, root, &n);
+    try off.file("FORMAT", "format = 4\n");
+    try off.file("instances/gone/offloaded.json", "{}");
+    try off.refused(error.Offloaded, "instance 'gone' has its workspace in remote storage (instances/gone/offloaded.json), which this version cannot read");
+}
+
+test "FORMAT: a data dir another process holds is error.Locked" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const root = try tmpDir(a, "fmt-lock");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const t = try TestData.make(a, root, "data");
+    var why: []const u8 = "";
+    var held = try openDataDir(a, io, t.path, &why);
+    defer {
+        held.lock.release();
+        closeFd(held.fd);
+    }
+    try testing.expectError(error.Locked, openDataDir(a, io, t.path, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "locked") != null);
 }

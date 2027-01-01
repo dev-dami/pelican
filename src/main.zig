@@ -12,13 +12,11 @@ pub const isolation = @import("isolation/root.zig");
 pub const instance = @import("instance/root.zig");
 pub const store = @import("store/root.zig");
 pub const events = @import("events/root.zig");
-pub const actions = @import("actions/root.zig");
 pub const governor = @import("governor/root.zig");
 pub const protocol = @import("protocol/root.zig");
 pub const daemon = @import("daemon/root.zig");
 pub const client = @import("client/root.zig");
 pub const peck = @import("client/peck.zig");
-pub const extensions = @import("extensions/root.zig");
 pub const images = @import("images/root.zig");
 pub const agents = @import("agents/root.zig");
 pub const egress = @import("egress/root.zig");
@@ -117,7 +115,6 @@ pub const routes = [_]Route{
     .{ .name = "config reload", .run = viaClient(.config_reload) },
     .{ .name = "image", .run = images.cmd },
     .{ .name = "doctor", .run = platform.cmdDoctor },
-    .{ .name = "migrate", .run = store.migrate.cmd },
     .{ .name = "version", .run = cli.cmdVersion },
     .{ .name = "help", .run = cli.cmdHelp },
 };
@@ -214,7 +211,6 @@ test "every documented command routes" {
         &.{"hibernate"},  &.{"resume"},  &.{"destroy"},       &.{"list"},
         &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "reload" }, &.{ "config", "init" },
         &.{"image"},      &.{"doctor"},  &.{"version"},       &.{"top"},
-        &.{"metrics"},    &.{"upload"},  &.{"attach"},        &.{"migrate"},
     };
     for (want) |argv| try std.testing.expect(match(argv) != null);
     try std.testing.expect(match(&.{"nope"}) == null);

@@ -21,7 +21,7 @@ const Modules = modules.Modules;
 pub const default_name = "default";
 /// Sessions per instance at most (each is one small file; `list` reads all).
 pub const max_sessions: usize = 32;
-/// Largest session file `read` takes (d5-migrate checks its output against it).
+/// Largest session file `read` takes.
 pub const max_bytes = 64 * 1024;
 
 /// What a turn needs from a session (dx-harness reads `agent` as the
@@ -138,12 +138,6 @@ fn readAt(m: *Modules, a: std.mem.Allocator, rel: [:0]const u8) ?[]u8 {
         n += rc;
     }
     return buf[0..n];
-}
-
-/// d5-migrate's check of a converted v0.2 agent.json: `read` takes it
-/// whole (not past the cap) and decodes it as session `default`.
-pub fn acceptsMigrated(a: std.mem.Allocator, bytes: []const u8) bool {
-    return bytes.len <= max_bytes and decode(a, default_name, bytes) != null;
 }
 
 /// Session `name` of instance `inst`; null = no such session. `default`

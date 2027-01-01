@@ -1,4 +1,4 @@
-//! protocol: wire format between client, daemon and portable extensions.
+//! protocol: wire format between client and daemon.
 //! JSON lines over the unix socket `<run dir>/pelican.sock`: one JSON object
 //! per line, UTF-8, '\n' terminated. Every message carries `v` (version).
 //! Full description with examples: docs/PROTOCOL.md.
@@ -129,8 +129,8 @@ pub const Method = enum {
 };
 
 /// Features this daemon implements (hello/status `features`; ADR 0002
-/// "protocol negotiation"): dx-limits, dx-env, dx-profiles, dx-lifecycle, dx-sched, dx-net.
-pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "profiles", "lifecycle", "scheduler", "ports", "gc" };
+/// "protocol negotiation"): dx-limits, dx-env, dx-net.
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "ports", "gc" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -442,12 +442,6 @@ pub fn decodeDetailed(arena: std.mem.Allocator, line: []const u8) error{OutOfMem
     return .{ .fail = .{ .id = id, .code = code.bad_request, .message = "message has none of method, result, error, event, chunk" } };
 }
 
-/// True when `text` nests arrays/objects past `max_depth`. For other
-/// readers of untrusted JSON lines (extension host) before they parse.
-pub fn nestedTooDeep(scratch: std.mem.Allocator, text: []const u8) bool {
-    return scanShape(scratch, text).verdict != .ok;
-}
-
 const Shape = struct { verdict: enum { ok, too_deep, invalid, oom } = .ok, id: u64 = 0 };
 
 /// Token walk (never recursion) that stops at the first container past
@@ -619,7 +613,6 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "mcp", .kind = .str_array },
     .{ .method = .spawn, .key = "hooks", .kind = .string },
     .{ .method = .spawn, .key = "settings", .kind = .string },
-    .{ .method = .spawn, .key = "profile", .kind = .string },
     .{ .method = .spawn, .key = "network", .kind = .string },
     .{ .method = .port_forward, .key = "instance", .kind = .string },
     .{ .method = .port_forward, .key = "port", .kind = .uint },
@@ -627,13 +620,10 @@ const param_rules = [_]ParamRule{
     .{ .method = .port_close, .key = "instance", .kind = .string },
     .{ .method = .port_close, .key = "port", .kind = .uint },
     .{ .method = .port_list, .key = "instance", .kind = .string },
-    .{ .method = .spawn, .key = "lifecycle", .kind = .string },
     .{ .method = .turn, .key = "name", .kind = .string },
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },
     .{ .method = .turn, .key = "timeout_s", .kind = .uint },
-    // dx-sched: start within this many ms (scheduler policy "deadline").
-    .{ .method = .turn, .key = "deadline_ms", .kind = .uint },
     .{ .method = .turn, .key = "detach", .kind = .boolean },
     .{ .method = .exec, .key = "argv", .kind = .str_array },
     .{ .method = .read, .key = "path", .kind = .string },
@@ -992,8 +982,6 @@ test "depth check fails closed: scanner out of memory is bad_params, never a par
     const r = try decodeDetailed(fa.allocator(), line);
     try testing.expectEqualStrings(code.bad_params, r.fail.code);
     try testing.expect(fa.has_induced_failure);
-    try testing.expect(nestedTooDeep(fa.allocator(), line));
-    try testing.expect(!nestedTooDeep(ar.allocator(), line));
 }
 
 test "checkParams refuses wrong-type and negative optional fields" {

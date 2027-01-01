@@ -16,7 +16,7 @@ Restart=on-failure
 RestartSec=2s
 # KillMode=mixed: a stop sends SIGTERM to the daemon alone (it hibernates its
 # instances and exits), then SIGKILL to whatever is left in the unit's cgroup
-# tree, so instances and extension grandchildren never outlive the daemon.
+# tree, so instances and their grandchildren never outlive the daemon.
 # After a crash (kill -9) the SIGKILL comes at once. With the default
 # (control-group) every process got SIGTERM and systemd waited for all of
 # them; an instance's pid-namespace init ignores SIGTERM, so each crash cost

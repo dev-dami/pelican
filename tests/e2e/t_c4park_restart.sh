@@ -124,7 +124,7 @@ kill_daemon
 : >"$mk"
 m0="$(mark)"; start_daemon G2 || notok "restart G2"
 if since "$m0" | grep -q 'park: p1: marker from the previous daemon dropped (group not frozen)' && [[ ! -f $mk && "$(freeze_of)" == 0 ]]; then ok "G2: marker without a freeze dropped, not parked"; else notok "G2 marker dropped"; diag "$(since "$m0" | grep -E 'p1' | tail -5)"; fi
-s="$(state_of)"; [[ $s != parked && $s != reclaimed ]] && ok "G2: status not parked ($s)" || notok "G2 status ($s)"
+s="$(state_of)"; [[ $s != parked ]] && ok "G2: status not parked ($s)" || notok "G2 status ($s)"
 
 # ---- G3: killed while parked, restarted with parking off ----
 write_config 1s; P config reload >/dev/null 2>&1

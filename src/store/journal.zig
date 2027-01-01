@@ -131,10 +131,9 @@ pub const Options = struct {
     faults: fsutil.Faults = .{},
     /// Seqs reserved per write of the seq floor file.
     seq_reserve: u32 = 1024,
-    /// d5-migrate: the data dir's store lock, already taken by the caller
-    /// (the daemon takes it before migrating the data dir, so one owner
-    /// holds the dir from the first migration step on). The journal owns
-    /// it from `open` on, and releases it on close or a failed open.
+    /// The data dir's store lock, already taken by the caller (the daemon
+    /// takes it when it checks the data dir's format). The journal owns it
+    /// from `open` on, and releases it on close or a failed open.
     held_lock: ?fsutil.Lock = null,
 };
 

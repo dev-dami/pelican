@@ -233,17 +233,6 @@ check "top --once after the turn: ia sorted first by last turn, tokens shown" ba
 cli="$(P metrics 2>&1)"
 check "pelican metrics prints the same counter" grep -qx 'pelican_turns_total{kind="claude",result="ok"} 1' <<<"$cli" || diag "${cli:0:600}"
 check "endpoint: unknown path 404, POST 405" bash -c 'test "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$1/nope")" = 404 && test "$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:$1/metrics")" = 405' _ "$MPORT"
-# r1: a scrape storm is served from the 1 s cache and rate limited (429),
-# and the daemon keeps answering socket requests meanwhile.
-storm_codes="$work/storm.codes"
-spids=()
-for _ in $(seq 8); do (for _ in $(seq 40); do curl -s -o /dev/null --max-time 10 -w "%{http_code}\n" -H "Authorization: Bearer $TOK" "http://127.0.0.1:$MPORT/metrics"; done >>"$storm_codes") & spids+=($!); done
-t0=$(date +%s%N); P status >/dev/null 2>&1; st_rc=$?; t1=$(date +%s%N)
-wait "${spids[@]}"   # not a bare wait: the daemon and the mock are children too
-n200=$(grep -c '^200$' "$storm_codes"); n429=$(grep -c '^429$' "$storm_codes"); n503=$(grep -c '^503$' "$storm_codes")
-diag "storm: 320 scrapes -> 200: $n200, 429: $n429, 503 (8 slots busy): $n503; pelican status during it: $(( (t1 - t0) / 1000000 )) ms"
-check "endpoint: storm answered (200, 429 or 503 only), some rate limited, status answered meanwhile" bash -c 'test $(( $1 + $2 + $4 )) -eq 320 && test "$2" -gt 0 && test "$3" -eq 0' _ "$n200" "$n429" "$st_rc" "$n503" || diag "$(sort "$storm_codes" | uniq -c)"
-
 # --- a non-owner sees only their own (root: socket_group member) ------------
 if [[ $is_root -eq 1 ]]; then
   ohome="$(mktemp -d "$work/ohome-XXXX")"; chown "$ou:" "$ohome"
