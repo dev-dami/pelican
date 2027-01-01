@@ -800,6 +800,7 @@ for how in TERM KILL; do
   cmdl="$(tr '\0' ' ' <"/proc/$(claude_pid "$inst")/cmdline" 2>/dev/null)"
   check "restart ($how): with --continue and no prompt" bash -c '[[ "$1" == *" --continue "* && "$1" != *" -- "* ]]' _ "$cmdl "
 done
+checknot "restart: no failed turn is recorded for the Claude that was cut off" grep -aq 'its interrupted turn is recorded as failed' "$logf"
 P proc kill "$inst" claude >/dev/null 2>&1
 check "ended on purpose: Claude is gone" poll 30 no_claude
 kill -TERM "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
