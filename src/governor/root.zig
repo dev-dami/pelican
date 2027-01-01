@@ -478,10 +478,6 @@ pub const Plan = struct {
     high_watermark: u128 = 0,
     /// Instances a PSI-only pressure round left alone (park_grace).
     park_grace_skipped: u32 = 0,
-
-    pub fn decisionCount(self: Plan) usize {
-        return self.limits.len + self.admit.len + self.queue.len + self.reject.len + self.evict.len + self.freeze.len;
-    }
 };
 
 /// Instances that can be active at once (§3): (budget - reserve) / avg.

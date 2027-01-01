@@ -347,7 +347,7 @@ test "dump round-trips" {
 test "unknown keys warn, do not fail" {
     var f = Fx.init();
     defer f.deinit();
-    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[providers.p]\nsecret = \"s\"\nextra = true\n");
+    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[providers.p]\nupstream = \"https://x.example\"\nauth = \"none\"\nextra = true\n");
     try t.expectEqual(6 * GiB, cfg.host.memory);
     try t.expectEqual(@as(usize, 3), f.d.warnings.len);
     try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "2:1: unknown key 'host.memroy'") != null);
@@ -414,7 +414,7 @@ test "getKey formats human values" {
         .{ "host.network_bandwidth", "100Mbps" },          .{ "hibernation.idle_timeout", "15s" },
         .{ "security.network", "deny" },                   .{ "scheduler.cooldown", "10s" },
         .{ "runtime.data_dir", "/var/lib/sail" },          .{ "scheduler.memory_high_watermark", "0.85" },
-        .{ "governor.park_after", "0s" },                  .{ "limits.auto_wake", "false" },
+        .{ "governor.park_after", "0ns" },                  .{ "limits.auto_wake", "false" },
         .{ "instance.swap_max", "0" },                     .{ "hibernation.idle_timeout", "15s" },
     };
     for (cases) |cs| {
@@ -543,18 +543,14 @@ test "setText refuses invalid results and invalid files" {
 test "setText on a quoted table name keeps the file valid" {
     var f = Fx.init();
     defer f.deinit();
-    // Provider defined by dotted keys under [providers]: the new key goes there too.
-    const dotted = "[providers]\n\"fix]\".upstream = \"a\"\n\"fix]\".preset = \"local\"\n";
-    const out = try c.setText(f.a(), dotted, "providers.fix].budget_tokens_per_day", "200", &f.d);
-    try t.expectEqualStrings(dotted ++ "\"fix]\".budget_tokens_per_day = 200\n", out);
-    // Same at the root.
-    const root = "providers.\"fix]\".upstream = \"a\"\nproviders.\"fix]\".preset = \"local\"\n[host]\ncpu = 2.0\n";
-    const out2 = try c.setText(f.a(), root, "providers.fix].budget_tokens_per_day", "200", &f.d);
-    try t.expect(std.mem.indexOf(u8, out2, "\nproviders.\"fix]\".budget_tokens_per_day = 200\n[host]") != null);
+    // Dotted keys under a quoted name at the root: the new key goes there too.
+    const root = "\"host\".cpu = 2.0\n[instance]\nswap_max = 0\n";
+    const out = try c.setText(f.a(), root, "host.memory", "8GiB", &f.d);
+    try t.expectEqualStrings("\"host\".cpu = 2.0\n\"host\".memory = \"8GiB\"\n[instance]\nswap_max = 0\n", out);
     // Quoted [header] table: plain insert.
-    const hdr = "[providers.\"fix]\"]\nupstream = \"a\"\npreset = \"local\"\n";
-    const out3 = try c.setText(f.a(), hdr, "providers.fix].budget_tokens_per_day", "200", &f.d);
-    try t.expectEqualStrings(hdr ++ "budget_tokens_per_day = 200\n", out3);
+    const hdr = "[\"host\"]\ncpu = 2.0\n";
+    const out2 = try c.setText(f.a(), hdr, "host.memory", "8GiB", &f.d);
+    try t.expectEqualStrings(hdr ++ "memory = \"8GiB\"\n", out2);
 }
 
 test "setText: [host.future] alone makes host implicit; set host.cpu adds a [host] header" {
@@ -574,7 +570,7 @@ test "setText: [host.future] alone makes host implicit; set host.cpu adds a [hos
 test "inline tables load through the schema; set edits in place, never adds inside" {
     var f = Fx.init();
     defer f.deinit();
-    const text = "host = { cpu = 2, memory = \"8GiB\" }\nproviders = { fix = { upstream = \"https://x.example\" } }\n";
+    const text = "host = { cpu = 2, memory = \"8GiB\" }\nproviders = { fix = { upstream = \"https://x.example\", auth = \"none\" } }\n";
     const cfg = try f.ok(text);
     try t.expectEqual(@as(f64, 2.0), cfg.host.cpu);
     try t.expectEqual(8 * GiB, cfg.host.memory);

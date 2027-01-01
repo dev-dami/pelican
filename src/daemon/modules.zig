@@ -1640,13 +1640,6 @@ pub const Modules = struct {
         return self.procs.contains(name) or self.adopted.contains(name);
     }
 
-    /// Its program runs (launched or re-adopted); the namespace anchor of
-    /// an instance without a program is not one.
-    pub fn programRunning(self: *Modules, name: []const u8) bool {
-        if (self.procs.get(name)) |p| return !p.anchor;
-        return self.adopted.contains(name) and self.hasProgram(name);
-    }
-
     /// dx-env: work that keeps an instance from being idle
     /// besides its program: a turn, a named process (a dev server), or an
     /// exec. The park ladder still freezes such an instance; idle

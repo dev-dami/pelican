@@ -2150,7 +2150,7 @@ test "paramsFromArgs: exec, emit, await, read, list" {
     try testing.expectEqualStrings("c9", protocol.getStr(cc, "checkpoint").?);
     const cs = (try paramsFromArgs(a, .checkpoint, &.{ "web", "before" })).?;
     try testing.expectEqualStrings("web", protocol.getStr(cs, "name").?);
-    try testing.expect(protocol.getStr(cs, "op") == null);
+    try testing.expectEqualStrings("create", protocol.getStr(cs, "op").?);
     const c1 = (try paramsFromArgs(a, .checkpoint, &.{"list"})).?;
     try testing.expectEqualStrings("list", protocol.getStr(c1, "name").?);
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .checkpoint, &.{"create"}));
