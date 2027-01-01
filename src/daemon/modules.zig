@@ -461,12 +461,18 @@ pub const Modules = struct {
         m.st = store.Store.open(gpa, io, paths.data_dir, .{
             .max_instances = m.cfg.runtime.max_instances,
             .host_storage_max = m.cfg.host.storage,
-            .journal = .{ .diag = jd, .held_lock = held },
+            .journal = .{ .diag = jd, .held_lock = held, .dir_fd = m.data_fd },
         }) catch |e| {
             m.say("store {s}: {s} {s}", .{ paths.data_dir, @errorName(e), jd.message() });
             return error.StoreUnavailable;
         };
         errdefer m.st.close();
+        // All of the above went through the pinned fd. Later code also uses
+        // the path, so it must still name that dir.
+        if (!fsx.isDirAt(m.data_fd, paths.data_dir)) {
+            m.say("data dir {s}: replaced while the daemon was starting; refusing to start", .{paths.data_dir});
+            return error.DataDirUnsafe;
+        }
         m.stor = storage.Storage.init(gpa, m.data_fd);
         errdefer m.stor.deinit();
         if (m.stor.mode == .hard) m.say("storage: hard (project quota)", .{}) else m.say("storage: soft (daemon scan + freeze; {s})", .{m.stor.why});

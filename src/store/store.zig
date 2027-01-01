@@ -184,7 +184,7 @@ pub const Store = struct {
         // The journal takes the lock before anything is read or changed.
         var j = try journal.Journal.open(gpa, io, data_dir, opts.journal);
         errdefer j.close();
-        var root = try Dir.cwd().openDir(io, data_dir, .{ .iterate = true });
+        var root = try journal.openDataRoot(io, data_dir, opts.journal);
         errdefer root.close(io);
         for ([_][]const u8{ "instances", "images" }) |sub| root.createDirPath(io, sub) catch |e| {
             if (e == error.NoSpaceLeft or e == error.DiskQuota)
