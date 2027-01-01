@@ -11,10 +11,11 @@
 # a "laptop" (its own HOME, only git and ssh) through a private sshd on
 # 127.0.0.1. Stage D is repo shapes, a peck with a hostile .git, and waking.
 #
-# ENGINE STAND-IN: `pelican peck live` and `pelican peck allow` belong to the
-# Engine team and are not in this tree. A `pelican` shim intercepts exactly
-# those two, records their argv and, for `live`, edits the peck through the
-# real `pelican exec`. Everything else goes to the real binary.
+# In stages B to D a `pelican` shim records the argv of `peck live` and
+# `peck allow`. For `live` it stands in for the screen, editing the peck
+# through the real `pelican exec` as Claude would; `allow` and everything else
+# go to the real binary. Stage B2 runs the real live screen (a real claude
+# against the local mock model), with no shim.
 #
 # Creates: mktemp dirs under /tmp/pelican-peckspath-<pid>, cgroup
 # /sys/fs/cgroup/pelican-test-peckspath-<pid>, and a throwaway sshd under the
@@ -43,7 +44,7 @@ export HOME="$work/home" PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/
 mkdir -p "$HOME" "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"
 chmod 700 "$HOME" "$PELICAN_RUN_DIR"
 is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
-logf="$work/daemon.log" cg="" cg_ours=0 daemon_pid="" sshd_pid=""
+logf="$work/daemon.log" cg="" cg_ours=0 daemon_pid="" sshd_pid="" mock_pid=""
 
 n=0 failed=0
 ok()     { n=$((n+1)); echo "ok $n - $*"; }
@@ -64,7 +65,7 @@ cleanup() {
   for s in "$work"/ctl/*; do
     [[ -S $s ]] && ssh -F /dev/null -o ControlPath="$s" -O exit x >/dev/null 2>&1
   done
-  for p in "$sshd_pid" "$daemon_pid"; do
+  for p in "$sshd_pid" "$daemon_pid" "$mock_pid"; do
     [[ -n $p ]] && kill -0 "$p" 2>/dev/null || continue
     kill -TERM "$p" 2>/dev/null
     for _ in $(seq 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
@@ -96,6 +97,12 @@ set_cfg host.cpu 2
 set_cfg security.uid_range 1900000000:65536
 set_cfg agents.codex /usr/bin/codex
 set_cfg agents.creds.openai_api_key_file "$PELICAN_CONFIG_DIR/openai.key"
+# The model is the local mock: Claude never talks to anything else.
+mock_port=$((20000 + ($$ * 7919) % 20000))
+REQLOG="$work/requests.jsonl" PORT="$mock_port" node "$repo/tests/e2e/a2_agent_mock.js" >"$work/mock.log" 2>&1 </dev/null &
+mock_pid=$!
+set_cfg agents.claude_base_url "http://127.0.0.1:$mock_port"
+set_cfg agents.gateway.allow_http_loopback true
 cp "$cfg" "$work/cfg.before"
 
 printf '%s\n' "$KEY" >"$work/key.in"
@@ -179,15 +186,15 @@ else
   notrun "dash -n: no dash on this host"
 fi
 
-"$PELICAN" peck live z </dev/null >/dev/null 2>&1; rc=$?
-[[ $rc -eq 64 ]] && ok "peck live is still Engine's (the stand-in is needed)" || notok "peck live exists now (exit $rc): replace the Engine stand-in"
+"$PELICAN" peck live z </dev/null >/dev/null 2>"$work/live.err"; rc=$?
+[[ $rc -eq 1 && "$(cat "$work/live.err")" == "pelican peck live: "* ]] && ok "peck live for a peck that does not exist fails plainly" || { notok "peck live without a peck (got $rc)"; diag "$(cat "$work/live.err")"; }
 
 standin="$work/standin"
 mkdir -p "$standin/bin" "$standin/log"
 shim="$standin/bin/pelican"
 cat >"$shim" <<EOF
 #!/bin/sh
-# ENGINE STAND-IN for \`peck live\` and \`peck allow\` only.
+# Records \`peck live\` and \`peck allow\`; stands in for the live screen.
 log="$standin/log"
 printf '%s\n' "\$1 \$2 \$3" >>"\$log/calls"
 if [ "\$1" = peck ] && { [ "\$2" = live ] || [ "\$2" = allow ]; }; then
@@ -197,7 +204,8 @@ if [ "\$1" = peck ] && { [ "\$2" = live ] || [ "\$2" = allow ]; }; then
   if [ "\$verb" = live ] && [ -f "$standin/claude-does" ]; then
     exec "$PELICAN" exec "peck-\$1" -- /bin/sh -c "\$(cat "$standin/claude-does")"
   fi
-  exit 0
+  [ "\$verb" = live ] && exit 0
+  exec "$PELICAN" peck allow "\$@"
 fi
 # A dropped upload (half the bundle arrives), and a lost answer (it all arrives).
 if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/cut-put" ]; then
@@ -438,7 +446,7 @@ journey() {
   [[ $rc -eq 0 && $out == *"$id"* && $out != *"peck-$id"* ]] && ok "$mode: list works outside a repo and names the peck" || { notok "$mode: list"; diag "$out"; }
   C allow example.com >"$work/allow.out" 2>&1; rc=$?
   printf 'allow\0%s\0example.com\0' "$id" >"$work/want.argv"
-  [[ $rc -eq 0 ]] && cmp -s "$work/want.argv" "$standin/log/allow.argv" && ok "$mode: allow forwards this repo's peck and the domain (Engine stand-in)" || { notok "$mode: allow forwarding"; diag "$(cat "$work/allow.out")"; }
+  [[ $rc -eq 0 ]] && cmp -s "$work/want.argv" "$standin/log/allow.argv" && ok "$mode: allow forwards this repo's peck and the domain, and the daemon grants it" || { notok "$mode: allow forwarding"; diag "$(cat "$work/allow.out")"; }
   out="$(C rm 2>&1)"; rc=$?
   [[ $rc -eq 0 && -z $out ]] && ok "$mode: rm is quiet on success" || notok "$mode: rm (got $rc: $out)"
   [[ "$(C list 2>&1)" != *"$id"* ]] && ok "$mode: the removed peck is gone from list" || notok "$mode: the removed peck is still listed"
@@ -748,9 +756,9 @@ guards() {
   cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
   # A peck started while the server shared its network keeps it: refuse it.
   "$PELICAN" config set security.network host >/dev/null 2>&1; "$PELICAN" config reload >/dev/null 2>&1
-  "$PELICAN" spawn peck-hosted --image host --agent claude >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
-  # A running program keeps the old namespace alive.
-  timeout 60 "$PELICAN" proc start peck-hosted keep -- sleep 600 >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
+  # A running program keeps the old namespace alive. It comes with the spawn:
+  # `proc start` into a peck is refused on such a network.
+  timeout 60 "$PELICAN" spawn peck-hosted --image host --agent claude -- sleep 600 >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
   cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
   refused "a peck still on the host network" open hosted
   "$PELICAN" destroy peck-hosted >/dev/null 2>&1
@@ -769,10 +777,12 @@ else
   echo "# stage B2: the public commands (the binary's embedded script)"
   mode=local
   new_repo "$work/embedded"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
-  # No stand-in here: `run` sends the repo and stops at Engine's `peck live`.
+  # No shim here: `run` sends the repo and opens the real Claude. Its stdin is
+  # already at its end, so it detaches and Claude stays in the peck.
   "$PELICAN" run </dev/null >"$work/emb.out" 2>"$work/emb.err"; rc=$?
   id="$(id_of .)"
-  [[ $rc -eq 64 && "$(P 'cat /workspace/a.txt')" == one ]] && ok "pelican run sends the repo, then stops at Engine's missing peck live" || { notok "pelican run (got $rc)"; diag "$(cat "$work/emb.err")"; }
+  [[ $rc -eq 0 && "$(P 'cat /workspace/a.txt')" == one ]] && grep -q 'Detached from Claude' "$work/emb.err" && ok "pelican run sends the repo, opens Claude and detaches" || { notok "pelican run (got $rc)"; diag "$(cat "$work/emb.err")"; }
+  [[ "$("$PELICAN" proc ls "peck-$id" --json 2>&1)" == *'"claude"'* ]] && ok "Claude is still live after the detach" || notok "Claude is not running after the detach"
   P 'echo two >/workspace/a.txt'
   "$PELICAN" diff >"$work/emb.out" 2>&1 && grep -q '^+two$' "$work/emb.out" && ok "pelican diff" || { notok "pelican diff"; diag "$(cat "$work/emb.out")"; }
   "$PELICAN" apply >"$work/emb.out" 2>&1 && [[ "$(cat "$work/emb.out")" == "git switch pelican/$id" ]] && ok "pelican apply" || { notok "pelican apply"; diag "$(cat "$work/emb.out")"; }
