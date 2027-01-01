@@ -389,6 +389,18 @@ save_line() {
 	return 1
 }
 
+# Writes the content of file $2 as file $1, atomically.
+save_text() {
+	mkdir -p -- "${1%/*}" || return 1
+	[ ! -d "$1" ] || return 1
+	new_file=$(mktemp "${1%/*}/.new.XXXXXX") || return 1
+	if cat -- "$2" >"$new_file" && chmod 600 "$new_file" && mv -f -- "$new_file" "$1"; then
+		return 0
+	fi
+	rm -f -- "$new_file"
+	return 1
+}
+
 # Refuses repos a peck cannot hold, once per command. Read-only. Sets format.
 check_repo() {
 	[ -z "$checked" ] || return 0
@@ -550,6 +562,66 @@ is_base() {
 	sent=
 	[ ! -e "$base_file" ] || IFS= read -r sent <"$base_file" || sent=
 	[ "$sent" = "$1" ]
+}
+
+# `rm` deletes the peck on the server first and the records here after, with no
+# lock across the ssh. A `run` that starts meanwhile makes another peck and
+# writes records of its own, so only what this `rm` saw ages out.
+forget_records() {
+	make_tmp
+	: >"$tmp/saw.base" && : >"$tmp/saw.pending" || die 'cannot write a temporary file'
+	lock
+	[ ! -e "$base_file" ] || cat -- "$base_file" >"$tmp/saw.base" || die "cannot read $base_file"
+	[ ! -e "$pending_file" ] || cat -- "$pending_file" >"$tmp/saw.pending" ||
+		die "cannot read $pending_file"
+	unlock
+
+	remote rm "$id" </dev/null || remote_failed $?
+
+	lock
+	forget_locked
+	unlock
+}
+
+# What forget_records keeps once the peck is gone on the server. A pending file
+# that still begins with the lines seen keeps only the lines added after them:
+# those are another peck's copy on its way. The lock is held.
+forget_locked() {
+	added=
+	kept=
+	saw=$(wc -c <"$tmp/saw.pending") || die 'cannot read a temporary file'
+	if [ "$saw" -gt 0 ] && [ -e "$pending_file" ]; then
+		if head -c "$saw" "$pending_file" >"$tmp/pending.head" 2>/dev/null &&
+			cmp -s "$tmp/pending.head" "$tmp/saw.pending"; then
+			kept=yes
+			tail -c "+$((saw + 1))" "$pending_file" >"$tmp/pending.added" ||
+				die "cannot read $pending_file"
+		fi
+	fi
+	if [ -n "$kept" ]; then
+		if [ -s "$tmp/pending.added" ]; then
+			added=yes
+			save_text "$pending_file" "$tmp/pending.added" || die "cannot write $pending_file"
+		else
+			rm -f -- "$pending_file" || die "cannot remove $pending_file"
+		fi
+	elif [ -e "$pending_file" ]; then
+		# Nothing was pending before, or a run wrote it anew: leave it.
+		added=yes
+	fi
+
+	: >"$tmp/now.base" || die 'cannot write a temporary file'
+	[ ! -e "$base_file" ] || cat -- "$base_file" >"$tmp/now.base" || die "cannot read $base_file"
+	if ! cmp -s "$tmp/saw.base" "$tmp/now.base"; then
+		# A newer run settled: its base, trees and applied are its own.
+		return 0
+	fi
+	if [ -s "$tmp/saw.base" ]; then
+		rm -f -- "$base_file" "$trees_file" "$applied_file" || die "cannot remove $base_file"
+	elif [ -z "$added" ]; then
+		# No base before or now, and no copy on its way.
+		rm -f -- "$trees_file" "$applied_file" || die "cannot remove $trees_file"
+	fi
 }
 
 # Sets is_new and peck_base from the one-line answer of `peck open`, or fails.
@@ -902,11 +974,7 @@ main() {
 	list) remote list </dev/null || remote_failed $? ;;
 	rm)
 		repo_id
-		remote rm "$id" </dev/null || remote_failed $?
-		lock
-		rm -f -- "$base_file" "$pending_file" "$trees_file" "$applied_file" ||
-			die "cannot remove $base_file"
-		unlock
+		forget_records
 		;;
 	allow)
 		repo_id
