@@ -65,6 +65,11 @@ CLI arguments (it may be empty). The daemon picks the binary, environment, gatew
 
 - A peck with nothing running in it holds no process: its namespace holder stops about a third of a second after the
   last process ends, also after `resume`. Only reclaimable file cache stays charged to it.
-- A live Claude, or anything still running, keeps its memory until it ends, or the peck is hibernated or removed.
-  Neither idle eviction nor idle hibernation touches it. That stays so until freeze-when-idle lands.
+- A Claude you have detached from is frozen once it has been quiet for 2 seconds: no output, no request to the model,
+  no child process and next to no CPU. It uses no CPU then, and about 40 MB. `pelican run` wakes the same process.
+- After 5 minutes frozen it is ended, and its memory is free. The next `pelican run` continues the conversation. Text
+  typed but not sent is lost.
+- A Claude that still has a program running, such as a dev server or an MCP server, is never frozen.
+- After a server restart, Claude comes back awake and stays so until someone attaches and detaches. One that was frozen
+  stays ended until the next `pelican run`.
 
