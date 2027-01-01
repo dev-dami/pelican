@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # d5-mcp: Claude Code and Codex native features inside Pelican agent
 # instances, against a real daemon and the local mock LLM
 # (tests/e2e/a2_agent_mock.js).
@@ -59,7 +61,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       for _ in $(seq 50); do [[ -s $rl_cg/cgroup.procs ]] || break; sleep 0.1; done
       rmdir "$rl_cg" 2>/dev/null || echo "t_d5mcp: could not remove $rl_cg" >&2
     fi
-    if [[ $rl_created -eq 1 ]]; then pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2; userdel "$rl_user" 2>/dev/null; fi
+    if [[ $rl_created -eq 1 ]]; then kill_uid "$rl_user"; sleep 0.2; userdel "$rl_user" 2>/dev/null; fi
     rm -rf "$rl_work"
   }
   trap rl_cleanup EXIT
@@ -117,7 +119,7 @@ cleanup() {
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null; fi
 }
 trap cleanup EXIT
 

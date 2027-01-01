@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # jf-chaos: recovery after the faults the chaos judge found, against a real
 # root daemon in a test cgroup root (skips when not root).
 #
@@ -68,7 +70,7 @@ dkill9() {
 teardown() {
   dstop
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
-  pkill -KILL -f "$mark" 2>/dev/null || true
+  kill_mark "$mark" "$sb_own"
   if [[ -n "$work" ]]; then
     local m
     while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
@@ -85,7 +87,7 @@ if [[ $(id -u) -eq 0 && -z "${PELICAN_TEST_SANDBOX_USER:-}" ]]; then
   export PELICAN_TEST_SANDBOX_USER="$sb_own"
 fi
 sbconf() { [[ -n "${PELICAN_TEST_SANDBOX_USER:-}" ]] && printf '[security]\nsandbox_user = "%s"\n' "$PELICAN_TEST_SANDBOX_USER" >>"$PELICAN_CONFIG_DIR/pelican.toml"; return 0; }
-finish() { teardown; if [[ -n "$sb_own" ]]; then pkill -KILL -u "$sb_own" 2>/dev/null; sleep 0.2; userdel "$sb_own" 2>/dev/null || echo "t_c8_chaos: could not delete user $sb_own" >&2; fi; }
+finish() { teardown; if [[ -n "$sb_own" ]]; then kill_uid "$sb_own"; sleep 0.2; userdel "$sb_own" 2>/dev/null || echo "t_c8_chaos: could not delete user $sb_own" >&2; fi; }
 trap finish EXIT
 trap 'exit 143' TERM INT
 

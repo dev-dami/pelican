@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # i1: full instance lifecycle against a real daemon, end to end.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh             # as root (full rung)
@@ -44,7 +48,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       rmdir "$rl_cg" 2>/dev/null || echo "t_i1: could not remove $rl_cg" >&2
     fi
     if [[ $rl_created -eq 1 ]]; then
-      pkill -KILL -u "$rl_user" 2>/dev/null || true
+      kill_uid "$rl_user"
       sleep 0.2
       userdel "$rl_user" 2>/dev/null || echo "t_i1: could not delete user $rl_user" >&2
     fi
@@ -138,12 +142,12 @@ cleanup() {
     kill -KILL "$daemon_pid" 2>/dev/null || true
   fi
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
-  pkill -KILL -f "$mark" 2>/dev/null || true
+  kill_mark "$mark"
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(leftover_mounts | sort -r)
   if [[ $own_work -eq 1 ]]; then rm -rf "$work"; fi
   if [[ $sb_created -eq 1 ]]; then
-    pkill -KILL -u "$sb" 2>/dev/null || true
+    kill_uid "$sb"
     sleep 0.2
     userdel "$sb" 2>/dev/null || echo "t_i1: could not delete user $sb" >&2
   fi
@@ -217,7 +221,7 @@ if [[ $is_root -eq 1 ]]; then
   sbu="$(id -u "$sb")" sbg="$(id -g "$sb")"
   core_before="$(cat /proc/sys/kernel/core_pattern)"
   [[ "$(P exec w1 -- id -u 2>&1)" == 0 ]] || { d_ok=0; d_why+=" id-u-inside"; }
-  w1pid="$(pgrep -f -- "$mark" | head -1)"
+  w1pid="$(mark_pids "$mark" | head -1)"
   st="$(cat "/proc/$w1pid/status" 2>/dev/null)"
   grep -Eq "^Uid:[[:space:]]+$sbu[[:space:]]+$sbu[[:space:]]+$sbu[[:space:]]+$sbu\$" <<<"$st" || { d_ok=0; d_why+=" host-uid($(grep ^Uid <<<"$st"))"; }
   grep -Eq "^Gid:[[:space:]]+$sbg[[:space:]]+$sbg[[:space:]]+$sbg[[:space:]]+$sbg\$" <<<"$st" || { d_ok=0; d_why+=" host-gid($(grep ^Gid <<<"$st"))"; }
@@ -372,13 +376,13 @@ start_daemon() {
   done
 }
 k_ok=1 k_why=""
-pgrep -f "$mark" >/dev/null || { k_ok=0; k_why+=" w1-not-running-before"; }
+mark_running "$mark" || { k_ok=0; k_why+=" w1-not-running-before"; }
 kill -KILL "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
 start_daemon
 [[ $up -eq 1 ]] || { k_ok=0; k_why+=" restart"; }
 if grep -q "re-adopted running instance w1" "$logf"; then
   k_mode="re-adopted"
-  pgrep -f "$mark" >/dev/null || { k_ok=0; k_why+=" adopted-but-not-running"; }
+  mark_running "$mark" || { k_ok=0; k_why+=" adopted-but-not-running"; }
   P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active|idle)' || { k_ok=0; k_why+=" adopted-not-listed-running"; }
   out="$(P exec w1 -- true 2>&1)" && { k_ok=0; k_why+=" exec-on-adopted-accepted"; }
   grep -q "re-adopted" <<<"$out" || { k_ok=0; k_why+=" exec-refusal($out)"; }
@@ -387,8 +391,8 @@ if grep -q "re-adopted running instance w1" "$logf"; then
 else
   k_mode="killed"
 fi
-for _ in $(seq 50); do pgrep -f "$mark" >/dev/null || break; sleep 0.1; done
-if pgrep -f "$mark" >/dev/null; then k_ok=0; k_why+=" stranded:$(pgrep -f "$mark" | tr '\n' ,)"; fi
+for _ in $(seq 50); do mark_running "$mark" || break; sleep 0.1; done
+if mark_running "$mark"; then k_ok=0; k_why+=" stranded:$(mark_pids "$mark" | tr '\n' ,)"; fi
 if [[ $is_root -eq 1 ]]; then
   [[ ! -e "$cg/i-w1" ]] || { k_ok=0; k_why+=" cgroup-i-w1-left"; }
 fi
@@ -405,12 +409,12 @@ kill -TERM "$daemon_pid" 2>/dev/null
 for _ in $(seq 100); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$daemon_pid" 2>/dev/null && { l_ok=0; l_why+=" daemon-alive-after-SIGTERM"; }
 wait "$daemon_pid" 2>/dev/null
-pgrep -f "$mark" >/dev/null && { l_ok=0; l_why+=" running-while-hibernated"; }
+mark_running "$mark" && { l_ok=0; l_why+=" running-while-hibernated"; }
 start_daemon
 [[ $up -eq 1 ]] || { l_ok=0; l_why+=" restart"; }
 out="$(P resume w1 2>&1)" || { l_ok=0; l_why+=" resume($out)"; }
 running=0
-for _ in $(seq 50); do if pgrep -f "$mark" >/dev/null; then running=1; break; fi; sleep 0.1; done
+for _ in $(seq 50); do if mark_running "$mark"; then running=1; break; fi; sleep 0.1; done
 [[ $running -eq 1 ]] || { l_ok=0; l_why+=" process-not-relaunched"; }
 P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active)' || { l_ok=0; l_why+=" list-state"; }
 out="$(P exec w1 -- cat note.txt 2>&1)"
@@ -430,7 +434,7 @@ if [[ $is_root -eq 1 ]]; then
   if [[ -d "$cg/i-w1" ]]; then
     bash -c 'echo $$ > "$1/cgroup.procs"; exec -a "$2" sleep 300' _ "$cg/i-w1" "sleep-$mark2" &
     sleep 0.3
-    pgrep -f "sleep-$mark2" >/dev/null || { k2_ok=0; k2_why+=" fake-legacy-not-started"; }
+    mark_running "sleep-$mark2" || { k2_ok=0; k2_why+=" fake-legacy-not-started"; }
   else
     k2_ok=0; k2_why+=" no-cgroup-i-w1"
   fi
@@ -438,9 +442,9 @@ if [[ $is_root -eq 1 ]]; then
   [[ $up -eq 1 ]] || { k2_ok=0; k2_why+=" restart"; }
   grep -q "restart: w1: pid [0-9]* does not run as host uid" "$logf" || { k2_ok=0; k2_why+=" no-reason-logged"; }
   grep -q "re-adopt w1: IdentityMismatch; killing it" "$logf" || { k2_ok=0; k2_why+=" not-killed"; }
-  for _ in $(seq 50); do pgrep -f "sleep-$mark2|$mark" >/dev/null || break; sleep 0.1; done
-  pgrep -f "sleep-$mark2" >/dev/null && { k2_ok=0; k2_why+=" host-root-process-survived"; pkill -KILL -f "sleep-$mark2"; }
-  pgrep -f "$mark" >/dev/null && { k2_ok=0; k2_why+=" w1-survived"; }
+  for _ in $(seq 50); do mark_running "sleep-$mark2|$mark" || break; sleep 0.1; done
+  mark_running "sleep-$mark2" && { k2_ok=0; k2_why+=" host-root-process-survived"; kill_mark "sleep-$mark2"; }
+  mark_running "$mark" && { k2_ok=0; k2_why+=" w1-survived"; }
   P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(evicted|hibernated)' || { k2_ok=0; k2_why+=" w1-not-hibernated"; }
   P resume w1 >/dev/null 2>&1 || { k2_ok=0; k2_why+=" resume"; }
   [[ "$(P exec w1 -- cat note.txt 2>&1)" == keep ]] || { k2_ok=0; k2_why+=" relaunch"; }
@@ -488,11 +492,11 @@ P config reload >/dev/null 2>&1 || { n_ok=0; n_why+=" reload"; }
 P resume w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" resume-before"; }
 P exec w1 -- /bin/sh -c "sleep 120; : ${mark}-orph" >/dev/null 2>&1 &
 n_cli=$!
-for _ in $(seq 50); do pgrep -f "${mark}-orph" >/dev/null && break; sleep 0.1; done
-pgrep -f "${mark}-orph" >/dev/null || { n_ok=0; n_why+=" exec-not-running"; }
+for _ in $(seq 50); do mark_running "${mark}-orph" && break; sleep 0.1; done
+mark_running "${mark}-orph" || { n_ok=0; n_why+=" exec-not-running"; }
 P hibernate w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" hibernate"; }
-for _ in $(seq 30); do pgrep -f "${mark}-orph" >/dev/null || break; sleep 0.1; done
-pgrep -f "${mark}-orph" >/dev/null && { n_ok=0; n_why+=" orphan:$(pgrep -f "${mark}-orph" | tr '\n' ,)"; }
+for _ in $(seq 30); do mark_running "${mark}-orph" || break; sleep 0.1; done
+mark_running "${mark}-orph" && { n_ok=0; n_why+=" orphan:$(mark_pids "${mark}-orph" | tr '\n' ,)"; }
 wait "$n_cli" 2>/dev/null
 P resume w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" resume"; }
 if [[ $n_ok -eq 1 ]]; then ok "exec in w1 is stopped with w1 on hibernate (no orphan)"
@@ -513,7 +517,7 @@ grep -q "old config kept" <<<"$out" || { q_ok=0; q_why+=" no-refusal"; }
 grep -q "line 282" <<<"$out" || { q_ok=0; q_why+=" no-line"; }
 kill -0 "$daemon_pid" 2>/dev/null || { q_ok=0; q_why+=" daemon-died"; }
 P status >/dev/null 2>&1 || { q_ok=0; q_why+=" daemon-unresponsive"; }
-pgrep -f "$mark" >/dev/null || { q_ok=0; q_why+=" w1-not-running"; }
+mark_running "$mark" || { q_ok=0; q_why+=" w1-not-running"; }
 P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active|idle)' || { q_ok=0; q_why+=" w1-list-state"; }
 cp "$work/pelican.toml.good" "$PELICAN_CONFIG_DIR/pelican.toml"
 P config reload >/dev/null 2>&1 || { q_ok=0; q_why+=" reload-good"; }
@@ -550,7 +554,7 @@ if [[ $is_root -eq 1 ]]; then
   # before the trigger, however loaded the host is.
   P await oom1.failed --timeout 25s >"$work/oom.out" 2>&1 &
   aw=$!
-  for _ in $(seq 50); do pgrep -f "await oom1.failed" >/dev/null && break; sleep 0.1; done
+  for _ in $(seq 50); do mark_running "await oom1.failed" && break; sleep 0.1; done
   sleep 1
   out="$(P spawn oom1 --image minimal --memory 48M -- /bin/sh -c 'x=aaaaaaaaaaaaaaaa; while :; do x="$x$x"; done' 2>&1)" || diag "spawn oom1: $out"
   wait "$aw"; arc=$?
@@ -623,7 +627,7 @@ else
 fi
 [[ "$pid" == "$daemon_pid" ]] && ! kill -0 "$daemon_pid" 2>/dev/null && daemon_pid=""
 sleep 0.3
-if pgrep -f "$mark" >/dev/null; then j_ok=0; j_why+=" processes:$(pgrep -f "$mark" | tr '\n' ,)"; fi
+if mark_running "$mark"; then j_ok=0; j_why+=" processes:$(mark_pids "$mark" | tr '\n' ,)"; fi
 if [[ $is_root -eq 1 && -d "$cg" ]]; then
   # The daemon's own runtime/ cgroup outlives it (it cannot rmdir the
   # cgroup it sits in); it must be empty. Instance cgroups must be gone.

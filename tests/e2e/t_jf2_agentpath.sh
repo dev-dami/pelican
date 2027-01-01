@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # jf2-agentpath: the documented agent path under the SHIPPED systemd unit.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_jf2_agentpath.sh      (root, systemd)
@@ -66,7 +68,7 @@ cleanup() {
   for mp in "${mounted[@]}"; do umount -l "$mp" 2>/dev/null; done
   [[ -n $mock_pid ]] && kill "$mock_pid" 2>/dev/null
   [[ -n ${JF2_LOG_COPY:-} && -f $base/daemon.log ]] && cp "$base/daemon.log" "$JF2_LOG_COPY"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null || true; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_jf2_agentpath: could not delete user $sb" >&2; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_jf2_agentpath: could not delete user $sb" >&2; fi
   if [[ $grp_created -eq 1 ]]; then groupdel "$grp" 2>/dev/null || echo "t_jf2_agentpath: could not delete group $grp" >&2; fi
   rm -rf "$base"
 }

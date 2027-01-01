@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # f-reload: `config set` and `config reload` apply host cpu/pids limits to
 # the running daemon's cgroup without a restart, and a setting that cannot
 # take effect live is a non-zero exit that names it.
@@ -197,7 +199,7 @@ cleanup() {
   [[ $O_created -eq 1 ]] && rmtree "$O"
   [[ $D_created -eq 1 ]] && rmtree "$D"
   if [[ $rl_created -eq 1 ]]; then
-    pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2
+    kill_uid "$rl_user"; sleep 0.2
     userdel "$rl_user" 2>/dev/null || echo "# t_freload: could not delete user $rl_user" >&2
   fi
   [[ -n "$rl_work" ]] && rm -rf "$rl_work"

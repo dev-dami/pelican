@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # b3-journal: the journal against a real daemon, on a full disk and under
 # kill -9.
 #
@@ -43,7 +45,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       find "$rl_cg" -depth -type d -exec rmdir {} \; 2>/dev/null || echo "t_b3_journal: could not remove $rl_cg" >&2
     fi
     if [[ $rl_created -eq 1 ]]; then
-      pkill -KILL -u "$rl_user" 2>/dev/null || true
+      kill_uid "$rl_user"
       sleep 0.2
       userdel "$rl_user" 2>/dev/null || echo "t_b3_journal: could not delete user $rl_user" >&2
     fi

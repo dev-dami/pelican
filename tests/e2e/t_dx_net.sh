@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # dx-net (ADR 0002 §6): named networks, forward endpoints, project networks,
 # authenticated port forwarding, isolated unix sockets, deny mode.
 #
@@ -62,12 +64,12 @@ cleanup() {
   stop_daemon
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
   [[ $hcg_ours -eq 1 ]] && kill_cgroup_tree "$hcg"
-  pkill -KILL -f "$mark" 2>/dev/null || true
+  kill_mark "$mark" "$sb"
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
   for u in "$sb:$sb_created" "$ou:$ou_created"; do
-    if [[ ${u#*:} -eq 1 ]]; then pkill -KILL -u "${u%%:*}" 2>/dev/null || true; sleep 0.1; userdel "${u%%:*}" 2>/dev/null || echo "t_dx_net: could not delete user ${u%%:*}" >&2; fi
+    if [[ ${u#*:} -eq 1 ]]; then kill_uid "${u%%:*}"; sleep 0.1; userdel "${u%%:*}" 2>/dev/null || echo "t_dx_net: could not delete user ${u%%:*}" >&2; fi
   done
   [[ $og_created -eq 1 ]] && { groupdel "$og" 2>/dev/null || echo "t_dx_net: could not delete group $og" >&2; }
 }

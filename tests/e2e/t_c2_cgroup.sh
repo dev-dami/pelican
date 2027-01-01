@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # c2 cgroup e2e: builds the cgroup module's test binary and runs it against
 # the real kernel.
 #  1. root: tree under a per-run subtree /sys/fs/cgroup/pelican-test-c2-run.XXXXXX
@@ -69,7 +71,7 @@ echo "ran $got root cases (want $want)"
 [[ "$got" -eq "$want" && "$want" -gt 0 ]] || { echo "FAIL: root cases skipped or missing"; exit 1; }
 left="$(find "$run" -mindepth 1 -type d | head -n 5)"
 [[ -z "$left" ]] || { echo "FAIL: left behind: $left"; exit 1; }
-if pgrep -fa -- "$helper_re"; then echo "FAIL: helper processes survived"; exit 1; fi
+if mark_pids "$helper_re"; then echo "FAIL: helper processes survived"; exit 1; fi
 echo "no cgroups or helpers left"
 
 if ! command -v setpriv >/dev/null || ! command -v systemd-run >/dev/null || ! command -v useradd >/dev/null; then
@@ -95,5 +97,5 @@ echo "== rootless, no delegation"
 out="$(timeout 60 "${as_user[@]}" PELICAN_C2_EXPECT_UNAVAILABLE=1 "$bin" 2>&1)" || { echo "$out" | tail -n 20; exit 1; }
 echo "$out" | grep -E "unavailable:|passed"
 echo "$out" | grep -q "unavailable: " || { echo "FAIL: unavailable test did not run"; exit 1; }
-if pgrep -fa -- "$helper_re"; then echo "FAIL: helper processes survived"; exit 1; fi
+if mark_pids "$helper_re"; then echo "FAIL: helper processes survived"; exit 1; fi
 echo "ok"

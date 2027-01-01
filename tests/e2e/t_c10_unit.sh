@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # c10 unit: the daemon under the SHIPPED systemd unit's properties.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_c10_unit.sh      (root, systemd)
@@ -51,8 +55,8 @@ cleanup() {
     systemctl stop "$u" >/dev/null 2>&1 || true
     systemctl reset-failed "$u" >/dev/null 2>&1 || true
   done
-  pkill -KILL -f "$mark" 2>/dev/null || true
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null || true; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_c10_unit: could not delete user $sb" >&2; fi
+  kill_mark "$mark" "$sb"
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_c10_unit: could not delete user $sb" >&2; fi
   if [[ $grp_created -eq 1 ]]; then groupdel "$grp" 2>/dev/null || echo "t_c10_unit: could not delete group $grp" >&2; fi
   rm -rf "$base"
 }
@@ -143,7 +147,7 @@ else notok "spawn u1 through the unit"; diag "rc=$src: $out"; diag "$(tail -n 10
 
 e_ok=1 e_why=""
 [[ "$(P exec u1 -- id -u 2>&1)" == 0 ]] || { e_ok=0; e_why+=" id-u"; }
-pid="$(pgrep -f -- "$mark" | head -1)"
+pid="$(mark_pids "$mark" | head -1)"
 grep -Eq "^Uid:[[:space:]]+$(id -u "$sb")[[:space:]]" "/proc/$pid/status" 2>/dev/null || { e_ok=0; e_why+=" host-uid($(grep ^Uid "/proc/$pid/status" 2>/dev/null))"; }
 P exec u1 -- sh -c 'echo h > /proc/sysrq-trigger' >/dev/null 2>&1 && { e_ok=0; e_why+=" sysrq-written"; }
 [[ "$(P exec u1 -- sh -c 'echo keep > note && cat note' 2>&1)" == keep ]] || { e_ok=0; e_why+=" workspace-write"; }
@@ -160,7 +164,7 @@ else notok "hibernate + resume u1; failed:$h_why"; diag "$(tail -n 10 "$LOG")"; 
 # Normal stop with a live instance (not destroyed first): the stop must end
 # its processes, and after the next start it is hibernated and resumes.
 stop_unit "$u.service"
-if pgrep -f -- "$mark" >/dev/null; then notok "unit stop left instance processes"; else ok "unit stop leaves no instance process"; fi
+if mark_running "$mark"; then notok "unit stop left instance processes"; else ok "unit stop leaves no instance process"; fi
 start_unit "$u"
 s_ok=1 s_why=""
 wait_up "$u.service" || { s_ok=0; s_why+=" restart"; }
@@ -171,7 +175,7 @@ if [[ $s_ok -eq 1 ]]; then ok "unit stop hibernates a live instance; it resumes 
 else notok "unit stop with a live instance; failed:$s_why"; diag "$(tail -n 10 "$LOG")"; fi
 P destroy u1 >/dev/null 2>&1 || true
 stop_unit "$u.service"
-if pgrep -f -- "$mark" >/dev/null; then notok "second unit stop left instance processes"; else ok "second unit stop leaves no instance process"; fi
+if mark_running "$mark"; then notok "second unit stop left instance processes"; else ok "second unit stop leaves no instance process"; fi
 
 # --- b3-proc: kill -9 of the daemon -> back within seconds, not ~30 s --------
 # Restart/RestartSec as shipped (put back for this case only). A running
@@ -203,7 +207,7 @@ else
   notok "kill -9 case: daemon up"; diag "$(tail -n 20 "$LOG" 2>/dev/null)"
 fi
 stop_unit "$u.service"
-if pgrep -f -- "$mark" >/dev/null; then notok "kill -9 case left instance processes"; else ok "kill -9 case leaves no instance process"; fi
+if mark_running "$mark"; then notok "kill -9 case left instance processes"; else ok "kill -9 case leaves no instance process"; fi
 
 # --- B3: ProtectKernelLogs=yes -> the real step reaches the client -----------
 u="ptunitkl$tag"

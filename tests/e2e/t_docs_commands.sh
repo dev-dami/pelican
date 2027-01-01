@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # docs: the `pelican ...` command lines in the README "Quick start" section
 # and the docs/INSTALL.md "Quick install" section are real commands.
 #
@@ -188,6 +190,6 @@ DPID=
 kill_cg_tree "$CG"
 [[ ! -e "$CG" ]] || fail "cannot remove test cgroup $CG: $(find "$CG" -name cgroup.procs -exec cat {} + 2>/dev/null | tr '\n' ' ')"
 CG_CREATED=0
-! pgrep -f -- "$T" >/dev/null || fail "processes from this run survived: $(pgrep -af -- "$T")"
+! mark_running "$T" || fail "processes from this run survived: $(mark_pids "$T")"
 [[ "$(live_host)" == "$host_before" ]] || fail "live pelican paths changed: before: $host_before after: $(live_host)"
 echo "docs commands: ok"

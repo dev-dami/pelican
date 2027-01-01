@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # a2-image: the built-in `agent` base image (busybox + git + CA certs + ssh/rg,
 # copied from the host with their ELF closure; claude/codex bound at turn time).
 #
@@ -31,7 +33,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       rmdir "$rl_cg" 2>/dev/null || echo "t_a2image: could not remove $rl_cg" >&2
     fi
     if [[ $rl_created -eq 1 ]]; then
-      pkill -KILL -u "$rl_user" 2>/dev/null || true
+      kill_uid "$rl_user"
       sleep 0.2
       userdel "$rl_user" 2>/dev/null || echo "t_a2image: could not delete user $rl_user" >&2
     fi
@@ -99,7 +101,7 @@ cleanup() {
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
   if [[ $sb_created -eq 1 ]]; then
-    pkill -KILL -u "$sb" 2>/dev/null || true; sleep 0.2
+    kill_uid "$sb"; sleep 0.2
     userdel "$sb" 2>/dev/null || echo "t_a2image: could not delete user $sb" >&2
   fi
 }
@@ -275,6 +277,6 @@ s.socket = c.wrap_socket(s.socket, server_side=True); s.serve_forever()" "$2" "$
 else skip "no openssl/python3 for the TLS check"; fi
 
 P destroy ag >/dev/null 2>&1 && ok "destroy" || notok "destroy"
-pgrep -f "$mark" >/dev/null && notok "instance processes left" || ok "no instance processes left"
+mark_running "$mark" && notok "instance processes left" || ok "no instance processes left"
 echo "1..$n"
 [[ $failed -eq 0 ]]

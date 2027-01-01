@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # f-quota: instance.storage_max and host.storage enforced against a real daemon.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_fquota_storage.sh             # as root (full rung; + hard path)
@@ -33,7 +37,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       rmdir "$rl_cg" 2>/dev/null || echo "t_fquota: could not remove $rl_cg" >&2
     fi
     if [[ $rl_created -eq 1 ]]; then
-      pkill -KILL -u "$rl_user" 2>/dev/null || true
+      kill_uid "$rl_user"
       sleep 0.2
       userdel "$rl_user" 2>/dev/null || echo "t_fquota: could not delete user $rl_user" >&2
     fi
@@ -104,14 +108,14 @@ stop_daemon() {
 cleanup() {
   stop_daemon
   for c in "$cg_base"-*; do [[ -d "$c" ]] && kill_cgroup_tree "$c"; done
-  pkill -KILL -f "$mark" 2>/dev/null || true
+  kill_mark "$mark"
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   if [[ -n "$loop_mnt" ]] && mountpoint -q "$loop_mnt"; then umount -l "$loop_mnt" 2>/dev/null || echo "t_fquota: could not unmount $loop_mnt" >&2; fi
   [[ -n "$loop_img" ]] && rm -f "$loop_img"
   if [[ $own_work -eq 1 ]]; then rm -rf "$work"; fi
   if [[ $sb_created -eq 1 ]]; then
-    pkill -KILL -u "$sb" 2>/dev/null || true
+    kill_uid "$sb"
     sleep 0.2
     userdel "$sb" 2>/dev/null || echo "t_fquota: could not delete user $sb" >&2
   fi
@@ -245,7 +249,7 @@ fi
 [[ $arc -eq 0 ]] && ok "stopping its holder frees it: storage_ok" || { notok "storage_ok after hibernate"; diag "$(cat "$work/ok4.out")"; }
 # Hibernate stops every process of the instance: program, exec leaves, all.
 left=""
-for _ in $(seq 20); do left="$(pgrep -f -- "$mark" || true)"; [[ -z "$left" ]] && break; sleep 0.1; done
+for _ in $(seq 20); do left="$(mark_pids "$mark")"; [[ -z "$left" ]] && break; sleep 0.1; done
 cgleft=""
 [[ $is_root -eq 1 ]] && cgleft="$(find "$cg_base-soft" -path '*/i-q1*' -name cgroup.procs -exec cat {} + 2>/dev/null)"
 [[ -z "$left" && -z "$cgleft" ]] && ok "after hibernate the instance has 0 processes (every leaf)" || { notok "processes left after hibernate"; diag "pgrep: $left cgroup: $cgleft"; }
@@ -378,7 +382,7 @@ else
   fi
 fi
 
-left="$(pgrep -f -- "$mark" || true)"
+left="$(mark_pids "$mark")"
 [[ -z "$left" ]] && ok "no instance processes left" || notok "processes left: $left"
 echo "1..$n"
 [[ $failed -eq 0 ]]

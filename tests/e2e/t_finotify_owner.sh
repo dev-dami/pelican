@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # f-inotify: each full-rung instance of a root daemon gets its own host
 # uid/gid from security.uid_range. That uid is the instance root's map
 # target and the owner of its user namespace, so the kernel charges the
@@ -82,7 +84,7 @@ fi
 teardown() {
   dstop
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
-  pkill -KILL -f "$mark" 2>/dev/null || true
+  kill_mark "$mark" "$sb_own"
   if [[ -n "$work" ]]; then
     local m
     while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
@@ -93,7 +95,7 @@ teardown() {
 finish() {
   teardown
   rm -rf "$tools"
-  if [[ -n "$sb_own" ]]; then pkill -KILL -u "$sb_own" 2>/dev/null; sleep 0.2; userdel "$sb_own" 2>/dev/null || echo "t_finotify_owner: could not delete user $sb_own" >&2; fi
+  if [[ -n "$sb_own" ]]; then kill_uid "$sb_own"; sleep 0.2; userdel "$sb_own" 2>/dev/null || echo "t_finotify_owner: could not delete user $sb_own" >&2; fi
 }
 trap finish EXIT
 trap 'exit 143' TERM INT

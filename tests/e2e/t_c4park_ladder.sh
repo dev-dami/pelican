@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # c4-park: the park ladder against a real daemon (ADR 0001 decisions 3-4).
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_c4park_ladder.sh             # as root (full rung)
@@ -37,7 +39,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       while IFS= read -r d; do for _ in $(seq 30); do [[ -s $d/cgroup.procs ]] || break; sleep 0.1; done; rmdir "$d" 2>/dev/null; done < <(find "$rl_cg" -depth -type d)
       [[ -d $rl_cg ]] && echo "t_c4park: could not remove $rl_cg" >&2
     fi
-    if [[ $rl_created -eq 1 ]]; then pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2; userdel "$rl_user" 2>/dev/null || echo "t_c4park: could not delete $rl_user" >&2; fi
+    if [[ $rl_created -eq 1 ]]; then kill_uid "$rl_user"; sleep 0.2; userdel "$rl_user" 2>/dev/null || echo "t_c4park: could not delete $rl_user" >&2; fi
     [[ -n $rl_work ]] && rm -rf "$rl_work"
     [[ -n $rl_home ]] && rm -rf "$rl_home"
   }
@@ -116,7 +118,7 @@ cleanup() {
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
   [[ -n "$fake_dir" ]] && rm -rf "$fake_dir"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_c4park: could not delete $sb" >&2; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_c4park: could not delete $sb" >&2; fi
 }
 trap cleanup EXIT
 
