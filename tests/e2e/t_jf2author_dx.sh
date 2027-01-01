@@ -54,7 +54,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       for _ in $(seq 50); do [[ -s $rl_cg/cgroup.procs ]] || break; sleep 0.1; done
       rmdir "$rl_cg" 2>/dev/null || echo "t_jf2author: could not remove $rl_cg" >&2
     fi
-    if [[ $rl_created -eq 1 ]]; then pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2; userdel "$rl_user" 2>/dev/null; fi
+    if [[ $rl_created -eq 1 ]]; then userdel "$rl_user" 2>/dev/null; fi
     rm -rf "$rl_work"
   }
   trap rl_cleanup EXIT
@@ -111,10 +111,9 @@ cleanup() {
   fi
   [[ -n $mock_pid ]] && kill "$mock_pid" 2>/dev/null
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
-  [[ $is_root -eq 0 ]] && pkill -KILL -f "^($CL|$CX)( |$)" 2>/dev/null
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
+  if [[ $sb_created -eq 1 ]]; then userdel "$sb" 2>/dev/null || echo "t_jf2author: could not delete $sb" >&2; fi
 }
 trap cleanup EXIT
 
