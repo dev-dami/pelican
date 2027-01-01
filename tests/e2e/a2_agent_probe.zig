@@ -1,6 +1,6 @@
 // t_a2_agent_live.sh helper: run one turn with exactly src/agents' argv, env and home
 // files, feed stdout through agents.Parser in 512-byte reads, print one line per event.
-// usage: probe <claude|codex> <bin> <home> <base_url> <prompt> [session]
+// usage: probe <bin> <home> <base_url> <prompt> [session]
 // Built with: zig build-exe --dep agents -Mroot=a2_agent_probe.zig -Magents=src/agents/root.zig
 const std = @import("std");
 const agents = @import("agents");
@@ -22,7 +22,6 @@ const Sink = struct {
             .usage => |u| try self.out.print("EV usage in={d} out={d}\n", .{ u.input_tokens, u.output_tokens }),
             .result => |r| try self.out.print("EV result ok={} {s}\n", .{ r.ok, r.message }),
             .notice => |s| try self.out.print("EV notice {s}\n", .{s}),
-            .progress => |s| try self.out.print("EV progress {s}\n", .{s}),
             .unknown => |s| try self.out.print("EV unknown {d}B\n", .{s.len}),
             .overlong => |n| try self.out.print("EV overlong {d}\n", .{n}),
         }
@@ -36,19 +35,15 @@ pub fn main(init: std.process.Init) !u8 {
     var buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writer(io, &buf);
     const out = &fw.interface;
-    const kind = agents.Kind.parse(args[1]).?;
     const spec: agents.TurnSpec = .{
-        .kind = kind,
-        .prompt = args[5],
-        .session = if (args.len > 6) args[6] else null,
-        .base_url = args[4],
-        // PROBE_SANDBOXED=0 keeps codex's own sandbox (the limits_only case).
-        .sandboxed = !std.mem.eql(u8, init.environ_map.get("PROBE_SANDBOXED") orelse "1", "0"),
+        .prompt = args[4],
+        .session = if (args.len > 5) args[5] else null,
+        .base_url = args[3],
         .max_turns = 4,
         .partial = true,
     };
-    const pl = try agents.plan(a, spec, .{ .bin = args[2], .home = args[3] }, .{ .api_key = "sk-mock-not-real" });
-    const home = try std.Io.Dir.cwd().openDir(io, args[3], .{});
+    const pl = try agents.plan(a, spec, .{ .bin = args[1], .home = args[2] }, .{ .api_key = "sk-mock-not-real" });
+    const home = try std.Io.Dir.cwd().openDir(io, args[2], .{});
     for (pl.files) |f| {
         if (std.fs.path.dirname(f.path)) |d| try home.createDirPath(io, d);
         const fh = try home.createFile(io, f.path, .{});
@@ -67,7 +62,7 @@ pub fn main(init: std.process.Init) !u8 {
         .stdout = .pipe,
         .stderr = .inherit,
     });
-    var p = try agents.Parser.init(init.gpa, agents.protocolOf(kind), agents.default_max_line);
+    var p = try agents.Parser.init(init.gpa, agents.default_max_line);
     defer p.deinit();
     var sink: Sink = .{ .out = out, .gpa = a };
     var rb: [512]u8 = undefined; // small reads: exercise chunk boundaries

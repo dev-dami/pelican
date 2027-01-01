@@ -74,9 +74,9 @@ set +e; "$PELICAN" await nothing --timeout 100ms 2>/dev/null; rc=$?; set -e
 set +e; again="$("$PELICAN" daemon --cgroup-root "$cg" 2>&1)"; rc=$?; set -e
 [[ $rc -ne 0 && "$again" == *"already running"* ]] || fail "second daemon: $again"
 
-# SIGHUP = config reload (logged, daemon stays up).
+# SIGHUP changes nothing (logged, daemon stays up).
 kill -HUP "$root_pid"; sleep 0.3
-grep -q "SIGHUP" "$PELICAN_RUN_DIR/pelican.log" || fail "SIGHUP not handled"
+grep -q "Config changes need a daemon restart" "$PELICAN_RUN_DIR/pelican.log" || fail "SIGHUP not handled"
 "$PELICAN" status >/dev/null || fail "daemon died on SIGHUP"
 
 # SIGTERM = graceful stop, socket and pid file removed.

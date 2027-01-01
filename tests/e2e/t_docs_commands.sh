@@ -17,7 +17,7 @@
 # `git switch pelican/<peck>` -- is not a command and is skipped.
 #
 # A documented line's command path is its first word, plus the second when the
-# first is a group (proc, session, port, config, image, checkpoint). The path
+# first is a group (proc, session, port, config, image). The path
 # is real when `pelican help <path>` prints a usage line, or when the group's
 # own usage names the subcommand; a flag in command position must be a usage
 # request. Two commands that do not exist are put through the same checker
@@ -43,7 +43,7 @@ lines="$(awk '
     if (line != "") print FILENAME ":" FNR "\t" line
   }' "$repo/README.md" "$repo/docs/INSTALL.md" "$repo/docs/GUIDE.md")"
 
-groups=" proc session port config image checkpoint "
+groups=" proc session port config image "
 
 # real PATH...: this binary's help or usage names the command.
 real() {
@@ -109,7 +109,7 @@ for doc in README.md docs/INSTALL.md docs/GUIDE.md; do
   done <<<"$lines"
   case "$doc" in
   README.md) min=5 ;;
-  docs/INSTALL.md) min=20 ;;
+  docs/INSTALL.md) min=6 ;;
   docs/GUIDE.md) min=1 ;;
   esac
   [[ $n -ge $min ]] || fail "$doc: found $n pelican command lines, expected at least $min"

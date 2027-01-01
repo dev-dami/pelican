@@ -289,7 +289,7 @@ pub const Probe = struct {
 
     busybox: ?[]const u8 = null,
     busybox_static: bool = false,
-    /// git, CA certs, ssh, rg, claude, codex (filled by `pelican doctor`,
+    /// git, CA certs, ssh, rg, claude (filled by `pelican doctor`,
     /// which has an Io; null when not probed).
     agent: ?@import("agents.zig").Host = null,
 

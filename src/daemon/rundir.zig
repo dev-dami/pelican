@@ -116,11 +116,16 @@ pub const Bound = struct {
 /// owner), chmod/chowned there, then renamed into place. A stale socket
 /// is replaced; anything else at that name is refused.
 pub fn bindSocket(dirfd: i32, mode: u32, gid: ?u32) Error!Bound {
+    return bindSocketAs(dirfd, sock_name, mode, gid);
+}
+
+/// `bindSocket` under another name, for the daemon's other socket.
+pub fn bindSocketAs(dirfd: i32, name: [:0]const u8, mode: u32, gid: ?u32) Error!Bound {
     var nb: [64]u8 = undefined;
     const sub_name: [*:0]const u8 = (std.fmt.bufPrintZ(&nb, ".bind-{d}", .{linux.getpid()}) catch return error.RunDirFailed).ptr;
 
     // Refuse to replace a non-socket at the final name.
-    if (fsx.lstatAt(dirfd, sock_name) catch return error.RunDirFailed) |st| {
+    if (fsx.lstatAt(dirfd, name) catch return error.RunDirFailed) |st| {
         if (!linux.S.ISSOCK(st.mode)) return error.SocketPathTaken;
     }
 
@@ -130,9 +135,9 @@ pub fn bindSocket(dirfd: i32, mode: u32, gid: ?u32) Error!Bound {
         const m = linux.mkdirat(dirfd, sub_name, 0o700);
         if (linux.errno(m) == .SUCCESS) break;
         if (linux.errno(m) != .EXIST or tries > 0) return error.RunDirFailed;
-        removeSub(dirfd, sub_name);
+        removeSub(dirfd, sub_name, name);
     }
-    defer removeSub(dirfd, sub_name);
+    defer removeSub(dirfd, sub_name, name);
     const sr = linux.openat(dirfd, sub_name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
     if (linux.errno(sr) != .SUCCESS) return error.RunDirFailed;
     const subfd: i32 = @intCast(sr);
@@ -142,7 +147,7 @@ pub fn bindSocket(dirfd: i32, mode: u32, gid: ?u32) Error!Bound {
 
     // Bind through the verified fd: /proc/self/fd/<subfd>/pelican.sock.
     var addr: linux.sockaddr.un = .{ .path = @splat(0) };
-    const p = std.fmt.bufPrint(addr.path[0 .. addr.path.len - 1], "/proc/self/fd/{d}/{s}", .{ subfd, sock_name }) catch return error.BindFailed;
+    const p = std.fmt.bufPrint(addr.path[0 .. addr.path.len - 1], "/proc/self/fd/{d}/{s}", .{ subfd, name }) catch return error.BindFailed;
     _ = p;
     const r = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (linux.errno(r) != .SUCCESS) return error.SocketFailed;
@@ -152,24 +157,24 @@ pub fn bindSocket(dirfd: i32, mode: u32, gid: ?u32) Error!Bound {
     const b = linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
     _ = linux.syscall1(.umask, old);
     if (linux.errno(b) != .SUCCESS) return error.BindFailed;
-    errdefer _ = linux.unlinkat(subfd, sock_name, 0);
-    if (gid) |g| if (linux.errno(linux.fchownat(subfd, sock_name, keep_id, g, linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS) return error.BindFailed;
-    if (linux.errno(linux.fchmodat(subfd, sock_name, mode)) != .SUCCESS) return error.BindFailed;
+    errdefer _ = linux.unlinkat(subfd, name, 0);
+    if (gid) |g| if (linux.errno(linux.fchownat(subfd, name, keep_id, g, linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS) return error.BindFailed;
+    if (linux.errno(linux.fchmodat(subfd, name, mode)) != .SUCCESS) return error.BindFailed;
     if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) return error.ListenFailed;
-    const st = (fsx.lstatAt(subfd, sock_name) catch return error.BindFailed) orelse return error.BindFailed;
+    const st = (fsx.lstatAt(subfd, name) catch return error.BindFailed) orelse return error.BindFailed;
     if (!linux.S.ISSOCK(st.mode)) return error.BindFailed;
 
     // Publish. A socket already there is replaced only if nothing answers
     // on it (a live daemon that lost its lock must not be hijacked); it is
     // unlinked under our flock, then the new one is renamed in with
     // RENAME_NOREPLACE so nothing else that appeared meanwhile is clobbered.
-    if (fsx.lstatAt(dirfd, sock_name) catch return error.RunDirFailed) |old_st| {
+    if (fsx.lstatAt(dirfd, name) catch return error.RunDirFailed) |old_st| {
         if (!linux.S.ISSOCK(old_st.mode)) return error.SocketPathTaken;
-        if (answers(dirfd)) return error.AlreadyRunning;
-        const u = linux.unlinkat(dirfd, sock_name, 0);
+        if (answers(dirfd, name)) return error.AlreadyRunning;
+        const u = linux.unlinkat(dirfd, name, 0);
         if (linux.errno(u) != .SUCCESS and linux.errno(u) != .NOENT) return error.BindFailed;
     }
-    switch (linux.errno(linux.renameat2(subfd, sock_name, dirfd, sock_name, .{ .NOREPLACE = true }))) {
+    switch (linux.errno(linux.renameat2(subfd, name, dirfd, name, .{ .NOREPLACE = true }))) {
         .SUCCESS => {},
         .EXIST => return error.SocketPathTaken,
         else => return error.BindFailed,
@@ -177,10 +182,10 @@ pub fn bindSocket(dirfd: i32, mode: u32, gid: ?u32) Error!Bound {
     return .{ .listen_fd = fd, .socket = Identity.of(st) };
 }
 
-/// True if something accepts connections on `<dir>/pelican.sock`.
-fn answers(dirfd: i32) bool {
+/// True if something accepts connections on `<dir>/<name>`.
+fn answers(dirfd: i32, name: []const u8) bool {
     var addr: linux.sockaddr.un = .{ .path = @splat(0) };
-    _ = std.fmt.bufPrint(addr.path[0 .. addr.path.len - 1], "/proc/self/fd/{d}/{s}", .{ dirfd, sock_name }) catch return false;
+    _ = std.fmt.bufPrint(addr.path[0 .. addr.path.len - 1], "/proc/self/fd/{d}/{s}", .{ dirfd, name }) catch return false;
     const r = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(r) != .SUCCESS) return false;
     const fd: i32 = @intCast(r);
@@ -188,11 +193,11 @@ fn answers(dirfd: i32) bool {
     return linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) == .SUCCESS;
 }
 
-fn removeSub(dirfd: i32, sub_name: [*:0]const u8) void {
+fn removeSub(dirfd: i32, sub_name: [*:0]const u8, name: [*:0]const u8) void {
     const r = linux.openat(dirfd, sub_name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
     if (linux.errno(r) == .SUCCESS) {
         const fd: i32 = @intCast(r);
-        _ = linux.unlinkat(fd, sock_name, 0);
+        _ = linux.unlinkat(fd, name, 0);
         fsx.closeFd(fd);
     }
     _ = linux.unlinkat(dirfd, sub_name, AT_REMOVEDIR);

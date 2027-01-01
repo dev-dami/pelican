@@ -1,6 +1,5 @@
 //! config: pelican.toml schema (ARCHITECTURE.md §2 and §5), loading, and the
-//! `config get` / `config set` / `config init` commands. `config reload` is a
-//! daemon request; the daemon uses `diff` to see which sections changed.
+//! `config get` / `config set` / `config init` commands.
 //! After parsing: sizes are bytes, rates are bits/s, durations are
 //! milliseconds (field names end in `_ms`; the TOML key drops the suffix).
 //! File: root /etc/pelican/pelican.toml, rootless
@@ -12,7 +11,6 @@ const exit = @import("../ctx.zig").exit;
 const platform = @import("../platform/root.zig");
 pub const toml = @import("toml.zig");
 pub const units = @import("units.zig");
-pub const listen = @import("listen.zig");
 /// dx-net: [networks.<name>], [instance.network], [instance.ports], [network].
 pub const net = @import("net.zig");
 pub const edit = @import("edit.zig");
@@ -20,9 +18,6 @@ const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
 const removed = @import("removed.zig");
 const egress_gateway = @import("../egress/gateway.zig");
-const egress_secrets = @import("../egress/secrets.zig");
-const agents_adapter = @import("../agents/adapter.zig");
-const agents_native = @import("../agents/root.zig").native;
 
 const KiB: u64 = 1024;
 const MiB: u64 = 1024 * KiB;
@@ -57,7 +52,6 @@ pub const Instance = struct {
     memory_default: u64 = 1 * GiB,
     memory_min: u64 = 32 * MiB,
     memory_max: u64 = 4 * GiB,
-    memory_elastic: bool = true,
     cpu_weight: u32 = 100,
     storage_max: u64 = 5 * GiB,
     /// Files, dirs and links per instance (workspace + upper): the project
@@ -71,92 +65,12 @@ pub const Instance = struct {
     swap_max: u64 = 0,
 };
 
-/// How the governor sets each instance's memory.max (hard cap).
-pub const HardLimitMode = enum {
-    /// sum(memory.max) may exceed the pool; memory.oom.group makes any OOM
-    /// kill exactly one whole instance, which the governor accounts.
-    overcommit,
-    /// sum(memory.max) <= pool minus a reserve, always: the parent cannot
-    /// OOM, at the cost of idle headroom other agents cannot use.
-    strict,
-};
-
-/// Defaults suit one VPS running about 20 active agents (the default host
-/// share is 6 GiB, 3 CPUs). Agents are bursty, mostly idle or waiting on a
-/// model, and a turn runs from seconds to a few minutes.
-pub const Scheduler = struct {
-    memory_high_watermark: f64 = 0.85,
-    memory_low_watermark: f64 = 0.65,
-    /// Off: a preempted agent loses a turn in progress (work and model
-    /// tokens). With ~20 agents, hibernating idle ones frees room instead.
-    preemption: bool = false,
-    /// Off: preemption (when on) only evicts instances of the requester's
-    /// own uid, so one user cannot stop another user's running work.
-    cross_owner_preemption: bool = false,
-    /// overcommit: 20 agents rarely peak together, so letting one use idle
-    /// headroom beats reserving every cap; a rare OOM kills one instance.
-    hard_limit_mode: HardLimitMode = .overcommit,
-    /// Per instance: no limit decrease within this long of its last change,
-    /// and no pressure/slot eviction within this long of admission (TOML
-    /// "cooldown"). 10 s spans a few governor ticks, damping flapping.
-    cooldown_ms: u64 = 10_000,
-    /// Fraction of the pool the elastic split leaves unallocated (0 <= x
-    /// < 1): 10% of 6 GiB keeps ~600 MiB so an arriving or resuming agent
-    /// fits without forcing other limits down inside their cooldown.
-    lend_reserve: f64 = 0.10,
-    /// While the head request is blocked, smaller later ones may pass it
-    /// until it has waited this long; then capacity is reserved for it
-    /// (TOML "backfill_window"). 60 s is about one short agent turn, so
-    /// small work keeps flowing but the head is not starved.
-    backfill_window_ms: u64 = 60_000,
-    /// A blocked head that has waited this long may preempt (preemption on)
-    /// or is rejected; 0 = never (TOML "head_timeout"). 3 min covers a long
-    /// agent turn finishing and freeing room, before giving up on it.
-    /// Must be 0 or at least backfill_window.
-    head_timeout_ms: u64 = 180_000,
-    /// An instance evicted for pressure may not resume within this long,
-    /// doubling per repeated cycle (TOML "resume_backoff"). 30 s lets the
-    /// pressure ease without parking an agent for long; it stops thrash.
-    resume_backoff_ms: u64 = 30_000,
-    /// Consecutive calm samples after an eviction (pressure and usage back
-    /// under the low marks) that waive the resume backoff. 3 rides out one
-    /// noisy reading without flapping.
-    calm_ticks: u32 = 3,
-};
-
-pub const Compression = enum { none, lz4 };
-
-/// `[gc]` (card c4-gc): disk GC of agent CLI session transcripts. All
-/// values are operator ceilings, read live (a reload applies at the next
-/// run). Only transcripts the CLI would resume from are ever removed, and
-/// only whole (never compressed); a live session's current one never.
-pub const Gc = struct {
-    /// false: no periodic run (`pelican gc` still works).
-    enabled: bool = true,
-    /// Transcripts of no live session older than this go (0 = keep none
-    /// beyond the closed-session rule and the byte cap).
-    transcript_keep_days: u32 = 30,
-    /// Per instance: transcripts together above this lose their oldest
-    /// non-live files first (0 = no cap).
-    transcript_max_bytes_per_instance: u64 = 256 * 1024 * 1024,
-    /// Transcripts of a closed session go after this many days.
-    closed_session_keep_days: u32 = 7,
-    /// How often the periodic run starts (it works through the instances
-    /// a few per governor tick).
-    interval_ms: u64 = 60 * 60_000,
-};
-
 pub const Hibernation = struct {
     enabled: bool = true,
     /// An instance with no CPU or IO activity for this long is hibernated.
     /// 5 min rides out a model call or a slow test run.
     idle_timeout_ms: u64 = 5 * 60_000,
     hibernate_on_await: bool = true,
-    compression: Compression = .lz4,
-    lazy_restore: bool = true,
-    /// Freeze (cgroup freezer) idle instances in memory as a cheap first
-    /// step before a full hibernate. Off until the governor uses it.
-    suspend_enabled: bool = false,
 };
 
 /// deny: no network (own net namespace, loopback only).
@@ -204,140 +118,38 @@ pub const Agents = struct {
     /// Path of the `claude` binary; "" = look it up in the daemon's PATH.
     /// Symlinks are resolved (claude lives at ~/.local/share/claude/versions/<v>).
     claude: []const u8 = "",
-    /// Path of the native `codex` binary; "" = PATH. An npm wrapper
-    /// (codex.js) is resolved to the vendored musl binary next to it.
-    codex: []const u8 = "",
     /// API base URL override (a proxy, or a test mock); "" = the CLI default.
     claude_base_url: []const u8 = "",
-    codex_base_url: []const u8 = "",
     /// Default per-turn timeout; the whole turn's process tree is killed then.
     turn_timeout_ms: u64 = 600_000,
     /// Files holding the API keys, read by the daemon at turn time. Must be
     /// regular files owned by the daemon user, mode 0600 or stricter.
     @"creds.claude_api_key_file": []const u8 = "",
-    @"creds.openai_api_key_file": []const u8 = "",
     /// Claude: an OAuth token (`CLAUDE_CODE_OAUTH_TOKEN` form) instead of an
     /// API key; same file rules. Like the key, it stays in the daemon.
     @"creds.claude_oauth_token_file": []const u8 = "",
-    /// Codex: a ChatGPT login (auth.json). It cannot go through the
-    /// gateway, so it is copied into the agent home: the instance CAN read
-    /// it (status and doctor warn). Off by default; an API key wins.
-    @"creds.codex_auth_json_file": []const u8 = "",
     /// Credential gateway (card a2-creds) upstreams, in base-URL form ("" =
     /// claude_base_url / codex_base_url, else the public API). https only;
     /// http:// only to a loopback host with allow_http_loopback (tests).
     @"gateway.anthropic_upstream": []const u8 = "",
-    @"gateway.openai_upstream": []const u8 = "",
     @"gateway.allow_http_loopback": bool = false,
     /// More API calls the gateway forwards, beyond the built-in list
     /// (Claude Code / codex calls): "METHOD /anthropic/<path>" or
-    /// "METHOD /openai/v1/<path>", matched exactly. Everything else: 403.
+    /// matched exactly. Everything else: 403.
     @"gateway.extra_paths": []const []const u8 = &.{},
     /// Largest request body the gateway buffers to rewrite with its new
-    /// Content-Length (an OpenAI body under max_tokens_per_day, which may
+    /// Content-Length (a body under max_tokens_per_day, which may
     /// get max_output_tokens inserted); larger ones get 413.
     @"gateway.max_request_body": u64 = egress_gateway.default_max_request_body,
     /// Per instance, input + output tokens per UTC day counted at the
     /// gateway; past it requests get 429. 0 = no budget.
     max_tokens_per_day: u64 = 0,
-    /// d5-mcp: a hooks file (JSON, Claude Code hooks schema, which codex
-    /// shares) applied to every agent instance; a spawn's `--hooks` wins.
-    /// Read at turn time: a regular file owned by root or the daemon user,
-    /// not group/other-writable, at most 16 KiB. The hooks run inside the
-    /// instance. "" = none.
-    hooks_file: []const u8 = "",
-};
-
-/// d5-mcp: one `[agents.mcp.<name>]` table, an MCP server every agent
-/// instance gets (a spawn's `--mcp <name>=...` of the same name wins).
-/// `command` (+ `args`, `env` as "KEY=value") runs it inside the instance
-/// over stdio; `url` (+ `headers` as "Name: value") is a remote
-/// streamable-HTTP server reached through the instance's network policy.
-pub const AgentMcp = struct {
-    name: []const u8,
-    command: []const u8 = "",
-    args: []const []const u8 = &.{},
-    env: []const []const u8 = &.{},
-    url: []const u8 = "",
-    headers: []const []const u8 = &.{},
-};
-
-/// `[governor]`: turn admission (card a2-admit, ADR 0001). Only K agent
-/// turns run at once; the rest wait in a fair, bounded queue.
-pub const Governor = struct {
-    /// Turns running at once; 0 = auto: min(pool / m_live, CPUs x T_turn /
-    /// c_turn), learned from finished turns.
-    max_live_turns: u32 = 0,
-    /// Live memory one turn needs (the learner's prior); 0 = per agent
-    /// (claude 128 MiB, codex 40 MiB, from the density spike).
-    turn_memory_estimate: u64 = 0,
-    /// PSI some avg10 (%) of the Pelican cgroup at or above which queued
-    /// turns wait (resume under 3/4 of it); 0 = gate off.
-    cpu_pressure_max: f64 = 40,
-    memory_pressure_max: f64 = 20,
-    /// Turns waiting at once; past it `turn` is refused (limit_reached).
-    max_queued_turns: u32 = 10_000,
-    /// A turn queued this long fails with `timeout` (0 = never).
-    queue_timeout_ms: u64 = 600_000,
-
-    // Park ladder (card c4-park, ADR 0001) for instances with a live
-    // program (a dev server, an interactive session). Per-turn agents have
-    // no process between turns and are never parked mid-turn.
-    /// No CPU or IO activity this long -> parked (cgroup.freeze; thaw in
-    /// ms). 0 = parking off. Must be shorter than hibernation.idle_timeout
-    /// (when hibernation is on), which a parked instance is then exempt from.
-    park_after_ms: u64 = 0,
-    /// Instances never parked: exact names, or a prefix ending in '*'.
-    no_park: []const []const u8 = &.{},
-};
-
-/// `[metrics]` (card c4-top): the optional Prometheus text endpoint.
-pub const Metrics = struct {
-    /// "host:port" (numeric); "" = off. Loopback unless explicitly set
-    /// otherwise (`pelican doctor` warns). Read at daemon start.
-    listen: []const u8 = "",
-    /// Add instance/owner labelled series (one per instance each). On the
-    /// HTTP endpoint only with `token_file` (refused at validation without
-    /// one); `pelican metrics` over the socket shows a caller its own.
-    per_instance: bool = false,
-    /// Absolute path of a file holding the bearer token the endpoint
-    /// requires (0600, owned by the daemon user); "" = no token. Read at
-    /// daemon start.
-    token_file: []const u8 = "",
-    /// false: non-admin callers of `metrics` / `pelican top` get only their
-    /// own instances' totals, not the host-wide ones (other owners'
-    /// instance counts, turn counters, queue waits, pool memory).
-    host_totals_for_owners: bool = true,
-};
-
-/// One `[agents.<name>]` table (card dx-harness, ADR 0002 §2): a harness
-/// adapter. Strings are checked by `problem` (agents/adapter.zig parses
-/// them at turn time). On `claude` / `codex` only `command` is allowed
-/// (it is the v0.2 `agents.claude` / `agents.codex` path).
-pub const AgentAdapter = struct {
-    name: []const u8,
-    command: []const u8 = "",
-    args: []const []const u8 = &.{},
-    resume_args: []const []const u8 = &.{},
-    env: []const []const u8 = &.{},
-    protocol: []const u8 = "pelican-jsonl",
-    session: []const u8 = "per-turn",
-    prompt: []const u8 = "argv",
-    session_id: []const u8 = "event",
-    result: []const u8 = "event",
-    provider: []const u8 = "none",
-    key_env: []const u8 = "",
-    base_url_env: []const u8 = "",
-    home_template: []const u8 = "",
-    max_line: u64 = 256 * 1024,
-    idle_exit_ms: u64 = 600_000,
 };
 
 /// `[limits]` (card dx-limits, ADR 0002 §7): protocol limits as operator
 /// ceilings. Each v0.2 constant is the default of a key here, so the
 /// defaults reproduce v0.2; a client asks per connection in `hello.limits`
-/// and gets `min(asked, ceiling)`. Read live on every request (a reload
-/// applies to new requests; requests in flight keep what they started with).
+/// and gets `min(asked, ceiling)`. Read on every request.
 pub const Limits = struct {
     /// Daemon connections open at once.
     max_connections: u32 = 4096,
@@ -391,106 +203,12 @@ pub const Config = struct {
     host: Host = .{},
     runtime: Runtime = .{},
     instance: Instance = .{},
-    scheduler: Scheduler = .{},
     hibernation: Hibernation = .{},
-    gc: Gc = .{},
     security: Security = .{},
     agents: Agents = .{},
-    governor: Governor = .{},
     limits: Limits = .{},
-    metrics: Metrics = .{},
-    /// `[agents.<name>]` tables (dx-harness), in file order.
-    agent_adapters: []const AgentAdapter = &.{},
-    /// d5-mcp: `[agents.mcp.<name>]` tables (not settable with `config set`).
-    agent_mcp: []const AgentMcp = &.{},
-    /// dx-secrets: `[providers.<name>]` tables, in file order.
-    providers: []const ProviderCfg = &.{},
-    /// dx-secrets: `[secrets.<name>]` tables, in file order.
-    secrets: []const SecretCfg = &.{},
     /// dx-net: network policies, port forwarding, operator caps (net.zig).
     net: net.Net = .{},
-    /// dx-secrets: `[projects.<name>]` tables (who may spawn into a project).
-    projects: []const ProjectCfg = &.{},
-};
-
-/// One `[projects.<name>]` table (dx-secrets r1): the operator-declared
-/// owners who may `spawn --project <name>`. The project is recorded in the
-/// instance's launch record and `project:<name>` grants match only that
-/// recorded field (never a name prefix).
-pub const ProjectCfg = struct {
-    name: []const u8,
-    /// uids ("1000") or user names ("alice", looked up in /etc/passwd).
-    owners: []const []const u8 = &.{},
-};
-
-/// One `[providers.<name>]` table (card dx-secrets, ADR 0002 §8): an API
-/// the credential gateway serves at `/p/<name>/`. Checked by
-/// `providerProblem`; egress/secrets.zig applies the preset and builds the
-/// gateway route at turn time.
-pub const ProviderCfg = struct {
-    name: []const u8,
-    /// openrouter | gemini | glm | local | "" (defaults for the keys below).
-    preset: []const u8 = "",
-    upstream: []const u8 = "",
-    /// bearer | x-api-key | header:<Name> | query:<param> | none.
-    auth: []const u8 = "",
-    /// The `[secrets.<name>]` holding the key (kind = "api-key").
-    secret: []const u8 = "",
-    /// anthropic | openai | openai-chat | any.
-    calls: []const u8 = "",
-    /// More calls: "METHOD /path" after the upstream root, exact.
-    extra_calls: []const []const u8 = &.{},
-    /// Token usage dialect: tokens (input/output or prompt/completion
-    /// tokens in the response) | none.
-    usage: []const u8 = "",
-    /// The request's top-level output-limit field ("" = the preset's;
-    /// "none" = no cap the gateway may rewrite).
-    output_field: []const u8 = "",
-    /// Insert the output field under a budget when the body has none (the
-    /// provider's default is the model's maximum). "" = the preset's.
-    output_insert: []const u8 = "",
-    /// Allowed top-level "model" values (empty = any).
-    models: []const []const u8 = &.{},
-    /// Non-secret request headers, "Name: value".
-    headers: []const []const u8 = &.{},
-    /// Who may use it: * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only).
-    grant: []const []const u8 = &.{"*"},
-    budget_tokens_per_day: u64 = 0,
-    budget_requests_per_day: u64 = 0,
-    project_tokens_per_day: u64 = 0,
-    project_requests_per_day: u64 = 0,
-    instance_tokens_per_day: u64 = 0,
-    instance_requests_per_day: u64 = 0,
-    /// https upstreams: allow one that resolves to a loopback, private or
-    /// link-local address (operator config; refused by default).
-    allow_private: bool = false,
-};
-
-/// One `[secrets.<name>]` table (card dx-secrets): a value the daemon reads
-/// from a file or its own environment and never places inside an instance
-/// (the gateway injects it).
-pub const SecretCfg = struct {
-    name: []const u8,
-    /// api-key (a provider's key) | git-token (git over HTTPS) | header (an API host).
-    kind: []const u8 = "api-key",
-    /// 0600, owned by the daemon user, one line (the v0.2 key file rules).
-    file: []const u8 = "",
-    /// A variable of the daemon's own environment.
-    from_env: []const u8 = "",
-    /// git-token / header: `host[:port]` the secret is sent to.
-    hosts: []const []const u8 = &.{},
-    /// git-token / header: https, or http to a loopback host with
-    /// agents.gateway.allow_http_loopback (tests).
-    scheme: []const u8 = "https",
-    /// header kind: bearer | x-api-key | header:<Name> (default bearer).
-    auth: []const u8 = "",
-    /// git-token: the Basic auth user name.
-    user: []const u8 = "x-access-token",
-    /// git-token / header over https: allow a host resolving to a
-    /// loopback, private or link-local address (refused by default).
-    allow_private: bool = false,
-    /// Who may use it (required): * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only).
-    grant: []const []const u8 = &.{},
 };
 
 /// UntrustedConfig: as root, the config file or a directory on its path is
@@ -696,7 +414,7 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     const sec = key[0..dot];
     const rest = key[dot + 1 ..];
     inline for (std.meta.fields(Config)) |sf| {
-        if (comptime std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "net")) continue;
         if (std.mem.eql(u8, sec, sf.name)) {
             inline for (std.meta.fields(sf.type)) |ff| {
                 if (std.mem.eql(u8, rest, comptime keyName(ff.name))) {
@@ -705,32 +423,6 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
                 }
             }
             return false;
-        }
-    }
-    return false;
-}
-
-fn isBuiltin(name: []const u8) bool {
-    return std.mem.eql(u8, name, "claude") or std.mem.eql(u8, name, "codex");
-}
-
-/// `agents.<name>.<key>` with <name> not a `[agents]` subtable.
-fn adapterKey(path: []const u8) ?struct { name: []const u8, field: []const u8 } {
-    if (!std.mem.startsWith(u8, path, "agents.")) return null;
-    const rest = path["agents.".len..];
-    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
-    const name = rest[0..d];
-    const field = rest[d + 1 ..];
-    if (agents_adapter.reserved(name) or std.mem.indexOfScalar(u8, field, '.') != null) return null;
-    return .{ .name = name, .field = field };
-}
-
-fn adapterField(ad: *AgentAdapter, field: []const u8, visitor: anytype) FieldErr!bool {
-    inline for (std.meta.fields(AgentAdapter)) |ff| {
-        if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-        if (std.mem.eql(u8, field, comptime keyName(ff.name))) {
-            try visitor.visit(ff.type, comptime kindOf(ff.name), &@field(ad.*, ff.name));
-            return true;
         }
     }
     return false;
@@ -787,76 +479,6 @@ pub fn parseDiag(arena: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
     return cfg;
 }
 
-/// `<sec>.<name>.<key>` / `[<sec>.<name>]` for providers and secrets.
-const NamedKey = struct { name: []const u8, field: []const u8 };
-fn namedKey(comptime sec: []const u8, path: []const u8) ?NamedKey {
-    if (!std.mem.startsWith(u8, path, sec ++ ".")) return null;
-    const rest = path[sec.len + 1 ..];
-    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
-    if (d == 0 or std.mem.indexOfScalar(u8, rest[d + 1 ..], '.') != null) return null;
-    return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
-}
-fn namedTable(comptime sec: []const u8, path: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, path, sec ++ ".")) return null;
-    const n = path[sec.len + 1 ..];
-    if (n.len == 0 or std.mem.indexOfScalar(u8, n, '.') != null) return null;
-    return n;
-}
-fn namedField(comptime T: type, item: *T, field: []const u8, v: toml.Value, want: *[]const u8) FieldErr!bool {
-    inline for (std.meta.fields(T)) |ff| {
-        if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-        if (std.mem.eql(u8, field, ff.name)) {
-            want.* = what(ff.type, .plain);
-            @field(item.*, ff.name) = try fromToml(ff.type, .plain, v);
-            return true;
-        }
-    }
-    return false;
-}
-fn namedIndex(comptime T: type, items: []const T, name: []const u8) ?usize {
-    for (items, 0..) |it, i| if (std.mem.eql(u8, it.name, name)) return i;
-    return null;
-}
-
-fn mcpTableName(path: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, path, "agents.mcp.")) return null;
-    const n = path["agents.mcp.".len..];
-    if (n.len == 0 or std.mem.indexOfScalar(u8, n, '.') != null) return null;
-    return n;
-}
-
-const McpEntry = struct { name: []const u8, field: []const u8 };
-
-/// "agents.mcp.<name>.<field>" (field may hold dots: an unknown key).
-fn mcpEntry(path: []const u8) ?McpEntry {
-    if (!std.mem.startsWith(u8, path, "agents.mcp.")) return null;
-    const rest = path["agents.mcp.".len..];
-    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
-    if (d == 0) return null;
-    return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
-}
-
-fn mcpIndex(items: []const AgentMcp, name: []const u8) ?usize {
-    for (items, 0..) |s, i| if (std.mem.eql(u8, s.name, name)) return i;
-    return null;
-}
-
-fn mcpField(s: *AgentMcp, field: []const u8, v: toml.Value, want: *[]const u8) FieldErr!bool {
-    if (std.mem.eql(u8, field, "command") or std.mem.eql(u8, field, "url")) {
-        want.* = "a string";
-        if (v != .string) return error.Bad;
-        if (field[0] == 'c') s.command = v.string else s.url = v.string;
-        return true;
-    }
-    inline for (.{ "args", "env", "headers" }) |f| if (std.mem.eql(u8, field, f)) {
-        want.* = "an array of strings";
-        if (v != .string_array) return error.Bad;
-        @field(s, f) = v.string_array;
-        return true;
-    };
-    return false;
-}
-
 fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     var cfg: Config = .{};
     var warnings: std.ArrayList([]const u8) = .empty;
@@ -866,50 +488,8 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
         return error.InvalidConfig;
     }
 
-    // Harness adapters: one per [agents.<name>] table or agents.<name>.<key>
-    // (not the creds/gateway/mcp subtables).
-    var ads: std.ArrayList(AgentAdapter) = .empty;
-    var ad_by: std.StringHashMapUnmanaged(usize) = .empty;
-    for (doc.entries) |e| if (adapterKey(e.path)) |k| {
-        if (!ad_by.contains(k.name)) {
-            try ad_by.put(arena, k.name, ads.items.len);
-            try ads.append(arena, .{ .name = k.name });
-        }
-    };
-    for (doc.tables) |tb| if (std.mem.startsWith(u8, tb.path, "agents.")) {
-        const n = tb.path["agents.".len..];
-        if (std.mem.indexOfScalar(u8, n, '.') == null and !agents_adapter.reserved(n) and !ad_by.contains(n)) {
-            try ad_by.put(arena, n, ads.items.len);
-            try ads.append(arena, .{ .name = n });
-        }
-    };
-    cfg.agent_adapters = ads.items;
-    // d5-mcp: [agents.mcp.<name>] tables (or dotted keys under them).
-    var mcps: std.ArrayList(AgentMcp) = .empty;
-    for (doc.tables) |tb| if (mcpTableName(tb.path)) |n| {
-        if (mcpIndex(mcps.items, n) == null) try mcps.append(arena, .{ .name = n });
-    };
-    for (doc.entries) |e| if (mcpEntry(e.path)) |me| {
-        if (mcpIndex(mcps.items, me.name) == null) try mcps.append(arena, .{ .name = me.name });
-    };
-    cfg.agent_mcp = mcps.items;
-    // dx-secrets: [providers.<name>] and [secrets.<name>].
-    var provs: std.ArrayList(ProviderCfg) = .empty;
-    var secs: std.ArrayList(SecretCfg) = .empty;
-    var projs: std.ArrayList(ProjectCfg) = .empty;
-    for (doc.tables) |tb| {
-        if (namedTable("projects", tb.path)) |n| if (namedIndex(ProjectCfg, projs.items, n) == null) try projs.append(arena, .{ .name = n });
-        if (namedTable("providers", tb.path)) |n| if (namedIndex(ProviderCfg, provs.items, n) == null) try provs.append(arena, .{ .name = n });
-        if (namedTable("secrets", tb.path)) |n| if (namedIndex(SecretCfg, secs.items, n) == null) try secs.append(arena, .{ .name = n });
-    }
-    for (doc.entries) |e| {
-        if (namedKey("providers", e.path)) |k| if (namedIndex(ProviderCfg, provs.items, k.name) == null) try provs.append(arena, .{ .name = k.name });
-        if (namedKey("secrets", e.path)) |k| if (namedIndex(SecretCfg, secs.items, k.name) == null) try secs.append(arena, .{ .name = k.name });
-        if (namedKey("projects", e.path)) |k| if (namedIndex(ProjectCfg, projs.items, k.name) == null) try projs.append(arena, .{ .name = k.name });
-    }
-    cfg.providers = provs.items;
-    cfg.secrets = secs.items;
-    cfg.projects = projs.items;
+    // `[agents.claude] command` is `agents.claude` in table form.
+    var claude_command: []const u8 = "";
     // dx-net: [networks.<name>] and [instance.network] tables.
     try net.collect(arena, &cfg.net, doc);
     for (doc.entries) |e| {
@@ -929,45 +509,15 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
             };
             continue;
         }
-        if (adapterKey(e.path)) |k| {
-            const ai = ad_by.get(k.name).?;
-            if (isBuiltin(k.name) and !std.mem.eql(u8, k.field, "command")) {
-                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: the built-in adapter [agents.{s}] takes only 'command'; define a new [agents.<name>] table for a custom harness", .{ e.path, k.name }), .warnings = warnings.items };
+        if (std.mem.startsWith(u8, e.path, "agents.claude.")) {
+            if (!std.mem.eql(u8, e.path, "agents.claude.command") or e.value != .string) {
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: [agents.claude] takes only 'command', a string", .{e.path}), .warnings = warnings.items };
                 return error.InvalidConfig;
             }
-            const hit = adapterField(&ads.items[ai], k.field, assign) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Bad => {
-                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
-                    return error.InvalidConfig;
-                },
-            };
-            if (!hit) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
+            claude_command = e.value.string;
             continue;
         }
-        const named: ?FieldErr!bool = if (namedKey("providers", e.path)) |k|
-            namedField(ProviderCfg, &provs.items[namedIndex(ProviderCfg, provs.items, k.name).?], k.field, e.value, &want)
-        else if (namedKey("secrets", e.path)) |k|
-            namedField(SecretCfg, &secs.items[namedIndex(SecretCfg, secs.items, k.name).?], k.field, e.value, &want)
-        else if (namedKey("projects", e.path)) |k|
-            namedField(ProjectCfg, &projs.items[namedIndex(ProjectCfg, projs.items, k.name).?], k.field, e.value, &want)
-        else
-            null;
-        if (named) |res| {
-            const hit = res catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Bad => {
-                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
-                    return error.InvalidConfig;
-                },
-            };
-            if (!hit) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
-            continue;
-        }
-        const res = if (mcpEntry(e.path)) |me|
-            mcpField(&mcps.items[mcpIndex(mcps.items, me.name).?], me.field, e.value, &want)
-        else
-            withField(&cfg, e.path, assign);
+        const res = withField(&cfg, e.path, assign);
         const found = res catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Bad => {
@@ -975,7 +525,7 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
                 return error.InvalidConfig;
             },
         };
-        if (!found) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
+        if (!found and !removed.silent(e.path)) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
         // d5-migrate r2: the deprecated spelling keeps working; the daemon
         // never rewrites the file.
         if (std.mem.eql(u8, e.path, "agents.turn_timeout"))
@@ -983,21 +533,13 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     }
     diag.warnings = warnings.items;
 
-    // [agents.claude] command is the v0.2 `agents.claude` path (and codex).
-    var kept: std.ArrayList(AgentAdapter) = .empty;
-    for (ads.items) |ad| {
-        if (!isBuiltin(ad.name)) {
-            try kept.append(arena, ad);
-            continue;
-        }
-        const legacy = if (std.mem.eql(u8, ad.name, "claude")) &cfg.agents.claude else &cfg.agents.codex;
-        if (legacy.len > 0 and ad.command.len > 0) {
-            diag.msg = try std.fmt.allocPrint(arena, "agents.{s} is set twice: as the path key `agents.{s} = ...` and as [agents.{s}] command; keep one", .{ ad.name, ad.name, ad.name });
+    if (claude_command.len > 0) {
+        if (cfg.agents.claude.len > 0) {
+            diag.msg = "agents.claude is set twice: as the path key `agents.claude = ...` and as [agents.claude] command; keep one";
             return error.InvalidConfig;
         }
-        if (ad.command.len > 0) legacy.* = ad.command;
+        cfg.agents.claude = claude_command;
     }
-    cfg.agent_adapters = kept.items;
 
     return cfg;
 }
@@ -1014,30 +556,6 @@ fn validateAt(arena: std.mem.Allocator, cfg: *const Config, doc: ?toml.Doc, diag
     return error.InvalidConfig;
 }
 
-/// Check cross-field rules. On failure `diag.msg` says what and why.
-/// [governor] no_park entry: an instance name, or a prefix of one with a
-/// single trailing '*'. Nothing else of glob syntax is supported.
-pub fn validNoPark(e: []const u8) bool {
-    if (e.len == 0 or e.len > 64) return false;
-    const body = if (e[e.len - 1] == '*') e[0 .. e.len - 1] else e;
-    for (body) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
-    return body.len > 0 or e.len == 1;
-}
-
-test "no_park syntax: names and one trailing star only" {
-    try std.testing.expect(validNoPark("db"));
-    try std.testing.expect(validNoPark("web-*"));
-    try std.testing.expect(validNoPark("*"));
-    try std.testing.expect(!validNoPark(""));
-    try std.testing.expect(!validNoPark("**"));
-    try std.testing.expect(!validNoPark("*-web"));
-    try std.testing.expect(!validNoPark("we*b"));
-    try std.testing.expect(!validNoPark("web?"));
-    try std.testing.expect(!validNoPark("web[12]"));
-    try std.testing.expect(!validNoPark("Web"));
-    try std.testing.expect(!validNoPark("a" ** 65));
-}
-
 pub fn validate(arena: std.mem.Allocator, cfg: *const Config, diag: *Diag) Error!void {
     return validateAt(arena, cfg, null, diag);
 }
@@ -1048,58 +566,6 @@ fn sz(arena: std.mem.Allocator, v: u64) error{OutOfMemory}![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     units.formatSize(&aw.writer, v) catch return error.OutOfMemory;
     return aw.written();
-}
-
-fn adapterProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Problem {
-    const AA = agents_adapter;
-    const P = struct {
-        n: []const u8,
-        al: std.mem.Allocator,
-        fn mk(p: @This(), comptime k: []const u8, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!?Problem {
-            return .{ .key = try std.fmt.allocPrint(p.al, "agents.{s}." ++ k, .{p.n}), .msg = try std.fmt.allocPrint(p.al, "[agents.{s}] " ++ fmt, .{p.n} ++ args) };
-        }
-    };
-    for (c.agent_adapters, 0..) |ad, i| {
-        const p: P = .{ .n = ad.name, .al = arena };
-        if (!AA.validName(ad.name))
-            return .{ .key = try std.fmt.allocPrint(arena, "agents.{s}", .{ad.name}), .msg = try std.fmt.allocPrint(arena, "[agents.{s}]: an adapter name is [a-z][a-z0-9-]{{0,31}} (creds, gateway and mcp are reserved)", .{ad.name}) };
-        for (c.agent_adapters[0..i]) |o| if (std.mem.eql(u8, o.name, ad.name))
-            return p.mk("command", "is defined twice", .{});
-        if (ad.command.len == 0) return p.mk("command", "needs command (an absolute path, or a program name looked up in the daemon's PATH)", .{});
-        if (std.mem.indexOfScalar(u8, ad.command, 0) != null or (ad.command[0] != '/' and std.mem.indexOfScalar(u8, ad.command, '/') != null))
-            return p.mk("command", "command must be an absolute path or a bare program name, got '{s}'", .{ad.command});
-        const proto = AA.Protocol.parse(ad.protocol) orelse return p.mk("protocol", "protocol must be \"pelican-jsonl\" or \"text\", got '{s}'", .{ad.protocol});
-        if (proto == .claude_stream_json or proto == .codex_jsonl) return p.mk("protocol", "protocol '{s}' is the built-in claude/codex parser; use [agents.claude] / [agents.codex] command for those CLIs, or \"pelican-jsonl\" / \"text\"", .{ad.protocol});
-        const sess = AA.SessionMode.parse(ad.session) orelse return p.mk("session", "session must be \"per-turn\" or \"persistent\", got '{s}'", .{ad.session});
-        const pm = AA.PromptMode.parse(ad.prompt) orelse return p.mk("prompt", "prompt must be \"argv\", \"stdin\" or \"file\", got '{s}'", .{ad.prompt});
-        _ = AA.SessionIdFrom.parse(ad.session_id) orelse return p.mk("session_id", "session_id must be \"event\", \"none\" or \"file:<path relative to the agent home>\", got '{s}'", .{ad.session_id});
-        if (AA.SessionIdFrom.parse(ad.session_id).? == .file) return p.mk("session_id", "session_id = \"file:...\" is not supported yet; use \"event\" (a pelican-jsonl session line) or \"none\"", .{});
-        const res = AA.ResultFrom.parse(ad.result) orelse return p.mk("result", "result must be \"event\" or \"exit-code\", got '{s}'", .{ad.result});
-        if (proto == .text and res != .exit_code) return p.mk("result", "protocol \"text\" has no result event: set result = \"exit-code\"", .{});
-        if (sess == .persistent and proto != .pelican_jsonl) return p.mk("session", "session = \"persistent\" needs protocol = \"pelican-jsonl\" (turns are stdin lines ending at a result event)", .{});
-        if (sess == .persistent and pm != .stdin) return p.mk("prompt", "session = \"persistent\" sends each turn on stdin: set prompt = \"stdin\"", .{});
-        inline for (.{ "args", "resume_args" }) |k| for (@field(ad, k)) |tok| {
-            if (std.mem.indexOfScalar(u8, tok, 0) != null) return p.mk(k, "{s} holds a NUL byte", .{k});
-            if (AA.badPlaceholder(tok, pm)) |bad| return p.mk(k, "{s}: '{s}' is not a placeholder this adapter can fill (known: {{prompt}} with prompt = \"argv\", {{prompt_file}} with prompt = \"file\", {{session}}, {{model}}, {{workspace}}, {{home}}; write {{{{ for a literal brace)", .{ k, bad });
-        };
-        for (ad.env) |kv| {
-            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse 0;
-            if (eq == 0 or std.mem.indexOfScalar(u8, kv, 0) != null or !envName(kv[0..eq]))
-                return p.mk("env", "env entries are \"NAME=value\" (NAME: letters, digits, '_', not starting with a digit), got '{s}'", .{kv});
-        }
-        if (!std.mem.eql(u8, ad.provider, "none")) {
-            const known = !std.mem.eql(u8, ad.provider, "anthropic") and !std.mem.eql(u8, ad.provider, "openai") and for (c.providers) |pv| {
-                if (std.mem.eql(u8, pv.name, ad.provider)) break true;
-            } else false;
-            if (!known) return p.mk("provider", "provider '{s}' is not configured: add a [providers.{s}] table (the built-in anthropic / openai keys serve the claude / codex adapters only), or use \"none\"", .{ ad.provider, ad.provider });
-            if (ad.key_env.len == 0 or ad.base_url_env.len == 0) return p.mk("key_env", "provider = \"{s}\" needs key_env (gets the placeholder token) and base_url_env (gets the gateway URL)", .{ad.provider});
-        }
-        inline for (.{ "key_env", "base_url_env" }) |k| if (@field(ad, k).len > 0 and !envName(@field(ad, k)))
-            return p.mk(k, k ++ " must be an environment variable name", .{});
-        if (ad.home_template.len > 0) return p.mk("home_template", "home_template is not supported yet; leave it out", .{});
-        if (ad.max_line < 1024 or ad.max_line > 16 << 20) return p.mk("max_line", "max_line must be between 1KiB and 16MiB", .{});
-    }
-    return null;
 }
 
 fn envName(s: []const u8) bool {
@@ -1118,7 +584,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     const h = c.host;
     const r = c.runtime;
     const i = c.instance;
-    const s = c.scheduler;
     if (h.memory == 0) return P.mk(arena, "host.memory", "host.memory must be greater than 0", .{});
     if (!std.math.isFinite(h.cpu) or h.cpu <= 0 or h.cpu > 4096)
         return P.mk(arena, "host.cpu", "host.cpu must be a CPU count in (0, 4096], got {d}", .{h.cpu});
@@ -1142,15 +607,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     const floor = @as(u128, i.memory_min) * r.max_active_instances;
     if (floor > h.memory)
         return P.mk(arena, "runtime.max_active_instances", "budget: runtime.max_active_instances ({d}) x instance.memory_min ({s}) exceeds host.memory ({s}); lower one of them or raise host.memory", .{ r.max_active_instances, try sz(arena, i.memory_min), try sz(arena, h.memory) });
-    const lo = s.memory_low_watermark;
-    const hi = s.memory_high_watermark;
-    if (!(lo > 0 and lo < hi and hi < 1))
-        return P.mk(arena, "scheduler.memory_low_watermark", "watermarks must satisfy 0 < scheduler.memory_low_watermark ({d}) < scheduler.memory_high_watermark ({d}) < 1", .{ lo, hi });
-    if (!std.math.isFinite(s.lend_reserve) or s.lend_reserve < 0 or s.lend_reserve >= 1)
-        return P.mk(arena, "scheduler.lend_reserve", "scheduler.lend_reserve must be in [0, 1), got {d}", .{s.lend_reserve});
-    if (s.head_timeout_ms != 0 and s.head_timeout_ms < s.backfill_window_ms)
-        return P.mk(arena, "scheduler.head_timeout", "scheduler.head_timeout ({d} ms) must be 0 (never) or at least scheduler.backfill_window ({d} ms)", .{ s.head_timeout_ms, s.backfill_window_ms });
-    if (s.calm_ticks == 0) return P.mk(arena, "scheduler.calm_ticks", "scheduler.calm_ticks must be at least 1", .{});
     if (!accountName(c.security.sandbox_user))
         return P.mk(arena, "security.sandbox_user", "security.sandbox_user must be a user name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"", .{c.security.sandbox_user});
     if (c.security.uid_range.len > 0) _ = parseIdRange(c.security.uid_range) orelse
@@ -1159,8 +615,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "security.socket_group", "security.socket_group must be a group name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"; leave the key out for no group access", .{g});
     if (c.hibernation.enabled and c.hibernation.idle_timeout_ms == 0)
         return P.mk(arena, "hibernation.idle_timeout", "hibernation.idle_timeout must be greater than 0 when hibernation is enabled", .{});
-    if (c.gc.interval_ms < 1000)
-        return P.mk(arena, "gc.interval", "gc.interval must be at least 1s", .{});
     {
         const l = c.limits;
         if (l.max_connections == 0) return P.mk(arena, "limits.max_connections", "limits.max_connections must be at least 1", .{});
@@ -1176,30 +630,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
             return P.mk(arena, "limits.max_turn_timeout", "need 0 < limits.turn_timeout <= limits.max_turn_timeout", .{});
         if (l.proc_ring < 4 * KiB or l.proc_ring > 16 * MiB) return P.mk(arena, "limits.proc_ring", "limits.proc_ring must be 4KiB..16MiB", .{});
     }
-    const gv = c.governor;
-    if (gv.park_after_ms > 0 and c.hibernation.enabled and gv.park_after_ms >= c.hibernation.idle_timeout_ms)
-        return P.mk(arena, "governor.park_after", "governor.park_after ({d} ms) must be shorter than hibernation.idle_timeout ({d} ms): an idle instance would be hibernated before it is parked", .{ gv.park_after_ms, c.hibernation.idle_timeout_ms });
-    if (gv.no_park.len > 1024) return P.mk(arena, "governor.no_park", "governor.no_park has more than 1024 entries", .{});
-    for (gv.no_park) |e| if (!validNoPark(e))
-        return P.mk(arena, "governor.no_park", "governor.no_park: entries are an instance name (a-z, 0-9, '-'; 1-64 chars) or a name prefix followed by one trailing '*' (\"web-*\"; \"*\" = every instance); no other glob syntax (?, [ ], a '*' elsewhere), got \"{s}\"", .{e});
-    if (try adapterProblem(arena, c)) |p| return p;
-    if (try egress_secrets.problem(arena, c)) |p| return .{ .key = p.key, .msg = p.msg };
-    if (c.metrics.listen.len > 0 and listen.parse(c.metrics.listen) == null)
-        return P.mk(arena, "metrics.listen", "metrics.listen must be \"\" (off) or a numeric host:port such as \"127.0.0.1:9464\" or \"[::1]:9464\", got \"{s}\"", .{c.metrics.listen});
-    if (c.metrics.token_file.len > 0 and c.metrics.token_file[0] != '/')
-        return P.mk(arena, "metrics.token_file", "metrics.token_file must be an absolute path, got '{s}'", .{c.metrics.token_file});
-    if (c.metrics.listen.len > 0 and c.metrics.per_instance and c.metrics.token_file.len == 0)
-        return P.mk(arena, "metrics.per_instance", "metrics.per_instance with metrics.listen exposes every owner's instance names, owners, states and usage over HTTP: set metrics.token_file (a 0600 file holding a bearer token) or turn per_instance off (owners still see their own over `pelican metrics --per-instance`)", .{});
-    const g = c.governor;
-    if (g.max_live_turns > 4096) return P.mk(arena, "governor.max_live_turns", "governor.max_live_turns must be 0 (auto) or 1..4096, got {d}", .{g.max_live_turns});
-    if (g.turn_memory_estimate != 0 and (g.turn_memory_estimate < 4 << 20 or g.turn_memory_estimate > h.memory))
-        return P.mk(arena, "governor.turn_memory_estimate", "governor.turn_memory_estimate must be 0 (per agent) or between 4MiB and host.memory ({s}), got {s}", .{ try sz(arena, h.memory), try sz(arena, g.turn_memory_estimate) });
-    inline for (.{ "cpu_pressure_max", "memory_pressure_max" }) |k| {
-        const v = @field(g, k);
-        if (!std.math.isFinite(v) or v < 0 or v > 100) return P.mk(arena, "governor." ++ k, "governor." ++ k ++ " must be a percentage in [0, 100] (0 = off), got {d}", .{v});
-    }
-    if (g.max_queued_turns == 0 or g.max_queued_turns > 1_000_000)
-        return P.mk(arena, "governor.max_queued_turns", "governor.max_queued_turns must be in 1..1000000, got {d}", .{g.max_queued_turns});
     if (c.security.egress_max_connections == 0 or c.security.egress_max_connections > 65536)
         return P.mk(arena, "security.egress_max_connections", "security.egress_max_connections must be in 1..65536, got {d}", .{c.security.egress_max_connections});
     var bad: []const u8 = "";
@@ -1213,11 +643,11 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "agents.creds.claude_oauth_token_file", "set agents.creds.claude_api_key_file or agents.creds.claude_oauth_token_file, not both", .{});
     // Absolute: the daemon and `pelican doctor` (another cwd) must name
     // the same file.
-    inline for (.{ "creds.claude_api_key_file", "creds.claude_oauth_token_file", "creds.openai_api_key_file", "creds.codex_auth_json_file" }) |k| {
+    inline for (.{ "creds.claude_api_key_file", "creds.claude_oauth_token_file" }) |k| {
         const v = @field(ag, k);
         if (v.len > 0 and v[0] != '/') return P.mk(arena, "agents." ++ k, "agents." ++ k ++ " must be an absolute path, got '{s}'", .{v});
     }
-    inline for (.{ .{ "agents.gateway.anthropic_upstream", ag.@"gateway.anthropic_upstream" }, .{ "agents.gateway.openai_upstream", ag.@"gateway.openai_upstream" } }) |u| {
+    inline for (.{.{ "agents.gateway.anthropic_upstream", ag.@"gateway.anthropic_upstream" }}) |u| {
         if (u[1].len > 0) _ = egress_gateway.parseUpstream(u[1], ag.@"gateway.allow_http_loopback") catch |e| return switch (e) {
             error.PlainHttpRefused => P.mk(arena, u[0], "{s}: http:// is allowed only to a loopback host with agents.gateway.allow_http_loopback = true (tests); use https://", .{u[0]}),
             error.BadUpstream => P.mk(arena, u[0], "{s}: '{s}' is not an https://host[:port][/path] URL", .{ u[0], u[1] }),
@@ -1227,15 +657,7 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "agents.gateway.max_request_body", "agents.gateway.max_request_body must be between 64KiB and 32MiB (the daemon buffers at most 64MiB of request bodies at once)", .{});
     if (ag.@"gateway.extra_paths".len > 64) return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths has more than 64 entries", .{});
     for (ag.@"gateway.extra_paths") |x| if (!egress_gateway.validExtraPath(x))
-        return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths: '{s}' is not \"METHOD /anthropic/<path>\" or \"METHOD /openai/v1/<path>\" (upper-case method, no query, no empty, '.' or '..' segment)", .{x});
-    if (ag.hooks_file.len > 0 and ag.hooks_file[0] != '/')
-        return P.mk(arena, "agents.hooks_file", "agents.hooks_file must be an absolute path, got \"{s}\"", .{ag.hooks_file});
-    if (c.agent_mcp.len > agents_native.max_mcp)
-        return P.mk(arena, "agents.mcp", "at most {d} [agents.mcp.<name>] tables", .{agents_native.max_mcp});
-    for (c.agent_mcp) |mc| {
-        const why = agents_native.checkMcp(.{ .name = mc.name, .command = mc.command, .args = mc.args, .env = mc.env, .url = mc.url, .headers = mc.headers }) orelse continue;
-        return P.mk(arena, try std.fmt.allocPrint(arena, "agents.mcp.{s}.command", .{mc.name}), "[agents.mcp.{s}]: {s}", .{ mc.name, why });
-    }
+        return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths: '{s}' is not \"METHOD /anthropic/<path>\" (upper-case method, no query, no empty, '.' or '..' segment)", .{x});
     return null;
 }
 
@@ -1457,7 +879,7 @@ pub fn setKeyDiag(arena: std.mem.Allocator, cfg: *Config, key: []const u8, value
 /// The effective config as a TOML document.
 pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
     inline for (std.meta.fields(Config), 0..) |sf, si| {
-        if (comptime std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "net")) continue;
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
@@ -1471,82 +893,23 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
             }
         }
     }
-    try writeAdapters(cfg, w);
-    inline for (.{ .{ "providers", ProviderCfg }, .{ "secrets", SecretCfg }, .{ "projects", ProjectCfg } }) |sp| {
-        for (@field(cfg, sp[0])) |item| {
-            try w.writeAll("\n[" ++ sp[0] ++ ".");
-            try writeKeySeg(w, item.name);
-            try w.writeAll("]\n");
-            inline for (std.meta.fields(sp[1])) |ff| {
-                if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-                try w.print("{s} = ", .{ff.name});
-                try writeValue(w, ff.type, .plain, @field(item, ff.name), true);
-                try w.writeByte('\n');
-            }
-        }
-    }
     try net.writeToml(&cfg.net, w);
-    for (cfg.agent_mcp) |s| {
-        try w.writeAll("\n[agents.mcp.");
-        try writeKeySeg(w, s.name);
-        try w.writeAll("]\n");
-        inline for (std.meta.fields(AgentMcp)) |ff| {
-            if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-            const v = @field(s, ff.name);
-            if (v.len > 0) {
-                try w.print("{s} = ", .{ff.name});
-                try writeValue(w, ff.type, .plain, v, true);
-                try w.writeByte('\n');
-            }
-        }
-    }
-}
-
-fn writeAdapters(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    for (cfg.agent_adapters) |ad| {
-        try w.writeAll("\n[agents.");
-        try writeKeySeg(w, ad.name);
-        try w.writeAll("]\n");
-        inline for (std.meta.fields(AgentAdapter)) |ff| {
-            if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-            try w.print("{s} = ", .{comptime keyName(ff.name)});
-            try writeValue(w, ff.type, comptime kindOf(ff.name), @field(ad, ff.name), true);
-            try w.writeByte('\n');
-        }
-    }
-}
-
-fn writeKeySeg(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-    for (s) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return writeString(w, s);
-    }
-    try w.writeAll(s);
 }
 
 // ------------------------------------------------------------ diff
 
-/// Which sections differ between two configs, for live reconcile on reload.
+/// Which sections differ between two configs.
 pub const Changes = struct {
     host: bool = false,
     runtime: bool = false,
     instance: bool = false,
-    scheduler: bool = false,
     hibernation: bool = false,
-    /// Live: read on every run.
-    gc: bool = false,
     security: bool = false,
     agents: bool = false,
-    governor: bool = false,
     /// Live: read per request (server.zig).
     limits: bool = false,
-    metrics: bool = false,
-    agent_adapters: bool = false,
-    agent_mcp: bool = false,
-    providers: bool = false,
-    secrets: bool = false,
     /// dx-net: applies at each instance's next launch.
     net: bool = false,
-    projects: bool = false,
 
     pub fn any(c: Changes) bool {
         inline for (std.meta.fields(Changes)) |f| if (@field(c, f.name)) return true;
@@ -1617,9 +980,7 @@ pub const default_template =
     \\#   So "512M" = "512MiB" = 536870912 bytes, but "512MB" = 512000000 bytes.
     \\# Rates: bps, Kbps, Mbps, Gbps.
     \\# Change values with `pelican config set key=value [key=value ...]`: it checks the
-    \\# whole result, writes the file, and reloads the daemon (--no-reload to skip).
-    \\# After editing by hand run `pelican config reload`. Both say which settings did not
-    \\# take effect live and why (some need a daemon restart); `pelican status` shows them.
+    \\# whole result and writes the file. Config changes need a daemon restart.
     \\
     \\[host]
     \\# The share of this machine Pelican may use. It never assumes it owns the host.
@@ -1641,41 +1002,16 @@ pub const default_template =
     \\memory_default = "1GiB"
     \\memory_min = "32MiB"
     \\memory_max = "4GiB"
-    \\memory_elastic = true
     \\cpu_weight = 100           # cgroup cpu.weight, 1..10000
     \\storage_max = "5GiB"        # workspace+upper per instance: prjquota if the data fs has it, else scan + freeze
     \\inodes_max = 1000000       # files+dirs per instance under the same quota; 0 = no limit
     \\pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
     \\swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
     \\
-    \\[scheduler]
-    \\memory_high_watermark = 0.85   # need 0 < low < high < 1
-    \\memory_low_watermark = 0.65
-    \\# Defaults below suit one VPS with about 20 active agents.
-    \\preemption = false         # true lets a starved request stop running work
-    \\cross_owner_preemption = false   # true lets preemption stop another user's instance
-    \\hard_limit_mode = "overcommit"  # or "strict": sum of hard caps always fits the host
-    \\cooldown = "10s"           # no limit cut / eviction this soon after a change
-    \\lend_reserve = 0.1         # share of memory never lent out, 0 <= x < 1
-    \\backfill_window = "1m"     # small requests may pass a blocked one this long
-    \\head_timeout = "3m"        # then a blocked request preempts or fails; "0s" = never
-    \\resume_backoff = "30s"     # an evicted instance waits this long to resume (doubles)
-    \\calm_ticks = 3             # calm samples that waive the resume backoff
-    \\
     \\[hibernation]
     \\enabled = true
     \\idle_timeout = "5m"         # no CPU or IO activity this long -> hibernate
     \\hibernate_on_await = true
-    \\compression = "lz4"        # "lz4" or "none"
-    \\lazy_restore = true
-    \\suspend_enabled = false    # freeze idle instances in memory before hibernating
-    \\
-    \\[gc]
-    \\enabled = true                       # periodic disk GC of agent session transcripts (pelican gc runs it now)
-    \\transcript_keep_days = 30            # transcripts of no live session older than this are deleted
-    \\transcript_max_bytes_per_instance = "256MiB"   # over this, the oldest non-live transcripts go first
-    \\closed_session_keep_days = 7         # transcripts of a closed session are deleted after this many days
-    \\interval = "1h"                      # how often the periodic run starts
     \\
     \\[security]
     \\network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
@@ -1692,52 +1028,19 @@ pub const default_template =
     \\#                            # (default: only root and the daemon's own user)
     \\
     \\[agents]
-    \\# Claude Code / Codex as per-turn agents (`pelican spawn <n> --agent claude`, `pelican turn`).
+    \\# Claude Code as a per-turn agent (`pelican spawn <n> --agent claude`, `pelican turn`).
     \\claude = ""                # claude binary; "" = found in the daemon's PATH (symlinks resolved)
-    \\codex = ""                 # native codex binary; "" = PATH (an npm wrapper is resolved)
     \\claude_base_url = ""       # API base URL override (trusted: the API key is sent there)
-    \\codex_base_url = ""
     \\# API keys: files owned by the daemon user, mode 0600, read at each turn.
     \\creds.claude_api_key_file = ""
-    \\creds.openai_api_key_file = ""
     \\creds.claude_oauth_token_file = ""   # instead of the API key (CLAUDE_CODE_OAUTH_TOKEN form)
-    \\creds.codex_auth_json_file = ""      # ChatGPT login: the instance CAN read it (no gateway); off by default
     \\# Credential gateway: the keys above never enter an instance. Each turn's CLI gets a
     \\# per-instance placeholder token and talks to 127.0.0.1:3129 in its own netns; the
     \\# daemon swaps in the real key and forwards over TLS to these upstreams.
     \\gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
-    \\gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
     \\gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
-    \\gateway.max_request_body = "8MiB"    # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
+    \\gateway.max_request_body = "8MiB"    # a body under max_tokens_per_day is buffered whole; larger: 413
     \\max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
-    \\hooks_file = ""                    # Claude Code hooks JSON for every agent instance (codex reads the same schema)
-    \\# MCP servers every agent instance gets (a spawn's --mcp <name>=... wins). Example:
-    \\# [agents.mcp.docs]
-    \\# command = "python3"                # stdio: runs inside the instance, cwd = the workspace
-    \\# args = ["tools/mcp_docs.py"]
-    \\# env = ["DOCS_DIR=/workspace/docs"]
-    \\# [agents.mcp.github]
-    \\# url = "https://api.githubcopilot.com/mcp/"   # remote: needs network = "allow" + egress_allow
-    \\# headers = ["Authorization: Bearer <token>"]
-    \\
-    \\[governor]
-    \\# Agent turn admission: only K turns run at once, the rest queue (fair across instances).
-    \\max_live_turns = 0         # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn), learned
-    \\turn_memory_estimate = "0"  # per-turn memory; "0" = per agent (claude 160MiB, codex 72MiB)
-    \\cpu_pressure_max = 40.0    # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
-    \\memory_pressure_max = 20.0 # memory.pressure full avg10 (%) that holds the queue; 0 = off
-    \\max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
-    \\queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
-    \\# Park ladder for instances with a live program (dev server, interactive session).
-    \\park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
-    \\no_park = []               # instances never parked: names, or "prefix*"
-    \\
-    \\[metrics]
-    \\# Prometheus text endpoint (GET /metrics): keep it on loopback. Read at daemon start.
-    \\listen = ""                # "" = off; e.g. "127.0.0.1:9464"
-    \\token_file = ""            # absolute path, 0600 file with a bearer token; "" = no auth
-    \\per_instance = false       # instance/owner series; over HTTP only with token_file
-    \\host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
     \\
     \\[limits]
     \\# Protocol limits are operator ceilings: a client asks per connection (hello.limits)
@@ -1747,7 +1050,7 @@ pub const default_template =
     \\idle_connection = "1m"     # a silent connection with nothing streaming is closed
     \\max_prompt = "124KiB"       # inline turn prompt (one argv element); larger ones by upload
     \\max_prompt_upload = "8MiB"  # a prompt sent by upload (given to the agent on stdin)
-    \\max_queued_prompts = "64MiB"   # prompt bytes held for queued turns and prompt uploads
+    \\max_queued_prompts = "64MiB"   # prompt bytes held by prompt uploads
     \\max_raw_write = "16MiB"     # one-shot `write`; larger files by streaming upload
     \\max_upload = "4GiB"         # one streamed upload (upload.begin size)
     \\max_uploads = 8            # uploads open at once per connection
@@ -1758,51 +1061,6 @@ pub const default_template =
     \\proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
     \\max_durable_procs = 32     # durable processes (exec --detach) per instance
     \\auto_wake = false          # true: a turn or exec on a hibernated instance resumes it first
-    \\
-    \\# Harness adapters: any executable as an agent (`pelican spawn <n> --agent <name>`).
-    \\# claude and codex are built in; [agents.claude] command = "..." is the same as
-    \\# agents.claude = "..." above (keep one). Example:
-    \\# [agents.aider]
-    \\# command = "/opt/aider/bin/aider"   # absolute, or a name in the daemon's PATH
-    \\# args = ["--yes-always", "--message-file", "{prompt_file}"]
-    \\# resume_args = []           # turns that resume a session; empty = args
-    \\# env = ["AIDER_ANALYTICS=false"]
-    \\# protocol = "text"          # pelican-jsonl (default) | text (each stdout line is text)
-    \\# session = "per-turn"       # per-turn (persistent needs the process manager, not yet)
-    \\# prompt = "file"            # argv ({prompt}) | stdin | file ({prompt_file})
-    \\# session_id = "none"        # event (a pelican-jsonl session line) | none
-    \\# result = "exit-code"       # event (a pelican-jsonl result line) | exit-code (0 = ok)
-    \\# max_line = "256KiB"        # longest stdout line kept
-    \\# Placeholders: {prompt} {prompt_file} {session} {model} {workspace} {home};
-    \\# a token whose {session} or {model} is unset is dropped. No shell.
-    \\# provider = "openrouter"   # a [providers.*] table: the agent gets a placeholder
-    \\# key_env = "OPENAI_API_KEY" #   token in key_env and http://127.0.0.1:<port>/p/<provider>
-    \\# base_url_env = "OPENAI_API_BASE" # in base_url_env; the real key stays in the daemon
-    \\
-    \\# Providers and secrets (the credential gateway; values never enter an instance).
-    \\# [secrets.or-key]
-    \\# file = "/etc/pelican/secrets/openrouter"   # 0600, owned by the daemon user; or from_env = "VAR"
-    \\# grant = ["*"]              # * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only)
-    \\# [providers.openrouter]
-    \\# preset = "openrouter"      # openrouter | gemini | glm | local (defaults below)
-    \\# secret = "or-key"
-    \\# upstream = ""              # preset's; local: http://<IP>:<port>/v1 (an IP you write down)
-    \\# auth = ""                  # bearer | x-api-key | header:<Name> | query:<param> | none
-    \\# calls = ""                 # anthropic | openai | openai-chat | any; extra_calls = ["POST /x"]
-    \\# output_field = ""          # the body's output cap ("none" = none); output_insert = "true"
-    \\# models = []                # allowed "model" values (empty = any)
-    \\# headers = []               # non-secret extra headers, "Name: value"
-    \\# grant = ["*"]
-    \\# budget_tokens_per_day = 0  # provider-wide; also budget_requests_per_day,
-    \\#                            # project_/instance_tokens_per_day, project_/instance_requests_per_day
-    \\# allow_private = false      # https upstream on a loopback/private address
-    \\# [projects.web]             # `spawn --project web`: listed owners only; project:web grants match it
-    \\# owners = ["1000", "alice"] # uids or user names
-    \\# [secrets.github]           # git over HTTPS: the instance's git is rewritten to the gateway
-    \\# kind = "git-token"         # api-key (default) | git-token | header
-    \\# file = "/etc/pelican/secrets/github"
-    \\# hosts = ["github.com"]
-    \\# grant = ["project:web"]
     \\
     \\# Networks (dx-net). Named policies for `spawn --network <name>`;
     \\# [instance.network] (same keys) replaces [security] network /
@@ -1843,7 +1101,6 @@ pub const default_template =
 const Args = struct {
     config: ?[]const u8 = null,
     force: bool = false,
-    no_reload: bool = false,
     pos: []const []const u8 = &.{},
 };
 
@@ -1864,8 +1121,6 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, err: *std.Io.Wr
             out.config = a["--config=".len..];
         } else if (std.mem.eql(u8, a, "--force")) {
             out.force = true;
-        } else if (std.mem.eql(u8, a, "--no-reload") and std.mem.eql(u8, cmd, "set")) {
-            out.no_reload = true;
         } else if (std.mem.eql(u8, a, "--")) {
             try pos.appendSlice(arena, args[i + 1 ..]);
             break;
@@ -1982,20 +1237,10 @@ pub fn cmdGet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     return exit.ok;
 }
 
-/// `pelican config set [--config PATH] [--no-reload] key=value [key=value ...]`
-/// (or the older `<key> <value>`): applies every pair, validates the whole
-/// result, rewrites only those values in pelican.toml, atomically, keeping
-/// comments. No reload: `cmdSetWith` adds it.
+/// `pelican config set [--config PATH] key=value [key=value ...]` (or the
+/// older `key value`): edits the file atomically, keeping comments. The
+/// daemon reads it when it starts.
 pub fn cmdSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
-    return cmdSetWith(ctx, args, null);
-}
-
-pub const ReloadFn = *const fn (*Ctx, []const []const u8) anyerror!u8;
-
-/// `cmdSet`, then `reload` (the daemon's config.reload) unless --no-reload
-/// was given or --config names another file than the one the daemon
-/// reads. The exit code is the reload's when it ran.
-pub fn cmdSetWith(ctx: *Ctx, args: []const []const u8, reload: ?ReloadFn) anyerror!u8 {
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2026,14 +1271,8 @@ pub fn cmdSetWith(ctx: *Ctx, args: []const []const u8, reload: ?ReloadFn) anyerr
         try printWarnings(ctx.err, path, d);
         tg.write(arena, r, &f) catch |e| return fileFail(ctx, "set", path, e, f);
     }
-    const run = reload orelse return exit.ok;
-    if (a.no_reload) {
-        try ctx.err.print("pelican: config set: saved {s}; not reloaded (--no-reload): run `pelican config reload` to apply it\n", .{path});
-        return exit.ok;
-    }
-    // The reload asks the daemon which file it reads and reloads only
-    // when that is `path`.
-    return run(ctx, &.{path});
+    try ctx.err.print("pelican: config set: saved {s}; restart the daemon to apply it\n", .{path});
+    return exit.ok;
 }
 
 /// Report a safefile error. "written but not durable" is its own case: the
@@ -2091,7 +1330,7 @@ pub fn setTexts(arena: std.mem.Allocator, text: []const u8, pairs: []const Pair,
         const lit = try literalKey(arena, &cfg, p.key);
         // d5-migrate: `agents.claude` written as [agents.claude] command
         // (the migrated form) is set there, not as a clashing scalar.
-        const at = if ((std.mem.eql(u8, p.key, "agents.claude") or std.mem.eql(u8, p.key, "agents.codex")) and cur.tableKind(p.key) != null)
+        const at = if (std.mem.eql(u8, p.key, "agents.claude") and cur.tableKind(p.key) != null)
             try std.fmt.allocPrint(arena, "{s}.command", .{p.key})
         else
             p.key;

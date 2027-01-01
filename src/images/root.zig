@@ -321,7 +321,7 @@ const usage =
     \\  create minimal|host|agent [--name NAME]
     \\         build a base image (alias: build; or build --base KIND)
     \\         agent: busybox + bash + git + CA certs (+ ssh, rg), copied from the
-    \\         host with their libraries; claude/codex are bound at turn
+    \\         host with their libraries; claude is bound at turn
     \\         time under /opt/pelican/agents/<kind>
     \\  extend BASE --with SPEC... [--name NAME]
     \\         SPEC: dir:/abs/path | host:<binary> | node | python | zig
@@ -383,7 +383,7 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
     const rest = pos.items[1..];
     var opts: Options = .{};
     if (ctx.env.get("PATH")) |p| opts.path_env = p;
-    // claude/codex lookup: configured [agents] paths first; as root no
+    // claude lookup: configured [agents] paths first; as root no
     // HOME search and only root- (or SUDO_UID-) owned files.
     var lookup = platform.agents.Lookup.forProcess(ctx.env);
     var deny: std.ArrayList([]const u8) = .empty;
@@ -395,7 +395,6 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
         var cd: config.Diag = .{};
         if (config.loadFile(a, ctx.io, cp, &cd)) |cfg| {
             lookup.claude_path = cfg.agents.claude;
-            lookup.codex_path = cfg.agents.codex;
         } else |_| {}
         if (std.fs.path.dirname(cp)) |d| try deny.append(a, d);
     } else |_| {}

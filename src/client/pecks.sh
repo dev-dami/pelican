@@ -42,6 +42,7 @@ usage() {
 	cat >&2 <<'EOF'
 usage: pelican login <destination> | logout
        pelican run [prompt] | diff | apply | list | rm | allow [domain]
+       pelican preview [port]
 EOF
 	exit 64
 }
@@ -944,6 +945,77 @@ apply_result() {
 	printf 'git switch %s\n' "$branch"
 }
 
+# Succeeds when $1 is a port: 1 to 65535.
+is_port() {
+	case $1 in
+	'' | 0* | ??????* | *[!0123456789]*) return 1 ;;
+	esac
+	[ "$1" -le 65535 ]
+}
+
+# Checks that $url is one preview link for this peck and nothing else. Sets port
+# to the one to forward for a localhost link, or to empty for an https link.
+parse_preview() {
+	(
+		LC_ALL=C
+		case $url in
+		*[!A-Za-z0-9:/.#_-]*) exit 1 ;;
+		esac
+	) || return 1
+	case $url in
+	*'/.pelican/login#'*) ;;
+	*) return 1 ;;
+	esac
+	case ${url#*'/.pelican/login#'} in
+	'' | *[!0123456789abcdef]*) return 1 ;;
+	esac
+	origin=${url%%'/.pelican/login#'*}
+	port=
+	case $origin in
+	"https://$id.preview."*)
+		case ${origin#"https://$id.preview."} in
+		'' | *[:/#_]*) return 1 ;;
+		esac
+		;;
+	"http://$id-"*.localhost:*)
+		random=${origin#"http://$id-"}
+		port=${random#*.localhost:}
+		case ${random%%.localhost:*} in
+		'' | *[!0123456789abcdef]*) return 1 ;;
+		esac
+		is_port "$port" || return 1
+		;;
+	*) return 1 ;;
+	esac
+}
+
+# preview [port]: a one-time link to the dev server in this repo's peck. The
+# link holds a token. An https one is ready to open. A localhost one leads to the
+# server's own loopback, so from a laptop the same port is forwarded over ssh.
+cmd_preview() {
+	repo_id
+	make_tmp
+	remote preview "$id" "$@" </dev/null >"$tmp/preview" || remote_failed $?
+	bad='unexpected answer from the server to peck preview'
+	url=
+	IFS= read -r url <"$tmp/preview" || die "$bad"
+	lines=$(wc -l <"$tmp/preview") || die "$bad"
+	size=$(wc -c <"$tmp/preview") || die "$bad"
+	(
+		LC_ALL=C
+		[ "$((lines))" -eq 1 ] && [ "$((size))" -eq "$((${#url} + 1))" ]
+	) || die "$bad"
+	parse_preview || die "$bad"
+	cleanup
+	printf '%s\n' "$url"
+	[ -n "$dest" ] && [ -n "$port" ] || return 0
+	say "leave this running while you look; Ctrl-C closes it."
+	# This process becomes the tunnel, so nothing is left behind when it ends.
+	# It shares no connection: closing it must close the forward.
+	exec ssh -NT -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none \
+		-L "127.0.0.1:$port:127.0.0.1:$port" -- "$dest"
+}
+
 login() {
 	valid_destination "$1" || die 'invalid destination; use user@host or a name from your ssh config'
 	dest=$1
@@ -978,6 +1050,7 @@ main() {
 	run) [ $# -le 1 ] || usage ;;
 	diff | apply | list | rm) [ $# -eq 0 ] || usage ;;
 	allow) [ $# -le 1 ] || usage ;;
+	preview) [ $# -eq 0 ] || { [ $# -eq 1 ] && is_port "$1"; } || usage ;;
 	# A laptop with this script installed as `pelican` and no login lands here.
 	peck) die 'not logged in; run: pelican login <destination>' ;;
 	*) usage ;;
@@ -988,6 +1061,7 @@ main() {
 	run) cmd_run "$@" ;;
 	diff) show_diff ;;
 	apply) apply_result ;;
+	preview) cmd_preview "$@" ;;
 	list) remote list </dev/null || remote_failed $? ;;
 	rm)
 		repo_id

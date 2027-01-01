@@ -26,9 +26,9 @@ pub const usage_text =
     \\
     \\  daemon                      run the runtime daemon
     \\  spawn exec read write emit  instance primitives (talk to the daemon)
-    \\  await checkpoint hibernate
+    \\  await hibernate
     \\  resume destroy list status
-    \\  config get|set|init|reload  read or change settings
+    \\  config get|set|init         read or change settings
     \\  image                       manage rootfs images
     \\  doctor                      check this host
     \\  version                     print version
@@ -294,7 +294,7 @@ test "help config shows the group, help config get the subcommand" {
     t.init();
     defer t.deinit();
     try std.testing.expectEqual(@as(u8, 0), try cmdHelp(&t.ctx, &.{"config"}));
-    try std.testing.expect(contains(t.out.buffered(), "config reload"));
+    try std.testing.expect(contains(t.out.buffered(), "config set"));
     var t2: TestCtx = .{};
     t2.init();
     defer t2.deinit();

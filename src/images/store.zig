@@ -737,7 +737,7 @@ test "validName" {
 
 /// Host paths a `bind:` source may never be, lie under, or contain
 /// (ancestor): kernel/runtime trees and secrets. Binds exist to expose
-/// tool install dirs (claude's versions dir, codex's vendor dir, /usr).
+/// tool install dirs (claude's versions dir, /usr).
 pub const bind_deny_trees = [_][]const u8{ "/proc", "/sys", "/dev", "/run", "/var/run", "/etc/ssh", "/etc/sudoers.d" };
 /// Files a source may not be or contain.
 pub const bind_deny_files = [_][]const u8{ "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/shadow-", "/etc/gshadow-" };

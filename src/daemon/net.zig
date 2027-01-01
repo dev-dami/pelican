@@ -22,6 +22,7 @@ const be = @import("backend.zig");
 const protocol = @import("../protocol/root.zig");
 const Modules = @import("modules.zig").Modules;
 const images = @import("../images/root.zig");
+const preview_mod = @import("preview.zig");
 
 const NetDef = config.net.NetworkDef;
 pub const Mode = config.net.Mode;
@@ -108,6 +109,7 @@ pub const State = struct {
     /// Instance -> loopback index for its project address (127.77.hi.lo).
     peer_ix: std.StringHashMapUnmanaged(u16) = .empty,
     next_ix: u16 = 1,
+    preview: preview_mod.State = .{},
     /// Test hook: the next `fail_reads` record reads fail.
     fail_reads: u32 = 0,
 };
@@ -166,6 +168,7 @@ fn readRecord(data_fd: i32, name: []const u8, buf: *[64]u8) error{Unusable}![]co
 
 /// Forget cached state of a destroyed instance.
 pub fn forget(m: *Modules, name: []const u8) void {
+    preview_mod.revoke(m, name);
     if (m.net.names.fetchRemove(name)) |kv| {
         m.gpa.free(kv.key);
         m.gpa.free(kv.value);
@@ -183,7 +186,7 @@ pub fn forget(m: *Modules, name: []const u8) void {
 
 /// The instance's effective policy. A record naming a network that is no
 /// longer in the config, or one whose `owners` no longer lists the
-/// instance's owner (a reload), falls back to deny (never wider).
+/// instance's owner (a config change), falls back to deny (never wider).
 pub fn policyOf(m: *Modules, name: []const u8) Policy {
     return effectivePolicy(&m.cfg, netName(m, name), m.owners.get(name) orelse linux.geteuid());
 }
@@ -391,7 +394,20 @@ fn sameProject(me: ?*Run, other: *Run, owner: ?u32, net: []const u8) bool {
 
 // ---------------------------------------------------------------- start / stop
 
-fn openNetns(pid: linux.pid_t) ?struct { netns: i32, userns: i32 } {
+pub const Netns = struct { netns: i32, userns: i32 };
+
+/// The namespaces of `pid` (never the host's), only if its net namespace is
+/// `want`. The caller pins the process and closes both fds.
+pub fn openHolderNetns(pid: linux.pid_t, want: egress.proxy.NsId) ?Netns {
+    const ns = openNetns(pid) orelse return null;
+    const got = egress.proxy.NsId.ofFd(ns.netns);
+    if (got != null and got.?.eql(want)) return ns;
+    fsx.closeFd(ns.netns);
+    fsx.closeFd(ns.userns);
+    return null;
+}
+
+fn openNetns(pid: linux.pid_t) ?Netns {
     var pb: [64]u8 = undefined;
     const np = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch return null;
     const rc = linux.open(np, .{ .CLOEXEC = true }, 0);
@@ -595,6 +611,7 @@ fn freeRun(m: *Modules, run: *Run) void {
 /// The program of `name` stopped (any path): every relay into or out of
 /// its namespace stops; port forwards keep their record (not listening).
 pub fn onStop(m: *Modules, name: []const u8) void {
+    preview_mod.revoke(m, name);
     var i: usize = 0;
     while (i < m.net.links.items.len) {
         const l = m.net.links.items[i];
@@ -625,6 +642,7 @@ pub fn onStop(m: *Modules, name: []const u8) void {
 
 /// Stop everything (daemon shutdown).
 pub fn deinit(m: *Modules) void {
+    preview_mod.deinit(m);
     while (m.net.runs.count() > 0) {
         var it = m.net.runs.keyIterator();
         const k = it.next().?.*;
@@ -940,6 +958,11 @@ pub fn allowPeck(m: *Modules, a: std.mem.Allocator, name: []const u8, domain: []
 }
 
 // ---------------------------------------------------------------- port forwards
+
+/// A non-blocking listener on this host's loopback only; `port` 0 picks one.
+pub fn listenLoopback(port: *u16) !i32 {
+    return listenTcp(.{ 127, 0, 0, 1 }, port);
+}
 
 /// A listening TCP socket on `bind`:`port` (0 = kernel's choice; the
 /// chosen port is written back). The caller owns the fd.

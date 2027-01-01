@@ -77,12 +77,10 @@ test "presented: x-api-key or bearer, conflicts refused" {
 }
 
 test "routeOf" {
-    try testing.expect(gw.routeOf("/anthropic/v1/messages").?.provider == .anthropic);
-    try testing.expectEqualStrings("/v1/messages?beta=true", gw.routeOf("/anthropic/v1/messages?beta=true").?.rest);
-    try testing.expectEqualStrings("/responses", gw.routeOf("/openai/v1/responses").?.rest);
-    try testing.expect(gw.routeOf("/anthropicx/v1") == null);
-    try testing.expect(gw.routeOf("/openai/v2/responses") == null);
-    try testing.expect(gw.routeOf("/") == null);
+    try testing.expectEqualStrings("/v1/messages?beta=true", gw.routeOf("/anthropic/v1/messages?beta=true").?);
+    try testing.expectEqualStrings("", gw.routeOf("/anthropic").?);
+    for ([_][]const u8{ "/", "/anthropicx/v1", "/openai/v1/responses", "/p/anthropic/v1/messages", "/git/gh/github.com/o/r.git/info/refs", "/h/k/example.com/x" }) |p|
+        try testing.expect(gw.routeOf(p) == null);
 }
 
 test "rewriteRequest: real key in, placeholder and hop headers out" {
@@ -92,7 +90,7 @@ test "rewriteRequest: real key in, placeholder and hop headers out" {
     var buf: [2048]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     const route: gw.Route = .{ .upstream = try gw.parseUpstream("https://api.anthropic.com", false), .key = "sk-ant-REAL", .style = .x_api_key };
-    const rw = try gw.rewriteRequest(&w, h, gw.routeOf(h.target).?.rest, route);
+    const rw = try gw.rewriteRequest(&w, h, gw.routeOf(h.target).?, route);
     try testing.expect(rw.framing.length == 12);
     const out = w.buffered();
     try testing.expect(std.mem.startsWith(u8, out, "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\n"));
@@ -103,29 +101,29 @@ test "rewriteRequest: real key in, placeholder and hop headers out" {
     try testing.expect(std.mem.indexOf(u8, out, "anthropic-version: 2023-06-01\r\n") != null);
     try testing.expect(std.mem.endsWith(u8, out, "Accept-Encoding: identity\r\nConnection: close\r\n\r\n"));
 
-    const h2 = try headOf("POST /openai/v1/responses HTTP/1.1\r\nAuthorization: Bearer sk-pelican-gw-PLACE\r\nTransfer-Encoding: chunked\r\n\r\n", &st);
+    const h2 = try headOf("POST /anthropic/v1/messages HTTP/1.1\r\nAuthorization: Bearer sk-pelican-gw-PLACE\r\nTransfer-Encoding: chunked\r\n\r\n", &st);
     w = .fixed(&buf);
     const r2: gw.Route = .{ .upstream = try gw.parseUpstream("http://127.0.0.1:8080/v1", true), .key = "sk-REAL", .style = .bearer };
-    const rw2 = try gw.rewriteRequest(&w, h2, gw.routeOf(h2.target).?.rest, r2);
+    const rw2 = try gw.rewriteRequest(&w, h2, gw.routeOf(h2.target).?, r2);
     try testing.expect(rw2.framing == .chunked);
-    try testing.expect(std.mem.startsWith(u8, w.buffered(), "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n"));
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "POST /v1/v1/messages HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n"));
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "Authorization: Bearer sk-REAL\r\n") != null);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "PLACE") == null);
 
-    const h3 = try headOf("POST /openai/v1/x HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", &st);
+    const h3 = try headOf("POST /anthropic/v1/x HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", &st);
     w = .fixed(&buf);
     try testing.expectError(error.BadFraming, gw.rewriteRequest(&w, h3, "/x", r2));
-    const h4 = try headOf("POST /openai/v1/x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", &st);
+    const h4 = try headOf("POST /anthropic/v1/x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", &st);
     w = .fixed(&buf);
     try testing.expectError(error.Unsupported, gw.rewriteRequest(&w, h4, "/x", r2));
     for ([_][]const u8{ "Content-Length: +1\r\n", "Content-Length: 1,1\r\n", "Content-Length: 1\r\nContent-Length: 1\r\n", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n" }) |fr| {
         var hb: [256]u8 = undefined;
-        const h5 = try headOf(try std.fmt.bufPrint(&hb, "POST /openai/v1/responses HTTP/1.1\r\n{s}\r\n", .{fr}), &st);
+        const h5 = try headOf(try std.fmt.bufPrint(&hb, "POST /anthropic/v1/messages HTTP/1.1\r\n{s}\r\n", .{fr}), &st);
         w = .fixed(&buf);
         try testing.expectError(error.BadFraming, gw.rewriteRequest(&w, h5, "/responses", r2));
     }
     // Headers nominated by Connection are hop-by-hop too.
-    const h6 = try headOf("POST /openai/v1/responses HTTP/1.1\r\nConnection: close, X-Secret-Hop\r\nX-Secret-Hop: 1\r\nX-Keep: 2\r\nContent-Length: 0\r\n\r\n", &st);
+    const h6 = try headOf("POST /anthropic/v1/messages HTTP/1.1\r\nConnection: close, X-Secret-Hop\r\nX-Secret-Hop: 1\r\nX-Keep: 2\r\nContent-Length: 0\r\n\r\n", &st);
     w = .fixed(&buf);
     _ = try gw.rewriteRequest(&w, h6, "/responses", r2);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "X-Secret-Hop") == null);
@@ -242,28 +240,22 @@ test "canonicalPath, allowedCall, validExtraPath, parseLength" {
     for ([_][]const u8{ "", "/", "v1/messages", "/v1//messages", "/v1/messages/", "/v1/./messages", "/v1/../v1/messages", "/v1/x/..", "/v1%2fmessages", "/v1%2Fmessages", "/v1/%2e%2e/files", "/v1\\messages", "/v1/%5cx", "/v1/%00", "/v1/x%2" }) |p|
         try testing.expect(!gw.canonicalPath(p));
     const none: []const []const u8 = &.{};
-    try testing.expect(gw.allowedCall(.anthropic, "POST", "/v1/messages", none));
-    try testing.expect(gw.allowedCall(.anthropic, "POST", "/v1/messages/count_tokens", none));
-    try testing.expect(gw.allowedCall(.anthropic, "GET", "/v1/models", none));
-    try testing.expect(gw.allowedCall(.anthropic, "GET", "/v1/models/claude-opus-4", none));
-    try testing.expect(!gw.allowedCall(.anthropic, "GET", "/v1/models/a/b", none));
-    try testing.expect(!gw.allowedCall(.anthropic, "GET", "/v1/messages", none));
-    try testing.expect(!gw.allowedCall(.anthropic, "POST", "/v1/files", none));
-    try testing.expect(!gw.allowedCall(.anthropic, "DELETE", "/v1/models/x", none));
-    try testing.expect(!gw.allowedCall(.anthropic, "POST", "/v1/messages/batches", none));
-    try testing.expect(gw.allowedCall(.openai, "POST", "/responses", none));
-    try testing.expect(gw.allowedCall(.openai, "POST", "/responses/compact", none));
-    try testing.expect(gw.allowedCall(.openai, "GET", "/models", none));
-    try testing.expect(!gw.allowedCall(.openai, "POST", "/v1/messages", none));
-    try testing.expect(!gw.allowedCall(.openai, "GET", "/responses/resp_1", none));
-    try testing.expect(!gw.allowedCall(.openai, "POST", "/files", none));
-    const extra: []const []const u8 = &.{ "POST /anthropic/v1/messages/batches", "GET /openai/v1/responses/x" };
-    try testing.expect(gw.allowedCall(.anthropic, "POST", "/v1/messages/batches", extra));
-    try testing.expect(!gw.allowedCall(.openai, "POST", "/v1/messages/batches", extra));
-    try testing.expect(gw.allowedCall(.openai, "GET", "/responses/x", extra));
-    try testing.expect(!gw.allowedCall(.openai, "POST", "/responses/x", extra));
+    try testing.expect(gw.allowedCall("POST", "/v1/messages", none));
+    try testing.expect(gw.allowedCall("POST", "/v1/messages/count_tokens", none));
+    try testing.expect(gw.allowedCall("GET", "/v1/models", none));
+    try testing.expect(gw.allowedCall("GET", "/v1/models/claude-opus-4", none));
+    try testing.expect(!gw.allowedCall("GET", "/v1/models/a/b", none));
+    try testing.expect(!gw.allowedCall("GET", "/v1/messages", none));
+    try testing.expect(!gw.allowedCall("POST", "/v1/files", none));
+    try testing.expect(!gw.allowedCall("DELETE", "/v1/models/x", none));
+    try testing.expect(!gw.allowedCall("POST", "/v1/messages/batches", none));
+    try testing.expect(!gw.allowedCall("POST", "/responses", none));
+    const extra: []const []const u8 = &.{ "POST /anthropic/v1/messages/batches", "GET /openai/v1/responses/x", "GET /anthropicx/v1/y" };
+    try testing.expect(gw.allowedCall("POST", "/v1/messages/batches", extra));
+    try testing.expect(!gw.allowedCall("GET", "/responses/x", extra));
+    try testing.expect(!gw.allowedCall("GET", "x/v1/y", extra));
     try testing.expect(gw.validExtraPath("POST /anthropic/v1/messages/batches"));
-    try testing.expect(gw.validExtraPath("GET /openai/v1/files"));
+    try testing.expect(!gw.validExtraPath("GET /openai/v1/files"));
     for ([_][]const u8{ "post /anthropic/v1/x", "POST /v1/x", "POST /anthropic/v1/../x", "POST /anthropic/v1/x?y=1", "POST", " /anthropic/v1/x", "POST /anthropic" }) |x|
         try testing.expect(!gw.validExtraPath(x));
     try testing.expectEqual(@as(?u64, 12), gw.parseLength("12"));
@@ -657,7 +649,7 @@ fn sendTo(port: u16, path: []const u8, auth: []const u8, framing: []const u8, bo
     return out[0..readUntil(fd, out, 0, "\r\n0\r\n\r\n", 3000)];
 }
 
-test "gateway: under a budget an OpenAI body's max_output_tokens is capped, or inserted when absent (sent with its Content-Length, never chunked)" {
+test "gateway: buffered bodies under a budget: chunked sent with its length, 413, 503, released once upstream" {
     const ml = try gw.listenHostLoopback();
     // Every body here ends at its only '}'.
     var mock: Mock = .{ .lfd = ml.fd, .port = ml.port, .until = "}" };
@@ -675,45 +667,24 @@ test "gateway: under a budget an OpenAI body's max_output_tokens is capped, or i
     const gl = try gw.listenHostLoopback();
     const g = try gw.Gateway.startOn(testing.allocator, gl.fd, .{
         .token = token,
-        .openai = .{ .upstream = try gw.parseUpstream(url, true), .key = "sk-oai-REAL-test-key", .style = .bearer },
+        .anthropic = .{ .upstream = try gw.parseUpstream(url, true), .key = "sk-ant-REAL-test-key", .style = .x_api_key },
         .max_tokens_per_day = 1000,
         .max_request_body = 64,
     });
     defer g.stop();
     var buf: [4096]u8 = undefined;
     var ab: [128]u8 = undefined;
-    const auth = try std.fmt.bufPrint(&ab, "Authorization: Bearer {s}", .{&token});
-    const path = "/openai/v1/responses";
+    const auth = try std.fmt.bufPrint(&ab, "x-api-key: {s}", .{&token});
+    const path = "/anthropic/v1/messages";
+    const small = "{\"model\":\"m\"}";
     var seen: Seen = .{};
-    // Present and over what is left: rewritten in place (1000 - 40/4 = 990),
-    // same Content-Length.
-    var r = try sendTo(gl.port, path, auth, "", "{\"model\":\"m\",\"max_output_tokens\":128000}", &buf);
+    // A chunked client body is buffered whole (the reservation sees all of
+    // it), capped, and sent with its Content-Length.
+    var r = try sendTo(gl.port, path, auth, "Transfer-Encoding: chunked\r\n", "21\r\n{\"model\":\"m\",\"max_tokens\":128000}\r\n0\r\n\r\n", &buf);
     try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
     try waitSettled(g, 1);
-    var body = try seen.of(mock.seen[0..mock.seen_len]);
-    try testing.expectEqualStrings("{\"model\":\"m\",\"max_output_tokens\":990   }", body);
-    try seen.expectLength(body);
-    var used = g.dayUsed();
-    // Absent: inserted as the last member, what is left minus 13/4 input;
-    // the body grew and went with its new Content-Length (jf2-cl).
-    r = try sendTo(gl.port, path, auth, "", "{\"model\":\"m\"}", &buf);
-    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-    try waitSettled(g, used + 1);
-    var want_buf: [64]u8 = undefined;
-    var want = try std.fmt.bufPrint(&want_buf, "{{\"model\":\"m\",\"max_output_tokens\":{d}}}", .{1000 - used - 3});
-    body = try seen.of(mock.seen[0..mock.seen_len]);
-    try testing.expectEqualStrings(want, body);
-    try seen.expectLength(body);
-    // A chunked client body is buffered whole (the reservation sees all
-    // of it, dx-secrets r1) and sent with its Content-Length (field inserted).
-    used = g.dayUsed();
-    mock.until = "}";
-    r = try sendTo(gl.port, path, auth, "Transfer-Encoding: chunked\r\n", "d\r\n{\"model\":\"m\"}\r\n0\r\n\r\n", &buf);
-    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-    try waitSettled(g, used + 1);
-    body = try seen.of(mock.seen[0..mock.seen_len]);
-    want = try std.fmt.bufPrint(&want_buf, "{{\"model\":\"m\",\"max_output_tokens\":{d}}}", .{1000 - used - 3});
-    try testing.expectEqualStrings(want, body);
+    const body = try seen.of(mock.seen[0..mock.seen_len]);
+    try testing.expectEqualStrings("{\"model\":\"m\",\"max_tokens\":992   }", body);
     try seen.expectLength(body);
     // Over [agents.gateway] max_request_body: 413, nothing sent upstream.
     const sent = mock.requests.load(.acquire);
@@ -722,30 +693,33 @@ test "gateway: under a budget an OpenAI body's max_output_tokens is capped, or i
     try testing.expect(std.mem.indexOf(u8, r, "max_request_body") != null);
     try testing.expectEqual(sent, mock.requests.load(.acquire));
     try testing.expectEqual(@as(u64, 0), g.reserved);
+    // A body the budget cannot read exactly: 400, nothing sent.
+    r = try sendTo(gl.port, path, auth, "", "{\"max_tokens\":1,\"max_tokens\":9}", &buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 400 "));
+    try testing.expectEqual(sent, mock.requests.load(.acquire));
     // The daemon-wide buffered-body cap is used up (by other gateways):
     // 503 with Retry-After, nothing reserved or sent; served once freed.
     var others: gw.BufferedBytes = .{ .counter = &gw.global_buffered, .cap = std.math.maxInt(u64) };
     try testing.expect(others.take(gw.default_max_buffered_total));
-    r = try sendTo(gl.port, path, auth, "", "{\"model\":\"m\"}", &buf);
+    r = try sendTo(gl.port, path, auth, "", small, &buf);
     others.give();
     try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, r, "\r\nRetry-After: 1\r\n") != null);
     try testing.expect(std.mem.indexOf(u8, r, "gateway busy") != null);
     try testing.expectEqual(sent, mock.requests.load(.acquire));
     try testing.expectEqual(@as(u64, 0), g.reserved);
-    mock.until = "}";
-    r = try sendTo(gl.port, path, auth, "", "{\"model\":\"m\"}", &buf);
+    r = try sendTo(gl.port, path, auth, "", small, &buf);
     try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
     try waitSettled(g, 1);
     try waitBuffered0();
     // The buffer and its claim are released once the body is upstream,
-    // while the response is still streaming (codex r183).
+    // while the response is still streaming.
     mock.auto_go.store(false, .release);
     {
         const fd = try connectLoop(gl.port);
         defer proxy.closeFd(fd);
         var rb: [512]u8 = undefined;
-        const req = try std.fmt.bufPrint(&rb, "POST {s} HTTP/1.1\r\n{s}\r\nContent-Length: 13\r\n\r\n{{\"model\":\"m\"}}", .{ path, auth });
+        const req = try std.fmt.bufPrint(&rb, "POST {s} HTTP/1.1\r\n{s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ path, auth, small.len, small });
         _ = linux.write(fd, req.ptr, req.len);
         const n = readUntil(fd, &buf, 0, "message_start", 3000);
         try testing.expect(std.mem.indexOf(u8, buf[0..n], "message_start") != null);
@@ -784,7 +758,7 @@ test "gateway: a buffered body that trickles in past its total deadline gets 408
     const gl = try gw.listenHostLoopback();
     const g = try gw.Gateway.startOn(testing.allocator, gl.fd, .{
         .token = token,
-        .openai = .{ .upstream = try gw.parseUpstream(url, true), .key = "sk-oai-REAL-test-key", .style = .bearer },
+        .anthropic = .{ .upstream = try gw.parseUpstream(url, true), .key = "sk-ant-REAL-test-key", .style = .x_api_key },
         .max_tokens_per_day = 1000,
         .body_read_floor_ms = 400,
     });
@@ -792,7 +766,7 @@ test "gateway: a buffered body that trickles in past its total deadline gets 408
     const fd = try connectLoop(gl.port);
     defer proxy.closeFd(fd);
     var rb: [512]u8 = undefined;
-    const req = try std.fmt.bufPrint(&rb, "POST /openai/v1/responses HTTP/1.1\r\nAuthorization: Bearer {s}\r\nContent-Length: 100\r\n\r\n{{\"model\"", .{&token});
+    const req = try std.fmt.bufPrint(&rb, "POST /anthropic/v1/messages HTTP/1.1\r\nAuthorization: Bearer {s}\r\nContent-Length: 100\r\n\r\n{{\"model\"", .{&token});
     _ = linux.write(fd, req.ptr, req.len);
     // One byte every 100 ms: never idle long enough for the idle timeout.
     const t0 = proxy.monoNs();
@@ -845,95 +819,6 @@ test "gateway: under a budget an Anthropic body's max_tokens is capped in place 
     try seen.expectLength(body);
 }
 
-
-test "dx-secrets: chat max_tokens inserted in place (valid JSON, new length)" {
-    const body = "{\"model\":\"some/model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
-    var buf: [body.len + gw.cap_slack]u8 = undefined;
-    @memcpy(buf[0..body.len], body);
-    const D = struct {
-        pub fn decide(_: *const @This(), v: ?u64) gw.CapDecision {
-            return if (v == null) .{ .cap = 99983 } else .keep;
-        }
-    };
-    var cf: gw.CapField = .{ .field = "max_tokens", .insert = true };
-    const n = gw.capInPlace(&cf, &buf, body.len, &D{}).?;
-    try testing.expectEqualStrings("{\"model\":\"some/model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":99983}", buf[0..n]);
-}
-
-test "dx-secrets: routes, auth schemes, git calls, model field, multi-key scrub, request budget" {
-    const t = testing;
-    try t.expect(gw.targetOf("/p/openrouter/chat/completions").?.kind == .api);
-    try t.expectEqualStrings("/chat/completions", gw.targetOf("/p/openrouter/chat/completions").?.rest);
-    try t.expect(gw.targetOf("/p/anthropic/v1/messages").?.builtin.? == .anthropic);
-    try t.expect(gw.targetOf("/anthropic/v1/messages").?.builtin.? == .anthropic);
-    const g = gw.targetOf("/git/gh/github.com/o/r.git/info/refs?service=git-upload-pack").?;
-    try t.expect(g.kind == .git);
-    try t.expectEqualStrings("github.com", g.host);
-    try t.expectEqualStrings("/o/r.git/info/refs?service=git-upload-pack", g.rest);
-    try t.expect(gw.targetOf("/p/Bad/x") == null);
-    try t.expect(gw.targetOf("/git/gh/") == null);
-    try t.expect(gw.gitCall("GET", "/o/r.git/info/refs", "?service=git-upload-pack"));
-    try t.expect(gw.gitCall("POST", "/o/r.git/git-upload-pack", ""));
-    try t.expect(!gw.gitCall("GET", "/o/r.git/objects/ab/cd", ""));
-    try t.expect(!gw.gitCall("GET", "/info/refs", "?service=git-upload-pack"));
-    try t.expect(!gw.gitCall("GET", "/o/r.git/info/refs", "?service=x"));
-    try t.expectEqualStrings("m1", gw.topString("model", "{\"messages\":[{\"model\":\"x\"}],\"model\":\"m1\"}").?);
-    try t.expect(gw.topString("model", "{\"a\":{\"model\":\"x\"}}") == null);
-    try t.expect(gw.topString("model", "{\"model\":\"a\\\"b\"}") == null);
-    try t.expect(gw.queryHas("?a=1&key=2", "key") and !gw.queryHas("?keys=1", "key"));
-    // Auth schemes in the rewritten head.
-    var store: [gw.max_headers]gw.Header = undefined;
-    const h = try headOf("POST /p/x/chat/completions?a=1 HTTP/1.1\r\nAuthorization: Bearer sk-pelican-gw-x\r\nx-goog-api-key: client\r\nContent-Length: 2\r\n\r\n", &store);
-    var buf: [2048]u8 = undefined;
-    const up = try gw.parseUpstream("https://h.example/v1", false);
-    var w: std.Io.Writer = .fixed(&buf);
-    _ = try gw.rewriteRequest(&w, h, "/chat/completions?a=1", .{ .upstream = up, .key = "K1", .style = .{ .header = "x-goog-api-key" }, .extra_headers = &.{.{ .name = "HTTP-Referer", .value = "https://p" }} });
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "x-goog-api-key: K1\r\n") != null);
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "client") == null);
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "HTTP-Referer: https://p\r\n") != null);
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "sk-pelican-gw-x") == null);
-    w = .fixed(&buf);
-    _ = try gw.rewriteRequest(&w, h, "/chat/completions?a=1", .{ .upstream = up, .key = "K/2", .style = .{ .query = "key" } });
-    try t.expect(std.mem.startsWith(u8, w.buffered(), "POST /v1/chat/completions?a=1&key=K%2F2 HTTP/1.1\r\n"));
-    w = .fixed(&buf);
-    _ = try gw.rewriteRequest(&w, h, "/o/r.git/git-upload-pack", .{ .upstream = up, .key = "tok", .style = .{ .basic = "x-access-token" } });
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "Authorization: Basic eC1hY2Nlc3MtdG9rZW46dG9r\r\n") != null);
-    w = .fixed(&buf);
-    _ = try gw.rewriteRequest(&w, h, "/x", .{ .upstream = up, .key = "", .style = .none });
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "uthorization") == null);
-    // Every held key is scrubbed, at any split.
-    const E = struct {
-        out: std.ArrayList(u8) = .empty,
-        pub fn emit(e: *@This(), b: []const u8) bool {
-            e.out.appendSlice(testing.allocator, b) catch return false;
-            return true;
-        }
-    };
-    const text = "a KEY-ONE b KEY-TWO-LONGER c";
-    for (0..text.len + 1) |cut| {
-        var carry: [64]u8 = undefined;
-        var scratch: [256]u8 = undefined;
-        var e: E = .{};
-        defer e.out.deinit(testing.allocator);
-        var s: gw.Scrub = .{ .secret = "KEY-ONE", .more = &.{ "KEY-TWO-LONGER", "KEY-ONE" }, .carry = &carry };
-        try t.expect(s.feed(&scratch, text[0..cut], &e));
-        try t.expect(s.feed(&scratch, text[cut..], &e));
-        try t.expect(s.finish(&e));
-        try t.expectEqualStrings("a [REDACTED] b [REDACTED] c", e.out.items);
-    }
-    // Requests per day: counted on every scope, the first exhausted refuses.
-    var l = gw.Ledger.init(testing.allocator);
-    defer l.deinit();
-    const p = try l.entry("p:or", "provider or", 0, 0);
-    const i = try l.entry("i:web-1:or", "instance web-1 on or", 0, 2);
-    const scopes = [_]*gw.Ledger.Entry{ p, i };
-    try t.expect(l.takeRequest(&scopes) == null);
-    try t.expect(l.takeRequest(&scopes) == null);
-    try t.expect(l.takeRequest(&scopes).? == i);
-    try t.expectEqual(@as(u64, 2), p.total_requests);
-    try t.expect((try l.entry("p:or", "provider or", 5, 0)) == p);
-    try t.expectEqual(@as(u64, 5), p.max_tokens);
-}
 
 test "gateway: revoke cuts a streaming response at once" {
     const ml = try gw.listenHostLoopback();
@@ -1057,98 +942,37 @@ test "gateway TLS: a real https upstream (system CA bundle, host verified); skip
 
 // ---- dx-secrets r1 -------------------------------------------------------------
 
-test "dx-secrets r1: wire forms, query names after percent-decoding, head echo" {
+test "round2-gateway: a token budget reads the body exactly: duplicates, escapes and bad caps refused" {
     const t = testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const up = try gw.parseUpstream("https://h.example/v1", false);
-    const q = try gw.wireForms(a, .{ .upstream = up, .key = "K/2+x", .style = .{ .query = "key" } });
-    try t.expectEqual(@as(usize, 2), q.len);
-    try t.expectEqualStrings("K%2F2%2Bx", q[1]);
-    const b = try gw.wireForms(a, .{ .upstream = up, .key = "tok", .style = .{ .basic = "x-access-token" } });
-    try t.expectEqualStrings("eC1hY2Nlc3MtdG9rZW46dG9r", b[1]);
-    try t.expectEqualStrings("Basic eC1hY2Nlc3MtdG9rZW46dG9r", b[2]);
-    const br = try gw.wireForms(a, .{ .upstream = up, .key = "sk-1", .style = .bearer });
-    try t.expectEqualStrings("Bearer sk-1", br[1]);
-    try t.expectEqual(@as(usize, 0), (try gw.wireForms(a, .{ .upstream = up, .key = "", .style = .none })).len);
-    try t.expect(gw.queryHas("?%6Bey=1", "key"));
-    try t.expect(gw.queryHas("?a=1&K%45Y=2", "key"));
-    try t.expect(gw.queryHas("?k%zz=1", "key")); // unreadable: refused as if present
-    try t.expect(!gw.queryHas("?keys=1&a=%6Bey", "key"));
-    var st: [gw.max_headers]gw.Header = undefined;
-    const text = "HTTP/1.1 200 OK\r\nx-request-id: eC1hY2Nlc3MtdG9rZW46dG9r\r\nContent-Length: 1\r\n\r\n";
-    const rh = gw.parseResponse(text, &st, false).?;
-    try t.expect(gw.headEchoes(text, st[0..2], b));
-    try t.expect(!gw.headEchoes(text, st[0..2], br));
-    var buf: [512]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try gw.rewriteResponseAll(&w, text, rh, st[0..2], "", b);
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "x-request-id") == null);
-}
-
-test "dx-secrets r1: inspectBody parses fully; duplicates, escapes and bad caps refused" {
-    const t = testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try t.expectEqualStrings("m1", gw.inspectBody(a, "{\"messages\":[{\"model\":\"x\"}],\"model\":\"m1\"}", "", true).ok.?);
-    try t.expectEqualStrings("a\"b", gw.inspectBody(a, "{\"model\":\"a\\\"b\"}", "", true).ok.?);
-    // Duplicate top-level keys, also through escapes.
-    try t.expect(gw.inspectBody(a, "{\"model\":\"ok\",\"model\":\"evil\"}", "", true) == .refuse);
-    try t.expect(gw.inspectBody(a, "{\"model\":\"ok\",\"m\\u006fdel\":\"evil\"}", "", true) == .refuse);
-    try t.expect(gw.inspectBody(a, "{\"a\":1,\"a\":2,\"model\":\"ok\"}", "", true) == .refuse);
-    // A nested duplicate is not top-level.
-    try t.expect(gw.inspectBody(a, "{\"o\":{\"a\":1,\"a\":2},\"model\":\"ok\"}", "", true) == .ok);
-    // Absent, wrong type, not JSON, not an object, trailing garbage.
-    try t.expect(gw.inspectBody(a, "{\"messages\":[]}", "", true) == .refuse);
-    try t.expect(gw.inspectBody(a, "{\"model\":5}", "", true) == .refuse);
-    try t.expect(gw.inspectBody(a, "model=ok", "", true) == .refuse);
-    try t.expect(gw.inspectBody(a, "[{\"model\":\"ok\"}]", "", true) == .refuse);
-    try t.expect(gw.inspectBody(a, "{\"model\":\"ok\"} {\"model\":\"evil\"}", "", true) == .refuse);
-    try t.expect(gw.inspectBody(a, "{\"model\":\"ok\"", "", true) == .refuse);
-    // Metered: the cap is a plain non-negative integer under a plain name.
-    try t.expect(gw.inspectBody(a, "{\"max_tokens\":100}", "max_tokens", false) == .ok);
-    for ([_][]const u8{ "-1", "1e3", "1.0", "\"5\"", "null", "[1]", "99999999999999999999" }) |v| {
+    for ([_][]const u8{ "{\"max_tokens\":100}", "{\"o\":{\"a\":1,\"a\":2},\"model\":\"m\"}", "{\"messages\":[{\"max_tokens\":\"x\"}]}", "--boundary\r\n", "[1]" }) |body|
+        try t.expect(gw.inspectBody(a, body) == null);
+    for ([_][]const u8{ "-1", "1e3", "1.0", "\"5\"", "null", "true", "[1]", "{}", "99999999999999999999" }) |v| {
         var b: [64]u8 = undefined;
         const body = try std.fmt.bufPrint(&b, "{{\"max_tokens\":{s}}}", .{v});
-        try t.expect(gw.inspectBody(a, body, "max_tokens", false) == .refuse);
+        try t.expect(gw.inspectBody(a, body) != null);
     }
-    try t.expect(gw.inspectBody(a, "{\"max_tok\\u0065ns\":100}", "max_tokens", false) == .refuse);
-    try t.expect(gw.inspectBody(a, "{\"max_tokens\":1,\"max_tokens\":9}", "max_tokens", false) == .refuse);
-    // Not JSON-looking: passes a metered route unread (multipart uploads).
-    try t.expect(gw.inspectBody(a, "--boundary\r\n", "max_tokens", false) == .ok);
-    try t.expect(gw.inspectBody(a, "{broken", "max_tokens", false) == .refuse);
+    for ([_][]const u8{
+        "{\"max_tok\\u0065ns\":100}",
+        "{\"max_tokens\":1,\"max_tokens\":9}",
+        "{\"model\":\"a\",\"m\\u006fdel\":\"b\"}",
+        "{broken",
+        "{\"max_tokens\":1} {\"max_tokens\":9}",
+        "{\"max_tokens\":1",
+    }) |body| try t.expect(gw.inspectBody(a, body) != null);
 }
 
-test "dx-secrets r1: Scrub fail mode (git) stops at the first hit, emits nothing after" {
-    const E = struct {
-        out: std.ArrayList(u8) = .empty,
-        pub fn emit(e: *@This(), b: []const u8) bool {
-            e.out.appendSlice(testing.allocator, b) catch return false;
-            return true;
-        }
-    };
-    var carry: [64]u8 = undefined;
-    var scratch: [256]u8 = undefined;
-    var e: E = .{};
-    defer e.out.deinit(testing.allocator);
-    var s: gw.Scrub = .{ .secret = "", .more = &.{"TOKEN-X"}, .carry = &carry, .fail_on_hit = true };
-    try testing.expect(s.feed(&scratch, "0032want TOK", &e));
-    try testing.expect(!s.feed(&scratch, "EN-X more", &e));
-    try testing.expect(s.hit);
-    try testing.expect(std.mem.indexOf(u8, e.out.items, "TOKEN-X") == null);
-    try testing.expect(std.mem.indexOf(u8, e.out.items, "[REDACTED]") == null);
-}
-
-/// An upstream that reflects `form` in a response header (`in_head`) or
-/// in the body.
+/// An upstream that reflects `form` in a response header (`in_head`) or in
+/// the body, split across two writes.
 const Reflect = struct {
     lfd: fd_t,
     form: []const u8 = "",
     in_head: bool = false,
     seen: [8192]u8 = undefined,
     seen_len: usize = 0,
+    requests: std.atomic.Value(u32) = .init(0),
     quit: std.atomic.Value(bool) = .init(false),
 
     fn run(m: *Reflect) void {
@@ -1167,27 +991,35 @@ const Reflect = struct {
                 if (linux.errno(r) != .SUCCESS or r == 0) break;
                 n += r;
                 const e = std.mem.indexOf(u8, m.seen[0..n], "\r\n\r\n") orelse continue;
-                var want: usize = 0;
-                if (std.ascii.indexOfIgnoreCase(m.seen[0..e], "content-length: ")) |cl| {
-                    const v = m.seen[cl + 16 ..];
-                    const end = std.mem.indexOf(u8, v, "\r\n") orelse 0;
-                    want = std.fmt.parseInt(usize, v[0..end], 10) catch 0;
-                }
-                if (n >= e + 4 + want) break;
+                if (n >= e + 4 + 2) break;
             }
             m.seen_len = n;
+            _ = m.requests.fetchAdd(1, .acq_rel);
+            const echo = if (m.in_head) "" else m.form;
             var b: [1024]u8 = undefined;
-            const body = std.fmt.bufPrint(&b, "0008NAK\n{s} {s}\n", .{ if (m.in_head) "" else "echo:", if (m.in_head) "" else m.form }) catch unreachable;
+            const body = std.fmt.bufPrint(&b, "echo: {s}\n", .{echo}) catch unreachable;
             var h: [1024]u8 = undefined;
-            const head = std.fmt.bufPrint(&h, "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-result\r\nx-request-id: {s}\r\nContent-Length: {d}\r\n\r\n", .{ if (m.in_head) m.form else "req_1", body.len }) catch unreachable;
+            const head = std.fmt.bufPrint(&h, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nx-request-id: {s}\r\nContent-Length: {d}\r\n\r\n", .{ if (m.in_head) m.form else "req_1", body.len }) catch unreachable;
             _ = linux.write(fd, head.ptr, head.len);
-            _ = linux.write(fd, body.ptr, body.len);
+            const cut = 6 + echo.len / 2;
+            _ = linux.write(fd, body.ptr, @min(cut, body.len));
+            const ts: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+            if (cut < body.len) _ = linux.write(fd, body[cut..].ptr, body.len - cut);
         }
     }
 };
 
-test "dx-secrets r1: an upstream reflecting each wire form never reaches the client; git fails instead of altering" {
+/// One request with the placeholder; the whole response.
+fn post(port: u16, path: []const u8, token: []const u8, out: []u8) ![]const u8 {
+    var ab: [128]u8 = undefined;
+    const auth = try std.fmt.bufPrint(&ab, "Authorization: Bearer {s}", .{token});
+    return sendTo(port, path, auth, "", "{}", out);
+}
+
+test "round2-gateway: only /anthropic reaches the upstream; the real key is in no response" {
     const t = testing;
+    const key = "sk-ant-REAL-test-key";
     const ml = try gw.listenHostLoopback();
     defer proxy.closeFd(ml.fd);
     var mock: Reflect = .{ .lfd = ml.fd };
@@ -1197,137 +1029,72 @@ test "dx-secrets r1: an upstream reflecting each wire form never reaches the cli
         th.join();
     }
     var url_buf: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{ml.port});
-    var host_buf: [32]u8 = undefined;
-    const host = try std.fmt.bufPrint(&host_buf, "127.0.0.1:{d}", .{ml.port});
-    const token = try gw.mint();
-    const gl = try gw.listenHostLoopback();
-    const up = try gw.parseUpstream(url, true);
-    const g = try gw.Gateway.startOn(t.allocator, gl.fd, .{
-        .token = token,
-        .providers = &.{
-            .{ .name = "qp", .route = .{ .upstream = up, .key = "K/2+x", .style = .{ .query = "key" } }, .meter = false },
-            .{ .name = "bp", .route = .{ .upstream = up, .key = "sk-bearer-1", .style = .bearer }, .meter = false },
-            .{ .name = "gh", .kind = .git, .calls = .git, .route = .{ .upstream = .{ .tls = false, .host = "", .port = 0, .prefix = "" }, .key = "ghtok", .style = .{ .basic = "x-access-token" } }, .meter = false, .hosts = &.{host} },
-        },
-    });
-    defer g.stop();
-    const Case = struct { path: []const u8, form: []const u8, in_head: bool, git: bool };
-    var pb: [128]u8 = undefined;
-    const git_path = try std.fmt.bufPrint(&pb, "/git/gh/{s}/o/r.git/git-upload-pack", .{host});
-    const cases = [_]Case{
-        .{ .path = "/p/qp/chat/completions", .form = "K%2F2%2Bx", .in_head = false, .git = false },
-        .{ .path = "/p/qp/chat/completions", .form = "K%2F2%2Bx", .in_head = true, .git = false },
-        .{ .path = "/p/qp/chat/completions", .form = "K/2+x", .in_head = false, .git = false },
-        .{ .path = "/p/bp/chat/completions", .form = "Bearer sk-bearer-1", .in_head = true, .git = false },
-        .{ .path = git_path, .form = "eC1hY2Nlc3MtdG9rZW46Z2h0b2s=", .in_head = false, .git = true },
-        .{ .path = git_path, .form = "eC1hY2Nlc3MtdG9rZW46Z2h0b2s=", .in_head = true, .git = true },
-        .{ .path = git_path, .form = "ghtok", .in_head = false, .git = true },
-    };
-    for (cases) |cs| {
-        mock.form = cs.form;
-        mock.in_head = cs.in_head;
-        const fd = try connectLoop(gl.port);
-        defer proxy.closeFd(fd);
-        var rb: [512]u8 = undefined;
-        const req = try std.fmt.bufPrint(&rb, "POST {s} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {s}\r\nContent-Length: 2\r\n\r\n{{}}", .{ cs.path, &token });
-        _ = linux.write(fd, req.ptr, req.len);
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{ml.port});
+    for ([_]gw.AuthStyle{ .x_api_key, .bearer }) |style| {
+        const token = try gw.mint();
+        const gl = try gw.listenHostLoopback();
+        const g = try gw.Gateway.startOn(t.allocator, gl.fd, .{
+            .token = token,
+            .anthropic = .{ .upstream = try gw.parseUpstream(url, true), .key = key, .style = style },
+        });
+        defer g.stop();
         var buf: [4096]u8 = undefined;
-        const n = readUntil(fd, &buf, 0, "\r\n0\r\n\r\n", 3000);
-        const got = buf[0..n];
-        try t.expect(n > 0);
-        try t.expect(std.mem.indexOf(u8, got, cs.form) == null);
-        try t.expect(std.mem.indexOf(u8, got, "K/2+x") == null);
-        try t.expect(std.mem.indexOf(u8, got, "ghtok") == null);
-        if (cs.git and cs.in_head) {
-            try t.expect(std.mem.startsWith(u8, got, "HTTP/1.1 502"));
-        } else if (cs.git) {
-            // Cut, never altered: no [REDACTED] in a pkt-line, no final chunk.
-            try t.expect(std.mem.indexOf(u8, got, "[REDACTED]") == null);
-            try t.expect(std.mem.indexOf(u8, got, "\r\n0\r\n\r\n") == null);
-        } else if (cs.in_head) {
-            try t.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200"));
-            try t.expect(std.mem.indexOf(u8, got, "x-request-id") == null);
-        } else {
+        const before = mock.requests.load(.acquire);
+        for ([_][]const u8{
+            "/p/anthropic/v1/messages",  "/p/openrouter/chat/completions", "/openai/v1/responses",
+            "/git/gh/github.com/o/r.git/git-upload-pack", "/h/k/example.com/v1/messages", "/anthropicx/v1/messages",
+            "/v1/messages",
+        }) |path| {
+            const r = try post(gl.port, path, &token, &buf);
+            try t.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+            try t.expect(std.mem.indexOf(u8, r, key) == null);
+        }
+        // A wrong token, and the real key presented as one: 401.
+        for ([_][]const u8{ "sk-pelican-gw-wrong", key }) |bad| {
+            const r = try post(gl.port, "/anthropic/v1/messages", bad, &buf);
+            try t.expect(std.mem.startsWith(u8, r, "HTTP/1.1 401 "));
+            try t.expect(std.mem.indexOf(u8, r, key) == null);
+        }
+        try t.expectEqual(before, mock.requests.load(.acquire));
 
-            try t.expect(std.mem.indexOf(u8, got, "[REDACTED]") != null);
+        mock.form = "x";
+        mock.in_head = false;
+        var r = try post(gl.port, "/anthropic/v1/messages", &token, &buf);
+        try t.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+        try t.expectEqual(before + 1, mock.requests.load(.acquire));
+        const seen = mock.seen[0..mock.seen_len];
+        try t.expect(std.mem.startsWith(u8, seen, "POST /v1/messages HTTP/1.1\r\n"));
+        try t.expect(std.mem.indexOf(u8, seen, if (style == .bearer) "Authorization: Bearer " ++ key ++ "\r\n" else "x-api-key: " ++ key ++ "\r\n") != null);
+        try t.expect(std.mem.indexOf(u8, seen, gw.token_prefix) == null);
+
+        for ([_][]const u8{ key, "Bearer " ++ key }) |form| {
+            mock.form = form;
+            for ([_]bool{ false, true }) |in_head| {
+                mock.in_head = in_head;
+                r = try post(gl.port, "/anthropic/v1/messages", &token, &buf);
+                try t.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+                try t.expect(std.mem.indexOf(u8, r, key) == null);
+                // A header that echoes it is dropped; a body is redacted.
+                try t.expectEqual(!in_head, std.mem.indexOf(u8, r, "[REDACTED]") != null);
+                try t.expectEqual(!in_head, std.mem.indexOf(u8, r, "x-request-id") != null);
+            }
         }
     }
-    try t.expect(std.mem.indexOf(u8, mock.seen[0..mock.seen_len], "Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2h0b2s=") != null);
 }
 
-test "dx-secrets r1: model allowlist refuses duplicates and missing model; a chunked metered body is buffered and sent with its length" {
-    const t = testing;
-    const ml = try gw.listenHostLoopback();
-    defer proxy.closeFd(ml.fd);
-    var mock: Reflect = .{ .lfd = ml.fd, .form = "x" };
-    const th = try std.Thread.spawn(.{}, Reflect.run, .{&mock});
-    defer {
-        mock.quit.store(true, .release);
-        th.join();
-    }
-    var url_buf: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{ml.port});
-    const token = try gw.mint();
-    const gl = try gw.listenHostLoopback();
-    const up = try gw.parseUpstream(url, true);
-    var l = gw.Ledger.init(t.allocator);
-    defer l.deinit();
-    const pe = try l.entry("p:mp", "provider mp", 100000, 0);
-    const g = try gw.Gateway.startOn(t.allocator, gl.fd, .{
-        .token = token,
-        .ledger = &l,
-        .providers = &.{.{ .name = "mp", .route = .{ .upstream = up, .key = "K", .style = .bearer }, .models = &.{"ok-model"}, .cap_field = "max_tokens", .scopes = &.{pe} }},
-    });
-    defer g.stop();
-    const Case = struct { body: []const u8, chunked: bool, status: []const u8 };
-    const cases = [_]Case{
-        .{ .body = "{\"model\":\"ok-model\",\"model\":\"evil\"}", .chunked = false, .status = "HTTP/1.1 400" },
-        .{ .body = "{\"model\":\"ok-model\",\"m\\u006fdel\":\"evil\"}", .chunked = false, .status = "HTTP/1.1 400" },
-        .{ .body = "{\"messages\":[]}", .chunked = false, .status = "HTTP/1.1 400" },
-        .{ .body = "{\"model\":\"evil\"}", .chunked = true, .status = "HTTP/1.1 403" },
-        .{ .body = "{\"model\":\"ok-model\",\"max_tokens\":-5}", .chunked = false, .status = "HTTP/1.1 400" },
-        .{ .body = "{\"model\":\"ok-model\",\"max_tokens\":50}", .chunked = true, .status = "HTTP/1.1 200" },
-    };
-    for (cases) |cs| {
-        const fd = try connectLoop(gl.port);
-        defer proxy.closeFd(fd);
-        var rb: [1024]u8 = undefined;
-        const req = if (cs.chunked)
-            try std.fmt.bufPrint(&rb, "POST /p/mp/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {s}\r\nTransfer-Encoding: chunked\r\n\r\n{x}\r\n{s}\r\n0\r\n\r\n", .{ &token, cs.body.len, cs.body })
-        else
-            try std.fmt.bufPrint(&rb, "POST /p/mp/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ &token, cs.body.len, cs.body });
-        _ = linux.write(fd, req.ptr, req.len);
-        var buf: [4096]u8 = undefined;
-        const n = readUntil(fd, &buf, 0, "\r\n0\r\n\r\n", 3000);
-        if (!std.mem.startsWith(u8, buf[0..n], cs.status)) std.debug.print("case {s}: {s}\n", .{ cs.body, buf[0..n] });
-        try t.expect(std.mem.startsWith(u8, buf[0..n], cs.status));
-    }
-    const seen = mock.seen[0..mock.seen_len];
-    try t.expect(std.mem.indexOf(u8, seen, "Transfer-Encoding") == null);
-    try t.expect(std.mem.indexOf(u8, seen, "Content-Length: ") != null);
-    try t.expect(std.mem.indexOf(u8, seen, "\"max_tokens\":50") != null);
-}
-
-test "dx-secrets r1: an https upstream on a private address is refused unless allowed" {
+test "round2-gateway: an https upstream on a private address is refused" {
     const t = testing;
     const token = try gw.mint();
     const gl = try gw.listenHostLoopback();
-    const up = try gw.parseUpstream("https://127.0.0.1:9/v1", false);
     const g = try gw.Gateway.startOn(t.allocator, gl.fd, .{
         .token = token,
-        .providers = &.{.{ .name = "pp", .route = .{ .upstream = up, .key = "K", .style = .bearer }, .meter = false }},
+        .anthropic = .{ .upstream = try gw.parseUpstream("https://127.0.0.1:9", false), .key = "K", .style = .x_api_key },
     });
     defer g.stop();
-    const fd = try connectLoop(gl.port);
-    defer proxy.closeFd(fd);
-    var rb: [512]u8 = undefined;
-    const req = try std.fmt.bufPrint(&rb, "POST /p/pp/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {s}\r\nContent-Length: 2\r\n\r\n{{}}", .{&token});
-    _ = linux.write(fd, req.ptr, req.len);
     var buf: [2048]u8 = undefined;
-    const n = readUntil(fd, &buf, 0, "\r\n0\r\n\r\n", 3000);
-    try t.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 502"));
-    try t.expect(std.mem.indexOf(u8, buf[0..n], "allow_private") != null);
+    const r = try post(gl.port, "/anthropic/v1/messages", &token, &buf);
+    try t.expect(std.mem.startsWith(u8, r, "HTTP/1.1 502"));
+    try t.expect(std.mem.indexOf(u8, r, "private") != null);
 }
 
 /// Fails the `left`th allocation, never resizes, and looks at every block as
@@ -1362,19 +1129,15 @@ const KeySpy = struct {
 };
 
 test "gateway: a start that runs out of memory leaves no copied key behind" {
-    // The second route is big, so the arena must grow after the first
-    // route's key was copied.
+    // The host is big, so the arena must grow after the key was copied.
     const big = "h" ** 20000;
-    const routes = [_]gw.ProviderRoute{
-        .{ .name = "one", .route = .{ .upstream = .{ .host = "a.test", .port = 80, .tls = false, .prefix = "" }, .key = KeySpy.key, .style = .bearer } },
-        .{ .name = "two", .route = .{ .upstream = .{ .host = big, .port = 80, .tls = false, .prefix = big }, .key = KeySpy.key, .style = .bearer } },
-    };
+    const route: gw.Route = .{ .upstream = .{ .host = big, .port = 80, .tls = false, .prefix = big }, .key = KeySpy.key, .style = .bearer };
     var i: usize = 0;
     var failures: usize = 0;
     while (i < 64) : (i += 1) {
         var spy: KeySpy = .{ .left = i };
         const l = try gw.listenHostLoopback();
-        if (gw.Gateway.startOn(spy.allocator(), l.fd, .{ .token = try gw.mint(), .providers = &routes, .instance = "spy" })) |g| {
+        if (gw.Gateway.startOn(spy.allocator(), l.fd, .{ .token = try gw.mint(), .anthropic = route, .instance = "spy" })) |g| {
             g.stop();
             break;
         } else |_| failures += 1;

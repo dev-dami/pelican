@@ -7,10 +7,6 @@
 #   PELICAN=/path/to/pelican bash tests/e2e/t_c8_chaos.sh [step...]
 #
 # Steps (TAP-style; exit 1 if any fail; no args = all):
-#   ghost   repeated governor evictions (idle) of 40 MB instances never wedge
-#           admission: the evicted bytes are credited by the next base
-#           reading, so resume/spawn keep working (was "queued by the
-#           governor (memory)" until a restart).
 #   oom     12 x 90 MB under host.memory 640 MiB: a parent OOM burst; the
 #           daemon survives and admission works afterwards.
 #   disk    data dir on a 32 MiB tmpfs, filled: hibernate leaves the real
@@ -31,7 +27,7 @@ PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/
 [[ $(id -u) -eq 0 ]] || { echo "skip: t_c8_chaos needs root (cgroup memory limits)"; exit 0; }
 [[ -w /sys/fs/cgroup ]] || { echo "skip: no writable cgroup v2"; exit 0; }
 
-steps=("$@"); [[ ${#steps[@]} -eq 0 ]] && steps=(ghost oom disk restart adopt full)
+steps=("$@"); [[ ${#steps[@]} -eq 0 ]] && steps=(oom disk restart adopt full)
 
 n=0 failed=0
 ok()    { n=$((n + 1)); echo "ok $n - $*"; }
@@ -142,29 +138,6 @@ max_active_instances = 16
 memory_default = "128MiB"
 memory_max = "256MiB"'
 
-step_ghost() {
-  setup ghost "$base_toml
-[hibernation]
-idle_timeout = \"1s\""
-  image
-  if ! dstart; then notok "ghost: daemon up"; diag "$(tail -n 20 "$work/daemon.log")"; return; fi
-  local k c bad=""
-  for k in 1 2 3 4; do P spawn g$k --image minimal -- sh -c "$HOLD" >/dev/null 2>&1 || bad="$bad spawn-g$k"; done
-  # 4 cycles x 4 instances x ~40 MB = ~640 MB of governor evictions, more
-  # than the high watermark (544 MiB): with the evicted bytes never
-  # credited, admission wedges in the last cycle.
-  for c in 1 2 3 4; do
-    for k in 1 2 3 4; do wait_state g$k evicted 30 || bad="$bad c$c-g$k-not-evicted($(state g$k))"; done
-    for k in 1 2 3 4; do
-      out="$(P resume g$k 2>&1)" || bad="$bad c$c-resume-g$k:[$out]"
-    done
-  done
-  if [[ -z "$bad" ]]; then ok "ghost: 16 idle evictions of 40 MB instances, every resume admitted"
-  else notok "ghost: admission after repeated evictions"; diag "$bad"; diag "$(grep -i governor "$work/daemon.log" | tail -n 10)"; fi
-  out="$(P spawn g5 --image minimal -- sleep 1000 2>&1)"
-  if [[ "$out" == *active* ]]; then ok "ghost: a fresh spawn is admitted after the cycles"; else notok "ghost: fresh spawn"; diag "$out"; fi
-}
-
 step_oom() {
   setup oom "$base_toml"
   image
@@ -206,14 +179,11 @@ step_disk() {
   local out st
   P spawn d1 --image minimal -- sh -c "sleep 100000; : $mark" >/dev/null 2>&1
   P spawn d2 --image minimal -- sh -c "sleep 100000; : $mark" >/dev/null 2>&1
-  P checkpoint d2 >/dev/null 2>&1
   fill_disk
   out="$(P hibernate d1 2>&1)"; st="$(state d1)"
   diag "hibernate on a full disk: $out"
   if [[ "$st" != active ]]; then ok "disk: a hibernate on a full disk leaves d1 $st, not active"; else notok "disk: d1 still active after a failed hibernate"; diag "$out"; fi
   if [[ "$out" == *evicted* || "$out" == *"no space left on device"* ]] && [[ "$out" != *WriteFailed* ]]; then ok "disk: hibernate says evicted or no space left on device"; else notok "disk: hibernate error text"; diag "$out"; fi
-  out="$(P checkpoint d2 2>&1)"
-  if [[ "$out" == *"no space left on device"* ]]; then ok "disk: checkpoint says no space left on device"; else notok "disk: checkpoint error text"; diag "$out"; fi
   # Small records land in the segment's last page until it is used up:
   # emit until the journal reports blocked.
   local seq_full="" js="" big; big="$(head -c 3000 /dev/zero | tr '\0' x)"
@@ -224,8 +194,7 @@ step_disk() {
   if [[ "$js" == *"blocked"*"no space left on device"* ]]; then ok "disk: status says journal blocked: no space left on device"; else notok "disk: journal status while full"; diag "$js"; fi
   rm -f "$PELICAN_DATA_DIR/fill"; sync
   # No restart: the next change retries the held journal batch.
-  out="$(P checkpoint d2 2>&1)"
-  if [[ "$out" == *checkpointed* ]]; then ok "disk: checkpoint works again once space is freed"; else notok "disk: checkpoint after freeing space"; diag "$out"; fi
+  P emit c8.retry >/dev/null 2>&1
   if P status 2>&1 | grep -q '^journal: ok'; then ok "disk: journal ok again without a restart"; else notok "disk: journal still not ok"; diag "$(P status 2>&1 | grep journal)"; fi
   out="$(P resume d1 2>&1)"
   if [[ "$out" == *"d1 active"* ]]; then ok "disk: d1 resumes"; else notok "disk: resume d1"; diag "$out"; fi
@@ -248,12 +217,15 @@ step_restart() {
   local out
   P spawn r1 --image minimal -- sh -c "sleep 100000; : $mark" >/dev/null 2>&1
   out="$(P spawn r2 --image minimal -- sh -c "echo ran > ran; sleep 100000; : $mark" 2>&1)"
-  diag "r2 spawn: $out (state $(state r2))"
-  # Daemon dies while r2 was never started (`created`).
+  if [[ "$out" == *"This server is full"* ]]; then ok "restart: a second instance is refused while the only slot is taken"; else notok "restart: r2 spawn on a full server"; diag "$out"; fi
+  P hibernate r1 >/dev/null 2>&1
+  P spawn r2 --image minimal -- sh -c "echo ran > ran; sleep 100000; : $mark" >/dev/null 2>&1
+  P hibernate r2 >/dev/null 2>&1
+  P write r2 ran </dev/null >/dev/null 2>&1
+  # Daemon dies while r2 is hibernated.
   dkill9; dstart
   out="$(state r2)"
-  if [[ "$out" == evicted ]]; then ok "restart: a never-started instance comes back hibernated"; else notok "restart: r2 state after restart is '$out'"; diag "$(tail -n 8 "$work/daemon.log")"; fi
-  P hibernate r1 >/dev/null 2>&1
+  if [[ "$out" == evicted ]]; then ok "restart: a hibernated instance comes back hibernated"; else notok "restart: r2 state after restart is '$out'"; diag "$(tail -n 8 "$work/daemon.log")"; fi
   out="$(P resume r2 2>&1)"
   local ran=""; for _ in $(seq 25); do ran="$(P read r2 ran 2>/dev/null)"; [[ "$ran" == ran ]] && break; sleep 0.2; done
   if [[ "$out" == *"r2 active"* && "$ran" == ran ]]; then ok "restart: resume launches its saved program"; else notok "restart: resume r2"; diag "$out / ran=$ran"; fi
@@ -322,7 +294,7 @@ step_adopt() {
 
 for s in "${steps[@]}"; do
   case "$s" in
-    ghost|oom|disk|restart|adopt|full) "step_$s" ;;
+    oom|disk|restart|adopt|full) "step_$s" ;;
     *) echo "t_c8_chaos: unknown step $s" >&2; exit 2 ;;
   esac
 done

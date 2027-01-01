@@ -10,9 +10,7 @@
 #   So "512M" = "512MiB" = 536870912 bytes, but "512MB" = 512000000 bytes.
 # Rates: bps, Kbps, Mbps, Gbps.
 # Change values with `pelican config set key=value [key=value ...]`: it checks the
-# whole result, writes the file, and reloads the daemon (--no-reload to skip).
-# After editing by hand run `pelican config reload`. Both say which settings did not
-# take effect live and why (some need a daemon restart); `pelican status` shows them.
+# whole result and writes the file. Config changes need a daemon restart.
 
 [host]
 # The share of this machine Pelican may use. It never assumes it owns the host.
@@ -34,41 +32,16 @@ data_dir = ""              # empty = platform default; --data-dir and PELICAN_DA
 memory_default = "1GiB"
 memory_min = "32MiB"
 memory_max = "4GiB"
-memory_elastic = true
 cpu_weight = 100           # cgroup cpu.weight, 1..10000
 storage_max = "5GiB"        # workspace+upper per instance: prjquota if the data fs has it, else scan + freeze
 inodes_max = 1000000       # files+dirs per instance under the same quota; 0 = no limit
 pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
 swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
 
-[scheduler]
-memory_high_watermark = 0.85   # need 0 < low < high < 1
-memory_low_watermark = 0.65
-# Defaults below suit one VPS with about 20 active agents.
-preemption = false         # true lets a starved request stop running work
-cross_owner_preemption = false   # true lets preemption stop another user's instance
-hard_limit_mode = "overcommit"  # or "strict": sum of hard caps always fits the host
-cooldown = "10s"           # no limit cut / eviction this soon after a change
-lend_reserve = 0.1         # share of memory never lent out, 0 <= x < 1
-backfill_window = "1m"     # small requests may pass a blocked one this long
-head_timeout = "3m"        # then a blocked request preempts or fails; "0s" = never
-resume_backoff = "30s"     # an evicted instance waits this long to resume (doubles)
-calm_ticks = 3             # calm samples that waive the resume backoff
-
 [hibernation]
 enabled = true
 idle_timeout = "5m"         # no CPU or IO activity this long -> hibernate
 hibernate_on_await = true
-compression = "lz4"        # "lz4" or "none"
-lazy_restore = true
-suspend_enabled = false    # freeze idle instances in memory before hibernating
-
-[gc]
-enabled = true                       # periodic disk GC of agent session transcripts (pelican gc runs it now)
-transcript_keep_days = 30            # transcripts of no live session older than this are deleted
-transcript_max_bytes_per_instance = "256MiB"   # over this, the oldest non-live transcripts go first
-closed_session_keep_days = 7         # transcripts of a closed session are deleted after this many days
-interval = "1h"                      # how often the periodic run starts
 
 [security]
 network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
@@ -85,52 +58,19 @@ uid_range = ""             # root, full rung: "<start>:<count>" host ids, one pe
 #                            # (default: only root and the daemon's own user)
 
 [agents]
-# Claude Code / Codex as per-turn agents (`pelican spawn <n> --agent claude`, `pelican turn`).
+# Claude Code as a per-turn agent (`pelican spawn <n> --agent claude`, `pelican turn`).
 claude = ""                # claude binary; "" = found in the daemon's PATH (symlinks resolved)
-codex = ""                 # native codex binary; "" = PATH (an npm wrapper is resolved)
 claude_base_url = ""       # API base URL override (trusted: the API key is sent there)
-codex_base_url = ""
 # API keys: files owned by the daemon user, mode 0600, read at each turn.
 creds.claude_api_key_file = ""
-creds.openai_api_key_file = ""
 creds.claude_oauth_token_file = ""   # instead of the API key (CLAUDE_CODE_OAUTH_TOKEN form)
-creds.codex_auth_json_file = ""      # ChatGPT login: the instance CAN read it (no gateway); off by default
 # Credential gateway: the keys above never enter an instance. Each turn's CLI gets a
 # per-instance placeholder token and talks to 127.0.0.1:3129 in its own netns; the
 # daemon swaps in the real key and forwards over TLS to these upstreams.
 gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
-gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
 gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
-gateway.max_request_body = "8MiB"    # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
+gateway.max_request_body = "8MiB"    # a body under max_tokens_per_day is buffered whole; larger: 413
 max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
-hooks_file = ""                    # Claude Code hooks JSON for every agent instance (codex reads the same schema)
-# MCP servers every agent instance gets (a spawn's --mcp <name>=... wins). Example:
-# [agents.mcp.docs]
-# command = "python3"                # stdio: runs inside the instance, cwd = the workspace
-# args = ["tools/mcp_docs.py"]
-# env = ["DOCS_DIR=/workspace/docs"]
-# [agents.mcp.github]
-# url = "https://api.githubcopilot.com/mcp/"   # remote: needs network = "allow" + egress_allow
-# headers = ["Authorization: Bearer <token>"]
-
-[governor]
-# Agent turn admission: only K turns run at once, the rest queue (fair across instances).
-max_live_turns = 0         # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn), learned
-turn_memory_estimate = "0"  # per-turn memory; "0" = per agent (claude 160MiB, codex 72MiB)
-cpu_pressure_max = 40.0    # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
-memory_pressure_max = 20.0 # memory.pressure full avg10 (%) that holds the queue; 0 = off
-max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
-queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
-# Park ladder for instances with a live program (dev server, interactive session).
-park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
-no_park = []               # instances never parked: names, or "prefix*"
-
-[metrics]
-# Prometheus text endpoint (GET /metrics): keep it on loopback. Read at daemon start.
-listen = ""                # "" = off; e.g. "127.0.0.1:9464"
-token_file = ""            # absolute path, 0600 file with a bearer token; "" = no auth
-per_instance = false       # instance/owner series; over HTTP only with token_file
-host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
 
 [limits]
 # Protocol limits are operator ceilings: a client asks per connection (hello.limits)
@@ -140,7 +80,7 @@ max_execs_per_connection = 16   # ceiling of running execs/turns per connection
 idle_connection = "1m"     # a silent connection with nothing streaming is closed
 max_prompt = "124KiB"       # inline turn prompt (one argv element); larger ones by upload
 max_prompt_upload = "8MiB"  # a prompt sent by upload (given to the agent on stdin)
-max_queued_prompts = "64MiB"   # prompt bytes held for queued turns and prompt uploads
+max_queued_prompts = "64MiB"   # prompt bytes held by prompt uploads
 max_raw_write = "16MiB"     # one-shot `write`; larger files by streaming upload
 max_upload = "4GiB"         # one streamed upload (upload.begin size)
 max_uploads = 8            # uploads open at once per connection
@@ -151,51 +91,6 @@ on_disconnect = "cancel"   # "cancel" kills a dropped client's execs; "detach" k
 proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
 max_durable_procs = 32     # durable processes (exec --detach) per instance
 auto_wake = false          # true: a turn or exec on a hibernated instance resumes it first
-
-# Harness adapters: any executable as an agent (`pelican spawn <n> --agent <name>`).
-# claude and codex are built in; [agents.claude] command = "..." is the same as
-# agents.claude = "..." above (keep one). Example:
-# [agents.aider]
-# command = "/opt/aider/bin/aider"   # absolute, or a name in the daemon's PATH
-# args = ["--yes-always", "--message-file", "{prompt_file}"]
-# resume_args = []           # turns that resume a session; empty = args
-# env = ["AIDER_ANALYTICS=false"]
-# protocol = "text"          # pelican-jsonl (default) | text (each stdout line is text)
-# session = "per-turn"       # per-turn (persistent needs the process manager, not yet)
-# prompt = "file"            # argv ({prompt}) | stdin | file ({prompt_file})
-# session_id = "none"        # event (a pelican-jsonl session line) | none
-# result = "exit-code"       # event (a pelican-jsonl result line) | exit-code (0 = ok)
-# max_line = "256KiB"        # longest stdout line kept
-# Placeholders: {prompt} {prompt_file} {session} {model} {workspace} {home};
-# a token whose {session} or {model} is unset is dropped. No shell.
-# provider = "openrouter"   # a [providers.*] table: the agent gets a placeholder
-# key_env = "OPENAI_API_KEY" #   token in key_env and http://127.0.0.1:<port>/p/<provider>
-# base_url_env = "OPENAI_API_BASE" # in base_url_env; the real key stays in the daemon
-
-# Providers and secrets (the credential gateway; values never enter an instance).
-# [secrets.or-key]
-# file = "/etc/pelican/secrets/openrouter"   # 0600, owned by the daemon user; or from_env = "VAR"
-# grant = ["*"]              # * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only)
-# [providers.openrouter]
-# preset = "openrouter"      # openrouter | gemini | glm | local (defaults below)
-# secret = "or-key"
-# upstream = ""              # preset's; local: http://<IP>:<port>/v1 (an IP you write down)
-# auth = ""                  # bearer | x-api-key | header:<Name> | query:<param> | none
-# calls = ""                 # anthropic | openai | openai-chat | any; extra_calls = ["POST /x"]
-# output_field = ""          # the body's output cap ("none" = none); output_insert = "true"
-# models = []                # allowed "model" values (empty = any)
-# headers = []               # non-secret extra headers, "Name: value"
-# grant = ["*"]
-# budget_tokens_per_day = 0  # provider-wide; also budget_requests_per_day,
-#                            # project_/instance_tokens_per_day, project_/instance_requests_per_day
-# allow_private = false      # https upstream on a loopback/private address
-# [projects.web]             # `spawn --project web`: listed owners only; project:web grants match it
-# owners = ["1000", "alice"] # uids or user names
-# [secrets.github]           # git over HTTPS: the instance's git is rewritten to the gateway
-# kind = "git-token"         # api-key (default) | git-token | header
-# file = "/etc/pelican/secrets/github"
-# hosts = ["github.com"]
-# grant = ["project:web"]
 
 # Networks (dx-net). Named policies for `spawn --network <name>`;
 # [instance.network] (same keys) replaces [security] network /
@@ -228,4 +123,3 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # relay_handshake_timeout_ms = 3000
 # relay_idle_timeout_s = 300
 # relay_dials_per_second = 20   # per instance namespace
-

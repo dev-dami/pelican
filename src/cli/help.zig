@@ -21,7 +21,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--network NAME] [--project NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--network NAME] [--agent KIND] [--model M] [--tools LIST] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -37,26 +37,13 @@ pub const commands = [_]Command{
     \\  --network NAME    a [networks.NAME] policy (outbound, ports, forward
     \\                    endpoints, project, unix sockets); default:
     \\                    [instance.network]
-    \\  --project NAME    join [projects.NAME] (only its listed owners may);
-    \\                    project: grants for providers and secrets match it
-    \\  --agent KIND      a per-turn agent instance (claude or codex): no
-    \\                    program; each `pelican turn` runs the CLI once
-    \\  --model M         agent model (default: the CLI's); codex offers
-    \\                    its shell tool only for a model it knows, e.g.
-    \\                    --model gpt-5.1-codex
+    \\  --agent claude    a per-turn Claude Code instance: no program; each
+    \\                    `pelican turn` runs the CLI once
+    \\  --model M         Claude model (default: the CLI's)
     \\  --tools LIST      claude tools allowed without a prompt (a,b,c)
-    \\  --mcp NAME=SPEC   an MCP server for this agent (repeatable). SPEC is a
-    \\                    command line (stdio: runs inside the instance), an
-    \\                    http(s) URL (remote: through the network policy), or
-    \\                    JSON {"command","args","env"} / {"url","headers"}
-    \\  --hooks FILE      Claude Code hooks JSON (codex reads the same schema);
-    \\                    the hooks run inside the instance
-    \\  --settings FILE   settings fragment (JSON) merged into the CLI's own
-    \\                    config; only known-safe keys (model, presentation,
-    \\                    checked env) are accepted, others are refused
     \\  --instructions FILE
-    \\                    written to the workspace as CLAUDE.md (claude) or
-    \\                    AGENTS.md (codex), which the CLI reads every turn
+    \\                    written to the workspace as CLAUDE.md, which Claude
+    \\                    reads every turn
     \\
     \\Example:
     \\  pelican spawn review-agent --memory 1G -- sleep infinity
@@ -131,14 +118,13 @@ pub const commands = [_]Command{
     \\
     },
     .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--prompt-file FILE] [--session S] [--timeout DURATION] [--wake] [--detach] [--json]", .body =
-    \\Runs the instance's agent CLI (claude or codex) once, headless, on
+    \\Runs the instance's Claude Code once, headless, on
     \\<prompt>, resuming the agent's session from the previous turn. The
     \\reply streams to stdout; tool calls and usage go to stderr. Between
     \\turns nothing runs in the instance. One turn at a time per instance.
-    \\Only governor.max_live_turns turns run at once on the host (auto by
-    \\default, from memory and CPU): a turn without a free slot waits in a
-    \\fair queue (stderr shows `[queued] position N`) and then streams.
-    \\Closing the client cancels a queued or running turn unless --detach.
+    \\A full server refuses the turn at once: every instance with a process
+    \\holds a hard memory cap, and nothing is queued.
+    \\Closing the client cancels a running turn unless --detach.
     \\Exit code: 0 when the agent reports success, 1 otherwise, 124 on a
     \\timeout.
     \\
@@ -149,7 +135,7 @@ pub const commands = [_]Command{
     \\  --timeout D       kill the turn (its whole process tree) after D,
     \\                    e.g. 90s, 10m (default: agents.turn_timeout)
     \\  --wake            resume a hibernated instance first
-    \\  --detach          return once the turn is queued or started; it
+    \\  --detach          return once the turn has started; it
     \\                    runs on after the client exits (follow it to
     \\                    its end with pelican await --until result <name>)
     \\  --json            print every event as a JSON line
@@ -198,38 +184,18 @@ pub const commands = [_]Command{
     },
     .{ .name = "proc input", .group = .instances, .summary = "write to a process's stdin", .usage = "proc input <name> <proc> [<text>] [--eof]" },
     .{ .name = "proc kill", .group = .instances, .summary = "signal a process (default TERM)", .usage = "proc kill <name> <proc> [--signal TERM|KILL|INT|HUP|STOP|CONT]" },
-    .{ .name = "session open", .group = .instances, .summary = "open another agent session in an instance", .usage = "session open <name> <session> --agent claude|codex [--model M] [--tools a,b]", .body =
+    .{ .name = "session open", .group = .instances, .summary = "open another agent session in an instance", .usage = "session open <name> <session> --agent claude [--model M] [--tools a,b]", .body =
     \\An instance holds any number of agent sessions, each with its own
-    \\agent, model, harness session and usage; `turn --session S` runs in
+    \\model, Claude session and usage; `turn --session S` runs in
     \\one. Turns of one instance still run one at a time.
     \\
     \\Example:
-    \\  pelican session open helper review --agent codex
+    \\  pelican session open helper review --agent claude
     \\  pelican turn helper "review the last commit" --session review
     \\
     },
     .{ .name = "session ls", .group = .instances, .summary = "list an instance's agent sessions", .usage = "session ls <name> [--json]" },
     .{ .name = "session close", .group = .instances, .summary = "forget an agent session", .usage = "session close <name> <session>" },
-    .{ .name = "gc", .group = .instances, .summary = "delete old agent session transcripts", .usage = "gc [<name>] [--dry-run] [--json]", .body =
-    \\Frees disk held by agent CLI session transcripts (claude's
-    \\.claude/projects, codex's .codex/sessions) in the agent home. Removes,
-    \\per instance: transcripts of closed sessions older than
-    \\[gc] closed_session_keep_days, transcripts of no live session older
-    \\than transcript_keep_days, then the oldest non-live ones while the
-    \\total is above transcript_max_bytes_per_instance. A live session's
-    \\transcript (the one a resume needs) and the workspace are never
-    \\touched; an instance with a running turn is skipped. Files are
-    \\deleted whole, never compressed.
-    \\
-    \\Without <name> it covers every instance you own (an admin: all).
-    \\--dry-run prints what would go and deletes nothing. The daemon also
-    \\runs this every [gc] interval.
-    \\
-    \\Example:
-    \\  pelican gc --dry-run
-    \\  pelican gc helper
-    \\
-    },
     .{ .name = "read", .group = .instances, .summary = "print a file from an instance", .usage = "read <name> <path> [--offset N] [--length N]", .body =
     \\Writes the contents of <path>, relative to the instance workspace,
     \\to stdout.
@@ -272,7 +238,7 @@ pub const commands = [_]Command{
     \\  --count N            wait for N events (default 1)
     \\  --until result       (EVENT is `result`; <topic> is then an agent
     \\                       instance's name) follow its running
-    \\                       or queued turn to the end (agent output as
+    \\                       turn to the end (agent output as
     \\                       `pelican turn` prints it, or JSON lines with
     \\                       --json); exit 0 if the turn succeeded, 1 if not.
     \\                       A turn that already ended: its last result
@@ -283,42 +249,6 @@ pub const commands = [_]Command{
     \\Example:
     \\  pelican await review.done --timeout 10m
     \\  pelican await --until result helper
-    \\
-    },
-    .{ .name = "checkpoint", .group = .instances, .summary = "snapshot an instance's writable state", .usage = "checkpoint <name> [<checkpoint>] | checkpoint create <name> [<checkpoint>] | checkpoint list <name> [--json] | checkpoint rm <name> <checkpoint>", .body =
-    \\Copies the instance's writable state (overlay upper, workspace, agent
-    \\home with the CLI session) into a named checkpoint (default c1, c2,
-    \\...), reflinked where the filesystem allows. Only between turns; a
-    \\running program is frozen for the copy. The instance's live usage plus
-    \\its checkpoints must fit instance.storage_max, and everything must fit
-    \\host.storage. `destroy` removes an instance's checkpoints.
-    \\
-    \\  create <name> [<ck>]    the explicit create form (an instance named
-    \\                          list, rm or create needs it); with no
-    \\                          operation this is what runs
-    \\  list <name>             the instance's checkpoints
-    \\  rm <name> <checkpoint>  remove one
-    \\  --json                  JSON output
-    \\
-    \\Example:
-    \\  pelican checkpoint helper before-refactor
-    \\  pelican restore helper before-refactor
-    \\
-    },
-    .{ .name = "restore", .group = .instances, .summary = "roll an instance back to a checkpoint", .usage = "restore <name> <checkpoint>", .body =
-    \\Stops the instance (a running turn is killed), replaces its upper,
-    \\workspace and agent home with the checkpoint's, and resumes it if it
-    \\was running. An agent's next turn resumes the checkpointed session.
-    \\
-    },
-    .{ .name = "fork", .group = .instances, .summary = "new instance from a checkpoint or the current state", .usage = "fork <name> <new> [--from CHECKPOINT]", .body =
-    \\Creates instance <new> (yours) with a copy of <name>'s state: its
-    \\current state, or checkpoint CHECKPOINT. The new instance gets its own
-    \\uid, its own gateway token, and its own CLI session: its first turn
-    \\forks the copied session (claude --fork-session, codex exec fork).
-    \\Agent and workspace-only instances can be forked.
-    \\
-    \\  --from CHECKPOINT   fork that checkpoint instead of the current state
     \\
     },
     .{ .name = "hibernate", .group = .instances, .summary = "release an instance's compute", .usage = "hibernate <name>", .body =
@@ -333,23 +263,6 @@ pub const commands = [_]Command{
     .{ .name = "status", .group = .instances, .summary = "show daemon or instance status", .usage = "status [<name>] [--json]", .body =
     \\Without <name>: daemon status, budget use and isolation rung.
     \\With <name>: state, image, memory and last activity of one instance.
-    \\
-    },
-    .{ .name = "top", .group = .daemon, .summary = "live view of the host and its instances", .usage = "top [--once] [--json] [--sort KEY] [--filter EXPR] [--interval 1s]", .body =
-    \\Refreshes every second over the daemon socket (raw ANSI, works over
-    \\plain ssh). Header: pool memory and headroom, swap, PSI, live turns /
-    \\K, queue depth and wait p50/p95, storage, gateway req/s and tokens.
-    \\Keys: q quit, s sort (S back), f filter, F clear filter, space refresh.
-    \\KEY: instance owner kind state mem cpu storage tokens last.
-    \\EXPR: state=turn, owner=1000, kind=codex (or just turn, 1000, codex).
-    \\Not a terminal, or --once: one plain snapshot; --json: the raw answer.
-    \\A non-admin sees only their own instances.
-    \\
-    },
-    .{ .name = "metrics", .group = .daemon, .summary = "print Prometheus metrics", .usage = "metrics [--per-instance] [--json]", .body =
-    \\The same text the optional [metrics] listen endpoint serves.
-    \\--per-instance adds instance/owner labelled series ([metrics]
-    \\per_instance turns them on for the endpoint too).
     \\
     },
     // Daemon.
@@ -386,27 +299,16 @@ pub const commands = [_]Command{
     \\Refuses to overwrite an existing file unless --force is given.
     \\
     },
-    .{ .name = "config set", .group = .config, .summary = "change settings and apply them", .usage = "config set [--config PATH] [--no-reload] <key>=<value>... | <key> <value>", .body =
+    .{ .name = "config set", .group = .config, .summary = "change settings", .usage = "config set [--config PATH] <key>=<value>... | <key> <value>", .body =
     \\Sets every key given, checks the whole resulting config (so related
-    \\keys can change together in any order), writes pelican.toml atomically
-    \\keeping comments, then reloads a running daemon (see config reload).
-    \\Nothing is written if the result is invalid. --no-reload only writes.
-    \\Exits non-zero when a setting did not take effect live.
+    \\keys can change together in any order) and writes pelican.toml
+    \\atomically, keeping comments. Nothing is written if the result is
+    \\invalid. The daemon reads the file when it starts: restart it to apply.
     \\Sizes take units: 512M, 1G, 6GiB.
     \\
     \\Examples:
     \\  pelican config set host.cpu=2.5 host.pids_max=20000
     \\  pelican config set host.memory=4GiB instance.memory_max=2GiB instance.memory_default=512MiB
-    \\
-    },
-    .{ .name = "config reload", .group = .config, .summary = "apply pelican.toml to the running daemon", .usage = "config reload", .body =
-    \\Loads pelican.toml into the running daemon (an invalid file is refused
-    \\and the old config kept). Host cpu, pids and swap limits are written at
-    \\once; host memory follows the governor. Prints "config reloaded" only
-    \\when every setting is live; otherwise it lists each one and why, and
-    \\exits 1 (a setting failed: a controller not enabled, a refused cap) or
-    \\3 (pending: a memory shrink, instances on the old launch policy, a
-    \\needed restart). `pelican status` and `doctor` show what is not live.
     \\
     },
     // Host.
@@ -415,7 +317,7 @@ pub const commands = [_]Command{
     \\                       build a base image (alias: build, or build --base
     \\                       KIND); agent = busybox + bash + git + CA certs
     \\                       (+ ssh, rg) copied from the host, for
-    \\                       claude/codex turns
+    \\                       claude turns
     \\  image extend BASE --with SPEC... [--name NAME]
     \\                       add layers; SPEC: dir:/abs/path, host:<binary>,
     \\                       bind:/host/path:/dst, node, python, zig
@@ -443,12 +345,28 @@ pub const commands = [_]Command{
     .{ .name = "diff", .group = .instances, .summary = "show what Claude changed in this repo's peck", .usage = "diff" },
     .{ .name = "apply", .group = .instances, .summary = "bring the peck's work back as branch pelican/<peck>", .usage = "apply" },
     .{ .name = "allow", .group = .instances, .summary = "let this repo's peck reach one domain, or list them", .usage = "allow [domain]" },
+    .{ .name = "preview", .group = .instances, .summary = "open the dev server running in this repo's peck", .usage = "preview [port]", .body =
+    \\Prints one link to the dev server Claude started in this repo's peck.
+    \\Open it in a browser within 2 minutes; it works once. Run the command
+    \\again for another browser or device. Give the port when several
+    \\servers are running.
+    \\
+    \\If the server has PELICAN_PREVIEW_DOMAIN set, the link is an https
+    \\address that also works on a phone (`pelican setup` shows how). If not,
+    \\it is a localhost address: over ssh, leave the command running while
+    \\you look, and press Ctrl-C to close it.
+    \\
+    \\For PELICAN_PREVIEW_DOMAIN, use a separate domain that hosts nothing
+    \\else (for example one bought just for this), not a subdomain of your
+    \\site: a peck's pages there could get past your sites' cookie protection.
+    \\
+    },
     .{ .name = "rm", .group = .instances, .summary = "remove this repo's peck", .usage = "rm" },
     .{ .name = "login", .group = .host, .summary = "use a pelican server over ssh", .usage = "login <destination>" },
     .{ .name = "logout", .group = .host, .summary = "forget the saved server", .usage = "logout" },
     .{ .name = "client", .group = .host, .summary = "print the laptop script", .usage = "client" },
     .{ .name = "setup", .group = .host, .summary = "check this server and install the Claude key", .usage = "setup [--key-file PATH]" },
-    .{ .name = "peck", .group = .host, .summary = "server verbs the laptop script calls", .usage = "peck open|put|get|list|rm|live|allow <id>", .hidden = true },
+    .{ .name = "peck", .group = .host, .summary = "server verbs the laptop script calls", .usage = "peck open|put|get|list|rm|live|allow|preview <id>", .hidden = true },
     // Info.
     .{ .name = "version", .group = .info, .summary = "print the version", .usage = "version [--verbose]", .body =
     \\  -v, --verbose   also print commit, target and build mode

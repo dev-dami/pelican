@@ -29,10 +29,25 @@ Run all of this as root.
    `agents.claude` in the config.
 6. **Start it:** `systemctl enable --now pelican`.
 7. **Check it:** `pelican doctor`. The `claude` and `claude key` lines should
-   have a tick. Lines about `codex` or a missing image do not matter for pecks.
+   have a tick. A missing image does not matter for pecks.
 
 Then set up the laptop as the README says. Use an ssh key: the laptop script
 opens more than one connection.
+
+## Preview links on your own domain
+
+This is optional: without it, `pelican preview` gives a localhost link over ssh.
+With it, the link is an https address that also works on a phone.
+
+Use a separate domain that hosts nothing else (for example one bought just for
+this), not a subdomain of your site. A preview runs the peck's code in your
+browser, and under your site's domain it could get past your sites' cookie and
+SameSite protection. Nothing checks this for you.
+
+Run `PELICAN_PREVIEW_DOMAIN=<that domain> pelican setup`: it prints what to add
+to the service, the DNS record, and a Caddy or nginx block. Both send requests
+to the daemon's Unix socket, `/run/pelican/preview.sock`, which the daemon makes
+when it starts, so the web server must run on the same machine.
 
 ## A new API key
 
@@ -64,7 +79,7 @@ What a new version can refuse:
 |---|---|
 | `protocol version mismatch with the daemon` | `systemctl restart pelican` |
 | `expected format 4` (the service will not start) | The data in `/var/lib/pelican` is from another version. It is not converted. Get your work out with the old version (`pelican apply`), then move the folder away and start again. |
-| `config reload refused`, or the service will not start, naming a setting | That setting was removed. The message says which line and what to do. Edit `/etc/pelican/pelican.toml`. |
+| The service will not start, naming a setting | That setting was removed. The message says which line and what to do. Edit `/etc/pelican/pelican.toml`. |
 
 ## Removing everything
 
@@ -108,7 +123,7 @@ the message says.
 
 **`Claude Code was not found on the server`**
 On the server: install it (step 2), run `pelican setup` again, then
-`pelican config reload`. Then `pelican run`; the repo is already in the peck.
+`sudo systemctl restart pelican`. Then `pelican run`; the repo is already in the peck.
 
 **`nothing was sent from this repo to this server; run `pelican run` first`**
 `diff` and `apply` need a peck made by `run`, from the same folder.
@@ -124,6 +139,10 @@ it and apply again: `git branch -m pelican/<peck> first-try`.
 
 **`branch pelican/<peck> is checked out`**
 Switch to another branch in that worktree, then `pelican apply` again.
+
+**`the preview listener could not be opened on ...`**
+The message ends with the reason. Fix it, then run `pelican preview` again. The
+daemon's log has the same line from when it started.
 
 **`this repo has no peck yet`** or **`peck not found`**
 `pelican run` makes one; then `allow` works.

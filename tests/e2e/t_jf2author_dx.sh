@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # jf2-author: the agent-author judge's DX notes, against a real daemon and
-# the local mock LLM (tests/e2e/a2_agent_mock.js), with real claude/codex.
+# the local mock LLM (tests/e2e/a2_agent_mock.js), with real claude.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_jf2author_dx.sh             # root: full rung
 #   PELICAN=/path/to/pelican bash tests/e2e/t_jf2author_dx.sh --rootless  # root re-runs it as temp user ptjfa<pid>: light rung
@@ -8,18 +8,17 @@
 # Checks: stdout/stderr are streamed (never pwrite at offset 0) so a
 # redirect after existing content keeps it; doctor reads the running
 # daemon's /proc/<pid>/environ to EOF (its PATH, not the default) and
-# checks the key files; claude turns stream text_delta; codex results carry
+# checks the key files; claude turns stream text_delta; results carry
 # the last message and tool_use.input is a JSON object; await --until result
 # follows a detached turn to its end; exec on an agent instance runs in it
 # and shares its workspace (dx-env); list/status wording; a missing instance is named; config set
 # 'k=""' writes an empty string; no key configured fails up front; the daily
-# budget refusal names the instance and the limit; queued turns get position
-# updates and the own-instance reason; a killed daemon is reported as a lost
-# connection.
+# budget refusal names the instance and the limit; a killed daemon is reported
+# as a lost connection.
 # Creates: mktemp dirs, cgroup /sys/fs/cgroup/pelican-test-jf2author-<pid>
 # (root), users ptsb<pid> (sandbox) / ptjfa<pid> (--rootless); removes
 # exactly those. No real API is called (fake keys, 127.0.0.1 only).
-# SKIP (exit 0) when node, claude or codex is missing.
+# SKIP (exit 0) when node, or claude is missing.
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PELICAN="${PELICAN:-$repo/zig-out/bin/pelican}"
 [[ -x "$PELICAN" ]] || { echo "t_jf2author: no binary at $PELICAN" >&2; exit 2; }
@@ -27,15 +26,8 @@ MOCK="${JFA_MOCK:-$repo/tests/e2e/a2_agent_mock.js}"
 
 find_bins() {
   command -v node >/dev/null || return 1
-  CL="${JFA_CLAUDE:-}"; CX="${JFA_CODEX:-}"
+  CL="${JFA_CLAUDE:-}";
   if [[ -z $CL ]]; then command -v claude >/dev/null || return 1; CL="$(readlink -f "$(command -v claude)")"; fi
-  if [[ -z $CX ]]; then
-    command -v codex >/dev/null || return 1
-    local js; js="$(readlink -f "$(command -v codex)")"
-    CX="$(dirname "$js")/../node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
-    [[ -x $CX ]] || CX="$js"
-    CX="$(readlink -f "$CX")"
-  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -44,7 +36,7 @@ find_bins() {
 # ---------------------------------------------------------------------------
 if [[ "${1:-}" == "--rootless" ]]; then
   [[ $(id -u) -eq 0 ]] || { echo "t_jf2author: --rootless is run as root" >&2; exit 2; }
-  find_bins || { echo "SKIP: needs node, claude, codex"; exit 0; }
+  find_bins || { echo "SKIP: needs node, claude"; exit 0; }
   command -v setpriv >/dev/null || { echo "SKIP: no setpriv"; exit 0; }
   rl_user="ptjfa$$"; rl_user="${rl_user:0:31}"; rl_created=0 rl_cg="/sys/fs/cgroup/pelican-test-jf2author-rl-$$" rl_cg_created=0
   rl_work="$(mktemp -d /tmp/pelican-jf2author-rl-XXXX)"
@@ -64,14 +56,6 @@ if [[ "${1:-}" == "--rootless" ]]; then
   cp "$PELICAN" "$rl_work/bin/pelican"; cp "${BASH_SOURCE[0]}" "$rl_work/bin/t.sh"; cp "$MOCK" "$rl_work/bin/mock.js"
   # Same filesystem: a hard link costs nothing (claude is ~400 MB).
   ln "$CL" "$rl_work/bin/claude" 2>/dev/null || cp "$CL" "$rl_work/bin/claude"
-  # codex finds its helpers next to it: link its whole vendored package dir.
-  cxpkg="$(dirname "$(dirname "$CX")")"
-  if [[ -f $cxpkg/codex-package.json ]]; then
-    cp -al "$cxpkg" "$rl_work/codexpkg" 2>/dev/null || cp -a "$cxpkg" "$rl_work/codexpkg"
-    rl_cx="$rl_work/codexpkg/bin/codex"
-  else
-    ln "$CX" "$rl_work/bin/codex" 2>/dev/null || cp "$CX" "$rl_work/bin/codex"; rl_cx="$rl_work/bin/codex"
-  fi
   chmod 755 "$rl_work" "$rl_work/bin"; chmod 644 "$rl_work/bin/mock.js"
   chown "$rl_user:" "$rl_work/home"
   mkdir "$rl_cg" && rl_cg_created=1 && echo 768M >"$rl_cg/memory.max"
@@ -79,12 +63,12 @@ if [[ "${1:-}" == "--rootless" ]]; then
   bash -c 'echo $$ >"$1/cgroup.procs"; shift; exec "$@"' _ "$rl_cg" \
     setpriv --reuid "$rl_user" --regid "$(id -g "$rl_user")" --clear-groups \
     env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$rl_work/home" JFA_WORK_PARENT="$rl_work/home" \
-    JFA_CLAUDE="$rl_work/bin/claude" JFA_CODEX="$rl_cx" JFA_MOCK="$rl_work/bin/mock.js" \
+    JFA_CLAUDE="$rl_work/bin/claude" JFA_MOCK="$rl_work/bin/mock.js" \
     PELICAN="$rl_work/bin/pelican" bash "$rl_work/bin/t.sh"
   exit $?
 fi
 
-find_bins || { echo "SKIP: needs node, claude, codex"; exit 0; }
+find_bins || { echo "SKIP: needs node, claude"; exit 0; }
 is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
 work="$(mktemp -d "${JFA_WORK_PARENT:-/tmp}/pelican-jf2author-XXXX")"; chmod 755 "$work"
 export PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_DIR="$work/run"
@@ -124,7 +108,7 @@ check() { local what="$1"; shift; if "$@"; then ok "$what"; else notok "$what"; 
 diag()  { sed 's/^/# /' <<<"$*"; }
 has_all() { local s="$1"; shift; local p; for p in "$@"; do grep -Eq -- "$p" <<<"$s" || return 1; done; }
 P()     { timeout 120 "$PELICAN" "$@"; }
-echo "# t_jf2author: uid=$(id -u) work=$work claude=$CL codex=$CX"
+echo "# t_jf2author: uid=$(id -u) work=$work claude=$CL"
 
 # --- 1. streamed stdout/stderr, no daemon needed ---------------------------
 { echo HEADER; "$PELICAN" version; "$PELICAN" nosuchcmd; } >"$work/v.log" 2>&1
@@ -137,9 +121,9 @@ mock_pid=$!
 for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.1; done
 mockset() { (exec 3<>/dev/tcp/127.0.0.1/$PORT; printf 'GET %s HTTP/1.0\r\n\r\n' "$1" >&3; cat <&3 >/dev/null); }
 
-key_cl="sk-ant-fake-$$-$RANDOM-claudekey"; key_cx="sk-fake-$$-$RANDOM-openaikey"
-printf '%s\n' "$key_cl" >"$work/etc/claude.key"; printf '%s\n' "$key_cx" >"$work/etc/openai.key"
-chmod 600 "$work/etc/claude.key" "$work/etc/openai.key"
+key_cl="sk-ant-fake-$$-$RANDOM-claudekey"
+printf '%s\n' "$key_cl" >"$work/etc/claude.key"
+chmod 600 "$work/etc/claude.key"
 cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
 [instance]
 memory_min = "32MiB"
@@ -153,21 +137,14 @@ $([[ $is_root -eq 1 ]] && echo "sandbox_user = \"$sb\"")
 
 [agents]
 claude = "$CL"
-codex = "$CX"
 claude_base_url = "http://127.0.0.1:$PORT"
-codex_base_url = "http://127.0.0.1:$PORT/v1"
 turn_timeout = "120s"
 
 [agents.creds]
 claude_api_key_file = "$work/etc/claude.key"
-openai_api_key_file = "$work/etc/openai.key"
 
 [agents.gateway]
 allow_http_loopback = true
-
-[governor]
-max_live_turns = 1
-queue_timeout = "150s"
 EOF
 
 if [[ $is_root -eq 1 ]]; then
@@ -192,20 +169,14 @@ check "doctor: claude found on the running daemon's PATH (pid $daemon_pid), not 
 check "doctor: no fallback to the built-in PATH" bash -c "! grep -q 'built-in PATH' <<<\"\$1\"" _ "$out" || diag "$out"
 check "doctor (no creds configured): says no API key is configured" grep -q "no API key configured for claude" <<<"$out" || diag "$out"
 out="$(P doctor 2>&1)"
-check "doctor: the claude and codex key files are readable by the daemon" has_all "$out" "claude key.*readable by the daemon" "codex key.*readable by the daemon" || diag "$out"
+check "doctor: the claude key file is readable by the daemon" has_all "$out" "claude key.*readable by the daemon" || diag "$out"
 
 # --- 3. streaming, result message, tool_use input ---------------------------
 for i in c1 c2 c3; do P spawn $i --agent claude >/dev/null 2>&1; done
-P spawn x1 --agent codex --model gpt-5.1-codex >/dev/null 2>&1
 # A session's first turn calls the mock's tool.
 P turn c1 "deltas-$$" --json >"$work/c1.json" 2>"$work/c1.err"
 check "claude: text_delta events arrive" grep -q '"c1.agent.text_delta"' "$work/c1.json" || diag "$(head -c 1500 "$work/c1.json")"
 check "claude: tool_use.input is a JSON object" grep -q '"c1.agent.tool_use".*"input":{' "$work/c1.json" || diag "$(grep tool_use "$work/c1.json" | head -2)"
-P turn x1 "codex-$$" --json >"$work/x1.json" 2>"$work/x1.err"
-res="$(tail -1 "$work/x1.json")"
-check "codex: result.message carries the last agent message (not empty)" has_all "$res" '"ok":true' '"message":"[^"]+' || diag "$res"
-check "codex: tool_use.input is {\"command\": ...}" grep -q '"x1.agent.tool_use".*"input":{"command":' "$work/x1.json" || diag "$(grep tool_use "$work/x1.json" | head -2)"
-check "codex: no text_delta (exec --json has none; documented)" bash -c "! grep -q 'agent.text_delta' '$work/x1.json'"
 { echo HEADER; P turn c2 "redir-$$"; } >"$work/redir.log" 2>&1; rc=$?
 check "turn >log 2>&1 after a header: header kept, session, tool, result lines all there" has_all "rc=$rc $(cat "$work/redir.log")" '^rc=0 ' '\[session\]' '^\[tool\]' '^\[result\] ok=true' || diag "$(cat "$work/redir.log")"
 check "turn >log 2>&1: HEADER is still the first line" test "$(head -1 "$work/redir.log")" = HEADER
@@ -240,7 +211,7 @@ check "exec on an agent instance: its writes are in the same instance (pelican r
 # The result event can arrive before the CLI tree has exited (state finishing).
 for _ in $(seq 150); do P list --json 2>/dev/null | jq -e '.instances[] | select(.name=="c1") | .state=="idle"' >/dev/null && break; sleep 0.1; done
 out="$(P list 2>&1)"
-check "list: AGENT column, idle agents" has_all "$out" 'AGENT' 'c1 +idle +claude' 'x1 +idle +codex' || diag "$out"
+check "list: AGENT column, idle agents" has_all "$out" 'AGENT' 'c1 +idle +claude' || diag "$out"
 out="$(P status c1 2>&1)"
 check "status: agent instance (per-turn), no 'no program'" has_all "$out" 'state: +idle' 'agent instance \(per-turn\)' || diag "$out"
 check "status: shows the last turn (jf2-chaos2)" grep -q '^last turn: ok' <<<"$out" || diag "$out"
@@ -253,12 +224,22 @@ out="$(P status 2>&1)"
 check "status: no empty 'degraded:' heading" bash -c "! grep -A1 '^degraded:' <<<\"\$1\" | tail -1 | grep -qv '^  - '" _ "$out" || diag "$out"
 
 # --- 9/4. config set k="", no key, creds errors ------------------------------
+# The config is read at start: a change takes a restart.
+restart_daemon() {
+  kill "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
+  (umask 022; exec "$PELICAN" "${dargs[@]}") >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  for _ in $(seq 100); do P status >/dev/null 2>&1 && return 0; sleep 0.1; done
+  notok "daemon restart"; diag "$(tail -20 "$logf")"
+}
 out="$(P config set 'agents.creds.claude_api_key_file=""' 'agents.claude_base_url=""' 2>&1)"; rc=$?
-check "config set k=\"\" reloads" test $rc -eq 0 || diag "$out"
+check "config set k=\"\" succeeds" test $rc -eq 0 || diag "$out"
 check "config set k=\"\" writes an empty string" grep -qx 'claude_api_key_file = ""' "$PELICAN_CONFIG_DIR/pelican.toml" || diag "$(grep claude_ "$PELICAN_CONFIG_DIR/pelican.toml")"
+restart_daemon
 out="$(P turn c1 "nokey-$$" 2>&1)"; rc=$?
 check "no key configured: the turn fails up front, naming [agents.creds]" has_all "rc=$rc $out" '^rc=1 ' 'no API key configured for claude: set \[agents.creds\]' || diag "$out"
 P config set "agents.creds.claude_api_key_file=$work/etc/missing.key" "agents.claude_base_url=http://127.0.0.1:$PORT" >/dev/null 2>&1
+restart_daemon
 out="$(P turn c1 "missingkey-$$" 2>&1)"
 check "an unreadable key file: the caller gets a generic message (no path, no errno)" bash -c '[[ "$1" == *"the daemon'"'"'s API key for claude is unreadable"* && "$1" != *missing.key* && "$1" != *NOENT* ]]' _ "$out" || diag "$out"
 check "an unreadable key file: the daemon log names the file and the errno" has_all "$(cat "$logf")" "$work/etc/missing.key" 'NOENT' || diag "$(tail -5 "$logf")"
@@ -266,32 +247,11 @@ P config set "agents.creds.claude_api_key_file=$work/etc/claude.key" >/dev/null 
 
 # --- 4. daily budget -----------------------------------------------------------
 P config set agents.max_tokens_per_day=1 >/dev/null 2>&1
-out="$(P turn x1 "over-budget-$$" 2>&1)"; rc=$?
-check "over budget: the turn's error names the instance and max_tokens_per_day" has_all "rc=$rc $out" '^rc=1 ' 'daily token budget for instance x1 reached \(max_tokens_per_day=1\); resets at 00:00 UTC' || diag "rc=$rc ${out:0:1500}"
+restart_daemon
+out="$(P turn c1 "over-budget-$$" 2>&1)"; rc=$?
+check "over budget: the turn's error names the instance and max_tokens_per_day" has_all "rc=$rc $out" '^rc=1 ' 'daily token budget for instance c1 reached \(max_tokens_per_day=1\); resets at 00:00 UTC' || diag "rc=$rc ${out:0:1500}"
 P config set agents.max_tokens_per_day=0 >/dev/null 2>&1
-
-# --- 10. queue position updates and the own-instance reason -------------------
-mockset "/__set?secs=3"
-P turn c1 "q1-$$" >"$work/q1.out" 2>"$work/q1.err" &
-q1=$!
-for _ in $(seq 50); do grep -q '\[session\]' "$work/q1.err" 2>/dev/null && break; sleep 0.2; done
-P turn c1 "q2-$$" >"$work/q2.out" 2>"$work/q2.err" &
-q2=$!
-sleep 0.5
-P turn c2 "q3-$$" >"$work/q3.out" 2>"$work/q3.err" &
-q3=$!
-sleep 0.5
-P turn c3 "q4-$$" >"$work/q4.out" 2>"$work/q4.err" &
-q4=$!
-sleep 0.5
-P turn c2 "q5-$$" >"$work/q5.out" 2>"$work/q5.err" &
-q5=$!
-wait $q1 $q2 $q3 $q4 $q5
-check "a turn behind its own busy instance says so" grep -q "waiting for this instance's current turn" "$work/q2.err" || diag "$(cat "$work/q2.err")"
-# Four wait behind one slot: whatever the fair order, a turn still waiting
-# moves up as others start, and is told.
-check "a queued turn got a position update when its place changed" grep -q '\[queued\] now position [1-3] of' "$work"/q[2-5].err || diag "$(cat "$work"/q[2-5].err)"
-mockset "/__set?secs=1"
+restart_daemon
 
 # --- 8. a killed daemon -------------------------------------------------------
 # The mock holds this reply open until its client goes away, so the reply

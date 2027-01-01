@@ -56,11 +56,9 @@ if grep -q 'sandbox_user' <<<"$tmpl"; then
 else
   echo "[untested] pelican.toml vs default_template: this tree's src/config predates the h-c1 keys"
 fi
-for k in allow_host_exec sandbox_user socket_group hard_limit_mode cooldown lend_reserve backfill_window \
-  head_timeout resume_backoff calm_ticks suspend_enabled; do
+for k in allow_host_exec sandbox_user socket_group; do
   grep -Eq "^#? ?$k =" "$repo/packaging/pelican.toml" || fail "pelican.toml lacks $k"
 done
-grep -qx 'preemption = false .*' "$repo/packaging/pelican.toml" || fail "pelican.toml: preemption default is not false"
 # The daemon (as root) refuses a config in a group/other-writable dir or one
 # that is not root-owned 0644 or stricter: the installer writes exactly that.
 R="$T/cfgmode"

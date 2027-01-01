@@ -12,7 +12,6 @@ pub const isolation = @import("isolation/root.zig");
 pub const instance = @import("instance/root.zig");
 pub const store = @import("store/root.zig");
 pub const events = @import("events/root.zig");
-pub const governor = @import("governor/root.zig");
 pub const protocol = @import("protocol/root.zig");
 pub const daemon = @import("daemon/root.zig");
 pub const client = @import("client/root.zig");
@@ -39,11 +38,6 @@ fn viaClient(comptime method: protocol.Method) CmdFn {
             return client.cmd(ctx, method, args);
         }
     }.run;
-}
-
-/// `config set` writes the file, then reloads a running daemon.
-fn configSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
-    return config.cmdSetWith(ctx, args, client.reloadAfterSet);
 }
 
 /// A public peck command: the embedded script runs with `verb` as `$1` and
@@ -79,9 +73,6 @@ pub const routes = [_]Route{
     .{ .name = "write", .run = viaClient(.write) },
     .{ .name = "emit", .run = viaClient(.emit) },
     .{ .name = "await", .run = viaClient(.await) },
-    .{ .name = "checkpoint", .run = viaClient(.checkpoint) },
-    .{ .name = "restore", .run = viaClient(.restore) },
-    .{ .name = "fork", .run = viaClient(.fork) },
     .{ .name = "hibernate", .run = viaClient(.hibernate) },
     .{ .name = "resume", .run = viaClient(.@"resume") },
     .{ .name = "destroy", .run = viaClient(.destroy) },
@@ -91,6 +82,7 @@ pub const routes = [_]Route{
     .{ .name = "diff", .run = scriptVerb("diff") },
     .{ .name = "apply", .run = scriptVerb("apply") },
     .{ .name = "allow", .run = scriptVerb("allow") },
+    .{ .name = "preview", .run = scriptVerb("preview") },
     .{ .name = "login", .run = scriptVerb("login") },
     .{ .name = "logout", .run = scriptVerb("logout") },
     .{ .name = "peck", .run = peck.cmd },
@@ -105,14 +97,10 @@ pub const routes = [_]Route{
     .{ .name = "session open", .run = viaClient(.session_open) },
     .{ .name = "session ls", .run = viaClient(.session_list) },
     .{ .name = "session close", .run = viaClient(.session_close) },
-    .{ .name = "gc", .run = viaClient(.gc) },
-    .{ .name = "top", .run = client.top.cmdTop },
     .{ .name = "term", .run = client.term.cmdTerm },
-    .{ .name = "metrics", .run = client.top.cmdMetrics },
     .{ .name = "config get", .run = config.cmdGet },
-    .{ .name = "config set", .run = configSet },
+    .{ .name = "config set", .run = config.cmdSet },
     .{ .name = "config init", .run = config.cmdInit },
-    .{ .name = "config reload", .run = viaClient(.config_reload) },
     .{ .name = "image", .run = images.cmd },
     .{ .name = "doctor", .run = platform.cmdDoctor },
     .{ .name = "version", .run = cli.cmdVersion },
@@ -207,10 +195,10 @@ pub fn main(init: std.process.Init) u8 {
 test "every documented command routes" {
     const want = [_][]const []const u8{
         &.{"daemon"},     &.{"spawn"},   &.{"exec"},          &.{"read"},
-        &.{"write"},      &.{"emit"},    &.{"await"},         &.{"checkpoint"},
+        &.{"write"},      &.{"emit"},    &.{"await"},        
         &.{"hibernate"},  &.{"resume"},  &.{"destroy"},       &.{"list"},
-        &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "reload" }, &.{ "config", "init" },
-        &.{"image"},      &.{"doctor"},  &.{"version"},       &.{"top"},
+        &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "init" },
+        &.{"image"},      &.{"doctor"},  &.{"version"},      
     };
     for (want) |argv| try std.testing.expect(match(argv) != null);
     try std.testing.expect(match(&.{"nope"}) == null);
@@ -252,6 +240,7 @@ test "peck card: the peck, client, setup and script routes exist" {
         &.{"logout"},
         &.{"rm"},
         &.{"allow"},
+        &.{ "preview", "5173" },
         &.{"list"},
     }) |argv| try std.testing.expect(match(argv) != null);
     // A two-word engine route still wins over the single `peck` route.
@@ -264,5 +253,4 @@ test "peck card: the peck, client, setup and script routes exist" {
 test {
     // Pull in every module's tests.
     std.testing.refAllDecls(@This());
-    _ = @import("agents_native_test.zig");
 }
