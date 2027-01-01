@@ -11,9 +11,10 @@ const Ctx = @import("../ctx.zig").Ctx;
 const protocol = @import("../protocol/root.zig");
 const term = @import("term.zig");
 const Client = @import("root.zig").Client;
+const peck = @import("peck.zig");
 
 const live_usage = "pelican peck live <id> [-- \"prompt\"]";
-const allow_usage = "pelican peck allow <id> <domain>";
+const allow_usage = "pelican peck allow <id> [domain]";
 
 /// The daemon process name of the live screen.
 const proc_name = "claude";
@@ -60,11 +61,26 @@ fn startParams(a: std.mem.Allocator, instance: []const u8, size: term.Size, prom
     return o.value();
 }
 
+/// No domain asks for the list.
 fn allowParams(a: std.mem.Allocator, instance: []const u8, domain: []const u8) error{OutOfMemory}!std.json.Value {
     var o = protocol.Obj.init(a);
     try o.str(a, "instance", instance);
     try o.str(a, "domain", domain);
     return o.value();
+}
+
+/// What `allow` did, or (no `added`) what the peck may reach.
+fn writeAllowed(w: *std.Io.Writer, id: []const u8, added: ?[]const u8, domains: []const std.json.Value) !void {
+    if (added) |d| {
+        try w.print("peck {s} may now reach {s}\n", .{ id, d });
+        return;
+    }
+    if (domains.len == 0) {
+        try w.print("peck {s} can reach no site, only the model. Allow one: pelican allow pypi.org\n", .{id});
+        return;
+    }
+    try w.print("peck {s} can reach the model and:\n", .{id});
+    for (domains) |d| if (d == .string) try w.print("  {s}\n", .{d.string});
 }
 
 const Started = enum { show, fail };
@@ -112,19 +128,18 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         return 1;
     };
     if (startOutcome(started.@"error") == .fail) {
-        const e = started.@"error".?;
-        try ctx.err.print("pelican peck live: {s} ({s})\n", .{ e.message, e.code });
+        try ctx.err.print("pelican: {s}\n", .{try peck.plainMessage(a, parsed.id, started.@"error".?)});
         return 1;
     }
     if (started.@"error" != null and parsed.prompt != null)
-        try ctx.err.print("pelican peck live: Claude is already running in this peck; reconnecting without sending the prompt.\n", .{});
+        try ctx.err.print("pelican: Claude is already running in this peck; reconnecting without sending the prompt.\n", .{});
     try ctx.out.flush();
     try ctx.err.flush();
     // The record this terminal talks to: on a reconnect the list names it.
     var serial = protocol.getU64(started.result orelse .null, "serial") orelse 0;
     if (serial == 0) serial = term.procSerial(a, &ca, inst, proc_name);
     if (serial == 0) {
-        try ctx.err.print("pelican peck live: Claude ended before this terminal could attach; run it again\n", .{});
+        try ctx.err.print("pelican: Claude ended before this terminal could attach; run `pelican run` again\n", .{});
         return 1;
     }
 
@@ -158,13 +173,19 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     try o.int(a, "serial", serial);
     try o.int(a, "since", 0);
     const res = ca.callStream(a, .proc_attach, o.value(), &out, term.onChunk);
+    // Back to the screen and the cursor from before Claude's, so what is
+    // printed next does not overwrite what was said there. `out` drops writes
+    // after a detach, so this goes to the terminal directly.
+    if (raw) |*r| if (r.out >= 0 and out.alt and term.writable(r.out)) {
+        _ = linux.write(r.out, "\x1b[?1049l", 8);
+    };
     if (raw) |*r| r.leave();
     raw = null;
     const r = res catch {
         if (in.detached.load(.acquire) and !in.lost.load(.acquire)) {
             // A stuck stderr must not keep a detached client around.
             if (!term.writable(2)) return 0;
-            try ctx.err.print("\r\nDetached from Claude.\n", .{});
+            try ctx.err.print("\r\nDetached from Claude. It keeps working; `pelican run` brings you back.\n", .{});
             if (in.unsent > 0) try ctx.err.print("The last {d} bytes you typed were not sent: Claude is not reading.\n", .{in.unsent});
             return 0;
         }
@@ -173,7 +194,7 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         return 1;
     };
     if (r.@"error") |e| {
-        try ctx.err.print("\r\npelican peck live: {s} ({s})\n", .{ e.message, e.code });
+        try ctx.err.print("\r\npelican: {s}\n", .{try peck.plainMessage(a, parsed.id, e)});
         return 1;
     }
     return exitCode(r.result);
@@ -181,21 +202,26 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
 
 pub fn cmdAllow(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const a = ctx.arena;
-    if (args.len != 2 or !validId(args[0]) or args[1].len == 0 or !std.unicode.utf8ValidateSlice(args[1])) {
+    const domain: []const u8 = if (args.len == 2) args[1] else "";
+    if (args.len < 1 or args.len > 2 or !validId(args[0]) or (args.len == 2 and domain.len == 0) or !std.unicode.utf8ValidateSlice(domain)) {
         try ctx.err.print("usage: {s}\n", .{allow_usage});
         return 64;
     }
-    const params = try allowParams(a, try instanceName(a, args[0]), args[1]);
+    const params = try allowParams(a, try instanceName(a, args[0]), domain);
     var c = (try term.connect(ctx, a)) orelse return 1;
     defer c.close();
     const r = c.call(a, .peck_allow, params) catch |e| {
-        try ctx.err.print("pelican peck allow: {s}\n", .{@errorName(e)});
+        try ctx.err.print("pelican: lost the connection to the server's daemon ({s}); try again\n", .{@errorName(e)});
         return 1;
     };
     if (r.@"error") |e| {
-        try ctx.err.print("pelican peck allow: {s} ({s})\n", .{ e.message, e.code });
+        try ctx.err.print("pelican: {s}\n", .{try peck.plainMessage(a, args[0], e)});
         return 1;
     }
+    const list = protocol.getField(r.result orelse .null, "domains");
+    // The daemon took it, so it is one name: lower case, no trailing dot.
+    const added = if (domain.len == 0) null else try std.ascii.allocLowerString(a, std.mem.trimEnd(u8, domain, "."));
+    try writeAllowed(ctx.out, args[0], added, if (list != null and list.? == .array) list.?.array.items else &.{});
     return 0;
 }
 
@@ -242,6 +268,19 @@ test "pecks live: proc.start and peck.allow payloads name peck-<id>" {
     try testing.expectEqualStrings("example.com", protocol.getStr(al, "domain").?);
 }
 
+test "peck allow: says what it did, or lists what the peck may reach" {
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try writeAllowed(&aw.writer, "web", "pypi.org", &.{});
+    try testing.expectEqualStrings("peck web may now reach pypi.org\n", aw.written());
+    aw.clearRetainingCapacity();
+    try writeAllowed(&aw.writer, "web", null, &.{});
+    try testing.expectEqualStrings("peck web can reach no site, only the model. Allow one: pelican allow pypi.org\n", aw.written());
+    aw.clearRetainingCapacity();
+    try writeAllowed(&aw.writer, "web", null, &.{ .{ .string = "a.org" }, .{ .string = "b.org" } });
+    try testing.expectEqualStrings("peck web can reach the model and:\n  a.org\n  b.org\n", aw.written());
+}
+
 test "pecks live: only the live duplicate reconnects; exit codes" {
     try testing.expectEqual(Started.show, startOutcome(null));
     try testing.expectEqual(Started.show, startOutcome(.{ .code = "exists", .message = already_live }));
@@ -268,7 +307,8 @@ test "pecks live: usage errors exit 64 before touching a daemon" {
     var ctx = @import("../ctx.zig").testing(&out.writer, &out.writer, &env);
     try testing.expectEqual(@as(u8, 64), try cmdLive(&ctx, &.{"Not Valid"}));
     try testing.expectEqual(@as(u8, 64), try cmdLive(&ctx, &.{ "x", "--", "\xff" }));
-    try testing.expectEqual(@as(u8, 64), try cmdAllow(&ctx, &.{"x"}));
+    try testing.expectEqual(@as(u8, 64), try cmdAllow(&ctx, &.{}));
+    try testing.expectEqual(@as(u8, 64), try cmdAllow(&ctx, &.{ "x", "" }));
     try testing.expectEqual(@as(u8, 64), try cmdAllow(&ctx, &.{ "Bad", "example.com" }));
 }
 

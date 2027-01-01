@@ -442,7 +442,7 @@ pub const commands = [_]Command{
     .{ .name = "run", .group = .instances, .summary = "run Claude Code on this repo, in its own peck", .usage = "run [\"prompt\"]" },
     .{ .name = "diff", .group = .instances, .summary = "show what Claude changed in this repo's peck", .usage = "diff" },
     .{ .name = "apply", .group = .instances, .summary = "bring the peck's work back as branch pelican/<peck>", .usage = "apply" },
-    .{ .name = "allow", .group = .instances, .summary = "let this repo's peck reach one domain", .usage = "allow <domain>" },
+    .{ .name = "allow", .group = .instances, .summary = "let this repo's peck reach one domain, or list them", .usage = "allow [domain]" },
     .{ .name = "rm", .group = .instances, .summary = "remove this repo's peck", .usage = "rm" },
     .{ .name = "login", .group = .host, .summary = "use a pelican server over ssh", .usage = "login <destination>" },
     .{ .name = "logout", .group = .host, .summary = "forget the saved server", .usage = "logout" },

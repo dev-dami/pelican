@@ -13,7 +13,7 @@ pelican login you@vps      # once, on the laptop
 pelican run ["prompt"]     # in a git repo: copy it over, open the real Claude Code screen in its peck
 pelican diff               # what Claude changed
 pelican apply              # bring it back as git branch pelican/<peck>
-pelican list | rm | allow <domain>
+pelican list | rm | allow [domain]   # no domain lists them
 pelican setup              # on the server
 ```
 
@@ -34,7 +34,7 @@ implementation. `pelican client` prints it, which is how a laptop installs it.
 | `pelican peck get <id>` | commits Claude's leftover changes inside the peck, writes a git bundle to stdout | path |
 | `pelican peck list [--json]`, `pelican peck rm <id>` | | path |
 | `pelican peck live <id> [-- "prompt"]` | the live Claude screen on this terminal; starts Claude, or reconnects if it is running | engine |
-| `pelican peck allow <id> <domain>` | let this peck reach one domain, without losing its files or conversation | engine |
+| `pelican peck allow <id> [domain]` | let this peck reach one domain, without losing its files or conversation; without one, list them | engine |
 
 `<id>` is `[a-z0-9-]{1,32}`: the folder name plus a short hash of machine and path. The machine is a random id made
 once in the state dir (`~/.local/state/pelican/machine-id`), not the host name, which changes on a Mac.
@@ -55,6 +55,15 @@ CLI arguments (it may be empty). The daemon picks the binary, environment, gatew
 6. Closing the terminal or losing ssh must not stop Claude. `run` reconnects.
 7. No KVM, no VMs, no LVM, no special disk setup.
 8. Never weaken an isolation, seccomp, Landlock, uid or path check to make something pass.
+
+## What the laptop remembers
+
+Outside the repo, per server and peck: the commit sent, every tree the peck is known to have held (sent, and each result
+fetched back), and the commit the last `apply` made.
+
+- A later `run` compares the working tree's id with those trees. No match prints one line: the peck has an older copy.
+- `apply` moves an existing branch only if it is where the last `apply` left it, or is an ancestor of the new work, and no
+  worktree is using it. Otherwise it refuses.
 
 ## Speed
 

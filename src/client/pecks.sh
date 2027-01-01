@@ -12,6 +12,8 @@ root=
 id=
 base_file=
 pending_file=
+trees_file=
+applied_file=
 checked=
 format=
 
@@ -33,7 +35,7 @@ die() {
 usage() {
 	cat >&2 <<'EOF'
 usage: pelican login <destination> | logout
-       pelican run [prompt] | diff | apply | list | rm | allow <domain>
+       pelican run [prompt] | diff | apply | list | rm | allow [domain]
 EOF
 	exit 64
 }
@@ -164,11 +166,21 @@ remote() {
 		line="$line $(quote_arg "$arg")"
 	done
 	if sockets=$(control_dir); then
-		ssh "$tty" -o ControlMaster=auto -o "ControlPath=$sockets/%C" -o ControlPersist=60 \
-			-- "$dest" "$line"
+		set -- -o ControlMaster=auto -o "ControlPath=$sockets/%C" -o ControlPersist=60
 	else
-		ssh "$tty" -o ControlMaster=no -o ControlPath=none -- "$dest" "$line"
+		set -- -o ControlMaster=no -o ControlPath=none
 	fi
+	if [ "$tty" != -t ]; then
+		ssh "$tty" "$@" -- "$dest" "$line"
+		return
+	fi
+	# A terminal session ends with "... to <host> closed." on stderr even when
+	# all is well. Everything else ssh says there is passed on.
+	make_tmp
+	ssh "$tty" "$@" -- "$dest" "$line" 2>"$tmp/ssh.err"
+	status=$?
+	LC_ALL=C grep -v -e '^Shared connection to .* closed\.' -e '^Connection to .* closed\.' "$tmp/ssh.err" >&2
+	return "$status"
 }
 
 # Exits with the contract's status (64 usage, 1 failure) after a failed remote.
@@ -238,6 +250,9 @@ repo_id() {
 	state_dir=$state_home/pecks
 	base_file=$state_dir/$key-$id.base
 	pending_file=$state_dir/$key-$id.pending
+	# Every tree the peck is known to have held, and what `apply` last made.
+	trees_file=$state_dir/$key-$id.trees
+	applied_file=$state_dir/$key-$id.applied
 }
 
 # Writes one line to a file atomically.
@@ -280,11 +295,11 @@ check_repo() {
 	checked=true
 }
 
-# Builds $tmp/send.bundle: HEAD plus every uncommitted and untracked file that
-# is not ignored, as refs/heads/pelican. Sets snap. The real index, objects and
-# refs are left alone.
-snapshot() {
-	check_repo
+# Stages every tracked and untracked file that is not ignored in a throwaway
+# index and object store, and writes the tree's id to $tmp/tree. The real
+# index, objects and refs are left alone. Sets bare.
+work_tree() {
+	format=${format:-$(g rev-parse --show-object-format)} || die 'cannot read the repository'
 	objects=$(g rev-parse --git-path objects) || die 'cannot find the object store'
 	objects=$(CDPATH='' cd -- "$objects" && pwd -P) || die 'cannot find the object store'
 	bare=$tmp/snap.git
@@ -294,13 +309,7 @@ snapshot() {
 	mkdir -p "$bare/objects/info" || die 'cannot create the snapshot store'
 	printf '%s\n' "$objects" >"$bare/objects/info/alternates" || die 'cannot create the snapshot store'
 
-	parent=$(g rev-parse -q --verify 'HEAD^{commit}') || parent=
 	index=$(g rev-parse --git-path index) || die 'cannot find the index'
-	who=$(g config user.name) || who=
-	mail=$(g config user.email) || mail=
-	if [ -z "$who" ] || [ -z "$mail" ]; then
-		who=Pelican mail=pelican@localhost
-	fi
 	sparse=
 	[ "$(g config --bool core.sparseCheckout)" != true ] || sparse=--sparse
 	(
@@ -318,7 +327,30 @@ snapshot() {
 		if LC_ALL=C grep -q '^160000 ' "$tmp/staged"; then
 			exit 2
 		fi
-		tree=$(g write-tree) || exit 1
+		g write-tree >"$tmp/tree" || exit 1
+	)
+	case $? in
+	0) ;;
+	2) die 'submodules and nested git repositories are not supported yet' ;;
+	*) die 'could not snapshot the repository' ;;
+	esac
+	IFS= read -r tree <"$tmp/tree" || die 'could not snapshot the repository'
+}
+
+# Builds $tmp/send.bundle: HEAD plus the working tree, as refs/heads/pelican.
+# Sets snap and tree.
+snapshot() {
+	check_repo
+	work_tree
+	parent=$(g rev-parse -q --verify 'HEAD^{commit}') || parent=
+	who=$(g config user.name) || who=
+	mail=$(g config user.email) || mail=
+	if [ -z "$who" ] || [ -z "$mail" ]; then
+		who=Pelican mail=pelican@localhost
+	fi
+	(
+		GIT_OBJECT_DIRECTORY=$bare/objects
+		export GIT_OBJECT_DIRECTORY
 		set -- "$tree" -m 'pelican: snapshot of the working tree'
 		[ -z "$parent" ] || set -- "$@" -p "$parent"
 		# The peck takes its commit identity from this commit.
@@ -329,16 +361,21 @@ snapshot() {
 			GIT_COMMITTER_NAME=Pelican GIT_COMMITTER_EMAIL=pelican@localhost
 			g commit-tree "$@" >"$tmp/snap" || exit 1
 		fi
-	)
-	case $? in
-	0) ;;
-	2) die 'submodules and nested git repositories are not supported yet' ;;
-	*) die 'could not snapshot the repository' ;;
-	esac
+	) || die 'could not snapshot the repository'
 	IFS= read -r snap <"$tmp/snap" || die 'could not snapshot the repository'
 	g --git-dir="$bare" update-ref refs/heads/pelican "$snap" || die 'could not snapshot the repository'
 	g --git-dir="$bare" bundle create -q "$tmp/send.bundle" refs/heads/pelican ||
 		die 'could not bundle the repository'
+}
+
+# One line when the files here are neither what the peck was given nor a result
+# since brought back from it. Says nothing if that cannot be worked out.
+note_older_copy() {
+	[ -s "$trees_file" ] || return 0
+	(work_tree) >/dev/null 2>&1 || return 0
+	IFS= read -r tree <"$tmp/tree" || return 0
+	! grep -qxF "$tree" "$trees_file" || return 0
+	say 'this peck still has the older copy of your files. For a fresh one: `pelican apply`, merge what you want, `pelican rm`, `pelican run`.'
 }
 
 # Sets is_new from the one-line answer of `peck open`, or fails.
@@ -386,10 +423,13 @@ cmd_run() {
 		snapshot
 		# Every commit we try to send is noted, so that the record survives a
 		# copy that arrives while the answer is lost.
-		mkdir -p -- "$state_dir" && printf '%s\n' "$snap" >>"$pending_file" ||
-			die "cannot write $pending_file"
+		mkdir -p -- "$state_dir" && printf '%s\n' "$snap" >>"$pending_file" &&
+			printf '%s\n' "$tree" >>"$trees_file" || die "cannot write $pending_file"
+		# A new peck holds none of what an earlier one of this name was given.
+		rm -f -- "$applied_file" || die "cannot remove $applied_file"
 		if remote put "$id" <"$tmp/send.bundle" >/dev/null 2>"$tmp/put.err"; then
 			save_line "$base_file" "$snap" || die "cannot write $base_file"
+			save_line "$trees_file" "$tree" || die "cannot write $trees_file"
 			rm -f -- "$pending_file" || die "cannot remove $pending_file"
 		else
 			# The server keeps two copies from mixing. If the peck now has
@@ -403,8 +443,12 @@ cmd_run() {
 		fi
 	elif [ ! -e "$base_file" ] && [ ! -e "$pending_file" ]; then
 		say "no record of what was sent to peck $id; diff and apply will not work from here."
+	else
+		note_older_copy
 	fi
 	cleanup
+
+	say "press Ctrl-] to leave Claude's screen. It keeps working; \`pelican run\` brings you back."
 
 	if [ $# -eq 0 ]; then
 		remote live "$id"
@@ -476,6 +520,11 @@ fetch_result() {
 		die 'could not fetch the returned work'
 	fetched=$(g rev-parse -q --verify "refs/peck/$id") || die 'could not fetch the returned work'
 	[ "$fetched" = "$tip" ] || die 'could not fetch the returned work'
+	if [ -s "$trees_file" ]; then
+		tree=$(g rev-parse -q --verify "$tip^{tree}") || die 'could not fetch the returned work'
+		grep -qxF "$tree" "$trees_file" || printf '%s\n' "$tree" >>"$trees_file" ||
+			die "cannot write $trees_file"
+	fi
 }
 
 # A terminal gets the diff with control characters replaced, in the user's
@@ -493,7 +542,9 @@ show_diff() {
 	plain <"$tmp/diff" | LESS=${LESS-FRX} LV=${LV--c} sh -c "${pager:-cat}"
 }
 
-# Creates branch pelican/<id> at the returned work, and changes nothing else.
+# Creates or moves forward branch pelican/<id> to the returned work, and changes
+# nothing else. It moves only a branch that is where the last apply left it, or
+# whose commits the new work already holds.
 apply_result() {
 	fetch_result
 	branch=pelican/$id
@@ -503,7 +554,15 @@ apply_result() {
 		die "$exists"
 	fi
 	if old=$(g rev-parse -q --verify "$ref"); then
-		[ "$old" = "$tip" ] || die "$exists"
+		if [ "$old" != "$tip" ]; then
+			last=
+			[ ! -e "$applied_file" ] || IFS= read -r last <"$applied_file" || last=
+			[ "$old" = "$last" ] || g merge-base --is-ancestor "$old" "$tip" 2>/dev/null || die "$exists"
+			# Moves nothing; git refuses it for a branch some worktree is using.
+			g branch -f "$branch" "$old" >/dev/null 2>&1 ||
+				die "branch $branch is checked out; switch away from it, then run \`pelican apply\` again"
+			g update-ref --no-deref "$ref" "$tip" "$old" || die "could not move branch $branch"
+		fi
 	else
 		g worktree list --porcelain >"$tmp/worktrees" || die 'cannot list the worktrees'
 		# Creating a branch that is checked out but unborn would change that worktree.
@@ -515,6 +574,7 @@ apply_result() {
 			[ "$old" = "$tip" ] || die "$exists"
 		fi
 	fi
+	save_line "$applied_file" "$tip" || die "cannot write $applied_file"
 	printf 'git switch %s\n' "$branch"
 }
 
@@ -551,7 +611,7 @@ main() {
 		;;
 	run) [ $# -le 1 ] || usage ;;
 	diff | apply | list | rm) [ $# -eq 0 ] || usage ;;
-	allow) [ $# -eq 1 ] || usage ;;
+	allow) [ $# -le 1 ] || usage ;;
 	# A laptop with this script installed as `pelican` and no login lands here.
 	peck) die 'not logged in; run: pelican login <destination>' ;;
 	*) usage ;;
@@ -566,11 +626,12 @@ main() {
 	rm)
 		repo_id
 		remote rm "$id" </dev/null || remote_failed $?
-		rm -f -- "$base_file" "$pending_file" || die "cannot remove $base_file"
+		rm -f -- "$base_file" "$pending_file" "$trees_file" "$applied_file" ||
+			die "cannot remove $base_file"
 		;;
 	allow)
 		repo_id
-		remote allow "$id" "$1" </dev/null || remote_failed $?
+		remote allow "$id" "$@" </dev/null || remote_failed $?
 		;;
 	esac
 }

@@ -397,6 +397,9 @@ pub const Output = struct {
     owned: bool,
     /// Set on detach: what is left to write is dropped.
     stop: *const std.atomic.Value(bool),
+    /// The program is on the alternate screen, so the screen from before it
+    /// (and the cursor there) can be brought back.
+    alt: bool = false,
 
     pub fn open(fd: i32, stop: *const std.atomic.Value(bool)) Output {
         const own = reopenNonblock(fd);
@@ -423,11 +426,22 @@ pub const Output = struct {
     }
 };
 
+/// Whether the terminal is on the alternate screen after `data`.
+fn onAlternate(was: bool, data: []const u8) bool {
+    const on = std.mem.lastIndexOf(u8, data, "\x1b[?1049h");
+    const off = std.mem.lastIndexOf(u8, data, "\x1b[?1049l");
+    if (on) |i| return off == null or i > off.?;
+    return was and off == null;
+}
+
 /// `proc.attach` chunks go to the `*Output` in `ctx`.
 pub fn onChunk(ctx: ?*anyopaque, m: protocol.Message) void {
-    const o: *const Output = @ptrCast(@alignCast(ctx.?));
+    const o: *Output = @ptrCast(@alignCast(ctx.?));
     switch (m) {
-        .chunk => |c| o.write(c.data),
+        .chunk => |c| {
+            o.alt = onAlternate(o.alt, c.data);
+            o.write(c.data);
+        },
         else => {},
     }
 }
@@ -528,6 +542,15 @@ pub fn cmdTerm(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const res = r.result orelse return 0;
     const code = protocol.getU64(res, "exit_code") orelse 0;
     return @intCast(@min(code, 255));
+}
+
+test "pecks term: the alternate screen is tracked, so a detach can leave it" {
+    try std.testing.expect(onAlternate(false, "a\x1b[?1049hb"));
+    try std.testing.expect(onAlternate(true, "plain"));
+    try std.testing.expect(!onAlternate(true, "x\x1b[?1049l"));
+    try std.testing.expect(!onAlternate(false, "\x1b[?1049h\x1b[?1049l"));
+    try std.testing.expect(onAlternate(false, "\x1b[?1049l\x1b[?1049h"));
+    try std.testing.expect(!onAlternate(false, "plain"));
 }
 
 test "pecks term: Ctrl-] is a key when typed and data when pasted, across reads" {

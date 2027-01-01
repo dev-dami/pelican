@@ -12,8 +12,9 @@ peck: a sandbox for one repo.
 
 ```
 $ pelican run "add a line to notes.txt"
-  (the Claude Code screen opens; you press Ctrl-] to leave it)
-Detached from Claude.
+pelican: press Ctrl-] to leave Claude's screen. It keeps working; `pelican run` brings you back.
+  (the Claude Code screen opens; you press Ctrl-])
+Detached from Claude. It keeps working; `pelican run` brings you back.
 
 $ pelican diff
 diff --git a/notes.txt b/notes.txt
@@ -35,16 +36,14 @@ You need a Claude API key, and Zig 0.16 to build. Run all of this as root.
 ```sh
 apt install git curl
 curl -fsSL https://claude.ai/install.sh | bash
-ln -s /root/.local/bin/claude /usr/local/bin/claude
 
 cd pelican                               # your clone of this repository
 zig build -Doptimize=ReleaseSmall
 sh packaging/install.sh
-pelican setup                            # asks for the API key, hidden
+pelican setup                            # finds claude; asks for the API key, hidden
 systemctl enable --now pelican
 ```
 
-The `ln` line matters: the service does not look in `/root/.local/bin`.
 There is no release download yet, so you build from source.
 
 ## Set up the laptop
@@ -68,15 +67,16 @@ pelican login root@your-vps
 | `pelican run "fix the tests"` | the same, with a first prompt |
 | `pelican diff` | show what changed in the peck |
 | `pelican apply` | bring the work back as branch `pelican/<peck>`; touches nothing else |
-| `pelican allow pypi.org` | let this peck reach one site |
+| `pelican allow pypi.org` | let this peck reach one site; with no site, list them |
 | `pelican list` | show your pecks |
 | `pelican rm` | delete this repo's peck, with any work you did not apply |
 
 - **Ctrl-]** leaves the screen. Claude keeps working, also if your connection
   drops. `pelican run` brings you back.
 - **The repo is copied once**, on the first `run`, with your uncommitted and new
-  files. Ignored files are never sent. Later changes on your laptop are not sent.
-  For a fresh copy: `pelican apply`, merge what you want, `pelican rm`, `pelican run`.
+  files. Ignored files are never sent. Later changes on your laptop are not sent,
+  and `run` says so. For a fresh copy: `pelican apply`, merge what you want,
+  `pelican rm`, `pelican run`.
 - A prompt is sent only when Claude starts, not to one already running.
 - A peck has the programs in the server's `/usr`. Install your compilers there.
 

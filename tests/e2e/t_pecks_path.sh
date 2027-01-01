@@ -129,7 +129,8 @@ others="$(grep -rlF "$KEY" "$work" 2>/dev/null | grep -v "^$keyf\$" | grep -v '^
 [[ "$("$PELICAN" config get agents.creds.claude_api_key_file 2>&1)" == *"$keyf"* ]] \
   && ok "config sets agents.creds.claude_api_key_file to the absolute key path" \
   || notok "config sets agents.creds.claude_api_key_file to the absolute key path"
-changed="$(diff "$work/cfg.before" "$cfg" | grep '^[<>]' | grep -v 'claude_api_key_file')"
+# `claude` may be added too: setup records one the service's PATH does not have.
+changed="$(diff "$work/cfg.before" "$cfg" | grep '^[<>]' | grep -v -e 'claude_api_key_file' -e '^[<>] claude = ')"
 [[ -z $changed ]] && ok "every other setting and comment is preserved" || { notok "every other setting and comment is preserved"; diag "$changed"; }
 [[ "$(grep -c '^\[agents\]' "$cfg")" -eq 1 && "$(grep -c '^\[agents\.creds\]' "$cfg")" -eq 0 ]] \
   && ok "no duplicate or second creds table" || notok "no duplicate or second creds table"
@@ -187,7 +188,7 @@ else
 fi
 
 "$PELICAN" peck live z </dev/null >/dev/null 2>"$work/live.err"; rc=$?
-[[ $rc -eq 1 && "$(cat "$work/live.err")" == "pelican peck live: "* ]] && ok "peck live for a peck that does not exist fails plainly" || { notok "peck live without a peck (got $rc)"; diag "$(cat "$work/live.err")"; }
+[[ $rc -eq 1 && "$(cat "$work/live.err")" == "pelican: this repo has no peck yet"* ]] && ok "peck live for a peck that does not exist fails plainly" || { notok "peck live without a peck (got $rc)"; diag "$(cat "$work/live.err")"; }
 
 standin="$work/standin"
 mkdir -p "$standin/bin" "$standin/log"
@@ -428,6 +429,9 @@ journey() {
   C apply >/dev/null 2>"$work/apply.err"; rc=$?
   [[ $rc -eq 0 ]] && ok "$mode: applying the same work again is fine" || { notok "$mode: repeat apply (got $rc)"; diag "$(cat "$work/apply.err")"; }
   P 'printf "more\n" >>/workspace/claude.txt'
+  # The user's own commit on the applied branch: it must never be lost.
+  "$git_bin" update-ref "refs/heads/pelican/$id" \
+    "$("$git_bin" commit-tree "pelican/$id^{tree}" -p "pelican/$id" -m mine)"
   local heads; heads="$("$git_bin" for-each-ref refs/heads)"
   C apply >"$work/apply.out" 2>&1; rc=$?
   [[ $rc -eq 1 && "$(cat "$work/apply.out")" == "pelican: branch pelican/$id already exists; rename it "* ]] \
@@ -448,7 +452,7 @@ journey() {
   printf 'allow\0%s\0example.com\0' "$id" >"$work/want.argv"
   [[ $rc -eq 0 ]] && cmp -s "$work/want.argv" "$standin/log/allow.argv" && ok "$mode: allow forwards this repo's peck and the domain, and the daemon grants it" || { notok "$mode: allow forwarding"; diag "$(cat "$work/allow.out")"; }
   out="$(C rm 2>&1)"; rc=$?
-  [[ $rc -eq 0 && -z $out ]] && ok "$mode: rm is quiet on success" || notok "$mode: rm (got $rc: $out)"
+  [[ $rc -eq 0 && $out == "removed peck $id, "* ]] && ok "$mode: rm says what it removed" || notok "$mode: rm (got $rc: $out)"
   [[ "$(C list 2>&1)" != *"$id"* ]] && ok "$mode: the removed peck is gone from list" || notok "$mode: the removed peck is still listed"
   ! ls "$(state_of)/pecks/"*"$id"* >/dev/null 2>&1 && ok "$mode: rm forgets what was sent" || notok "$mode: rm left state behind"
   C diff >/dev/null 2>&1; rc=$?
@@ -786,7 +790,7 @@ else
   "$PELICAN" diff >"$work/emb.out" 2>&1 && grep -q '^+two$' "$work/emb.out" && ok "pelican diff" || { notok "pelican diff"; diag "$(cat "$work/emb.out")"; }
   "$PELICAN" apply >"$work/emb.out" 2>&1 && [[ "$(cat "$work/emb.out")" == "git switch pelican/$id" ]] && ok "pelican apply" || { notok "pelican apply"; diag "$(cat "$work/emb.out")"; }
   "$PELICAN" list >"$work/emb.out" 2>&1 && grep -q "$id" "$work/emb.out" && ok "pelican list" || { notok "pelican list"; diag "$(cat "$work/emb.out")"; }
-  "$PELICAN" rm >"$work/emb.out" 2>&1 && [[ ! -s "$work/emb.out" ]] && ok "pelican rm" || { notok "pelican rm"; diag "$(cat "$work/emb.out")"; }
+  "$PELICAN" rm >"$work/emb.out" 2>&1 && grep -q '^removed peck ' "$work/emb.out" && ok "pelican rm" || { notok "pelican rm"; diag "$(cat "$work/emb.out")"; }
   cd "$work" || exit 1
 
   echo "# stage C: the journey from a laptop over real ssh"

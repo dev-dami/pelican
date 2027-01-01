@@ -566,7 +566,7 @@ check "peck live with no id is a usage error (exit 64, its own usage line)" usag
 check "peck live with an invalid id is a usage error (exit 64)" usage_err peck live 'Bad_Id!' "peck live <id>"
 check "peck live with an id over 32 characters is a usage error (exit 64)" \
   usage_err peck live "${id}${id}${id}${id}${id}${id}${id}${id}${id}" "peck live <id>"
-check "peck allow without a domain is a usage error (exit 64)" usage_err peck allow "$id" "peck allow <id>"
+check "peck allow with no id is a usage error (exit 64)" usage_err peck allow "peck allow <id>"
 out="$(P peck allow "$id" example.com 2>&1)"; rc=$?
 check "peck allow <id> <domain> succeeds (exit 0)" test $rc -eq 0 || diag "$out"
 

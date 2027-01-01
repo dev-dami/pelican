@@ -400,7 +400,7 @@ pub const Proxy = struct {
         @memcpy(host, req.host);
         const m = p.matchHost(host);
         if (m == .none) return p.refuse(cfd, .forbidden, if (p.opts.public_only)
-            "this peck may not reach that host (run: pelican peck allow <peck> <domain>)"
+            "this peck may not reach that host (on your computer, in the repo, run: pelican allow <domain>)"
         else
             "host is not in security.egress_allow");
         if (!policy_mod.portAllowed(p.opts.ports, req.port)) return p.refuse(cfd, .forbidden, "destination port is not in the network's ports (allowed_ports)");

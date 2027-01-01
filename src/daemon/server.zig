@@ -2063,7 +2063,13 @@ pub const Server = struct {
                 const domain = protocol.getStr(p, "domain") orelse "";
                 switch (f(self.backend.ptr, a, name, domain)) {
                     .fail => |e| self.sendFail(c, req.id, e),
-                    .ok => self.sendResult(c, req.id, Obj.init(a).value()),
+                    .ok => |domains| {
+                        var arr: std.json.Array = .init(a);
+                        for (domains) |d| try arr.append(.{ .string = d });
+                        var o = Obj.init(a);
+                        try o.put(a, "domains", .{ .array = arr });
+                        self.sendResult(c, req.id, o.value());
+                    },
                 }
             },
             .proc_list => {

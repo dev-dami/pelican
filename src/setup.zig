@@ -1,5 +1,5 @@
-//! `pelican setup`: prepare this host for Pecks and install the daemon's
-//! Claude API key.
+//! `pelican setup`: prepare this host for Pecks, install the daemon's Claude
+//! API key, and point the daemon at `claude` when the service would miss it.
 //!
 //! Setup refuses to take a key from a host that cannot run the sandbox: the
 //! kernel checks below are the same ones the daemon makes at startup, and a
@@ -21,6 +21,7 @@ const safefile = config.safefile;
 const probe = @import("platform/probe.zig");
 const fsx = @import("daemon/fsx.zig");
 const server = @import("daemon/server.zig");
+const agents = @import("platform/agents.zig");
 
 pub const usage_text = "usage: pelican setup [--key-file PATH]";
 
@@ -30,6 +31,9 @@ pub const key_file_name = "claude.key";
 pub const max_key_bytes: usize = 16 * 1024;
 /// The dotted config key setup writes.
 pub const config_key = "agents.creds.claude_api_key_file";
+/// Where setup records a `claude` the service's PATH does not have.
+pub const claude_key = "agents.claude";
+const install_claude = "curl -fsSL https://claude.ai/install.sh | bash";
 /// The OAuth alternative that cannot be set at the same time.
 pub const config_key_oauth = "agents.creds.claude_oauth_token_file";
 
@@ -107,7 +111,14 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const key_path = (try keyPath(arena, ctx, &cfg)) orelse return exit.failure;
 
     // 4. The whole proposed config is checked before the key is installed.
-    const next = (try proposedConfig(arena, ctx, &f, &cfg, key_path)) orelse return exit.failure;
+    // Claude is looked for in the caller's PATH, then where its installer puts
+    // it: the caller's HOME, and for a service run by root, /root.
+    var dirs: std.ArrayList([]const u8) = .empty;
+    var path = std.mem.tokenizeScalar(u8, ctx.env.get("PATH") orelse "", ':');
+    while (path.next()) |d| try dirs.append(arena, d);
+    if (ctx.env.get("HOME")) |h| try dirs.append(arena, try std.fs.path.join(arena, &.{ h, ".local/bin" }));
+    if (linux.geteuid() == 0) try dirs.append(arena, "/root/.local/bin");
+    const next = (try proposedConfig(arena, ctx, &f, &cfg, key_path, dirs.items)) orelse return exit.failure;
 
     // 5. The key, into a buffer that is zeroed before this returns.
     var buf: [max_key_bytes]u8 = undefined;
@@ -117,6 +128,12 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     // 6. Install both under the lock, or put the key back.
     if (!try installBoth(arena, ctx, &f, &cfg, key_path, key, next)) return exit.failure;
 
+    switch (next.claude) {
+        .fine => {},
+        .use => |p| try ctx.err.print("pelican setup: Claude Code is at {s}; set {s} in {s}\n", .{ p, claude_key, cfg.path }),
+        .unusable => |p| try ctx.err.print("pelican setup: {s} sets {s} = \"{s}\", which the service cannot run; remove that line and run `pelican setup` again\n", .{ cfg.path, claude_key, p }),
+        .missing => try ctx.err.print("pelican setup: Claude Code is not installed. Run `{s}`, then `pelican setup` again\n", .{install_claude}),
+    }
     try ctx.err.print("pelican setup: next: `pelican config reload` if the daemon is running, else `systemctl enable --now pelican`\n", .{});
     return exit.ok;
 }
@@ -618,7 +635,30 @@ fn configPath(ctx: *Ctx, arena: std.mem.Allocator, override: ?[]const u8) anyerr
 
 /// What setup would write: the whole file text, and whether it differs from
 /// what is on disk.
-const Proposed = struct { text: []const u8, change: bool };
+const Proposed = struct { text: []const u8, change: bool, claude: Claude };
+
+const Claude = union(enum) {
+    /// The service finds it as things are.
+    fine,
+    /// Not where the service looks: set `agents.claude` to this.
+    use: []const u8,
+    /// `agents.claude` names something the service cannot run.
+    unusable: []const u8,
+    missing,
+};
+
+/// What the daemon would make of `claude` with `configured` as `agents.claude`,
+/// and failing that, the first of `dirs` that holds one it can run.
+fn findClaude(arena: std.mem.Allocator, io: std.Io, configured: []const u8, service_path: []const u8, dirs: []const []const u8, privileged: bool) error{OutOfMemory}!Claude {
+    if (try agents.resolveDaemonCli(arena, io, false, configured, service_path, privileged) == .ok) return .fine;
+    if (configured.len > 0) return .{ .unusable = configured };
+    for (dirs) |d| {
+        if (!std.fs.path.isAbsolute(d)) continue;
+        const p = try std.fs.path.join(arena, &.{ d, "claude" });
+        if (try agents.resolveDaemonCli(arena, io, false, p, service_path, privileged) == .ok) return .{ .use = p };
+    }
+    return .missing;
+}
 
 /// Read the config under the lock, refuse what a key cannot live beside
 /// (an OAuth token, invalid TOML), and compute the complete new text. Nothing
@@ -629,6 +669,7 @@ fn proposedConfig(
     f: *safefile.Fail,
     cfg: *safefile.Target,
     key_path: []const u8,
+    claude_dirs: []const []const u8,
 ) anyerror!?Proposed {
     const text = (cfg.readTrusted(arena, config.max_file_bytes, f) catch |e| {
         try failMsg(ctx, f, cfg.path, e);
@@ -647,8 +688,13 @@ fn proposedConfig(
         return null;
     }
 
-    // The raw absolute path: setTexts quotes the TOML literal itself.
-    const out = config.setTexts(arena, text, &.{.{ .key = config_key, .value = key_path }}, &d) catch |e| switch (e) {
+    // The service runs with systemd's PATH, not the caller's.
+    const claude = try findClaude(arena, ctx.io, cur.agents.claude, (agents.Lookup{}).path_env, claude_dirs, linux.geteuid() == 0);
+    // The raw absolute paths: setTexts quotes the TOML literals itself.
+    var pairs: std.ArrayList(config.Pair) = .empty;
+    try pairs.append(arena, .{ .key = config_key, .value = key_path });
+    if (claude == .use) try pairs.append(arena, .{ .key = claude_key, .value = claude.use });
+    const out = config.setTexts(arena, text, pairs.items, &d) catch |e| switch (e) {
         error.InvalidConfig, error.UnknownKey => {
             try ctx.err.print("pelican setup: {s}: ", .{cfg.path});
             try d.print(ctx.err, cfg.path);
@@ -657,7 +703,7 @@ fn proposedConfig(
         },
         else => return e,
     };
-    return .{ .text = out, .change = !std.mem.eql(u8, out, text) };
+    return .{ .text = out, .change = !std.mem.eql(u8, out, text), .claude = claude };
 }
 
 // ---------------------------------------------------------------- tests
@@ -716,6 +762,34 @@ test "peck setup: key validation matches what the daemon will accept" {
     try testing.expectError(error.TooLong, validateKey(&big));
     // Exactly the bound is accepted (the daemon's own limit).
     try testing.expect((try validateKey(big[0 .. big.len - 1])).len == max_key_bytes);
+}
+
+test "peck setup: claude off the service's PATH is found and recorded, or named as missing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    const system = try std.fs.path.join(a, &.{ root, "system" });
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "system");
+    const bin = try std.fs.path.join(a, &.{ home, "claude" });
+
+    // Nothing anywhere.
+    try testing.expect(try findClaude(a, io, "", system, &.{ "relative", home }, false) == .missing);
+    // The daemon runs only a native binary.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/claude", .data = "\x7fELF", .flags = .{ .permissions = .executable_file } });
+    const got = try findClaude(a, io, "", system, &.{ "relative", home }, false);
+    try testing.expectEqualStrings(bin, got.use);
+    // Already set, or already where the service looks: nothing to change.
+    try testing.expect(try findClaude(a, io, bin, system, &.{}, false) == .fine);
+    try testing.expect(try findClaude(a, io, "", home, &.{}, false) == .fine);
+    // A setting that cannot run is reported, never replaced.
+    const bad = try findClaude(a, io, "/nonexistent/claude", home, &.{home}, false);
+    try testing.expectEqualStrings("/nonexistent/claude", bad.unusable);
 }
 
 test "peck setup: writing the key path keeps the rest of the file and adds no second [agents] table" {

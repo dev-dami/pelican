@@ -132,9 +132,26 @@ fn dieText(ctx: *Ctx, text: []const u8) Failure {
     return error.PeckFailed;
 }
 
-const not_found_msg = "pelican: peck not found";
+const not_found_msg = "pelican: peck not found; `pelican run` makes one";
 const has_work_msg = "pelican: peck already has work";
 const bad_id_msg = "pelican: invalid peck id";
+
+/// A daemon's refusal as the user of peck `id` can read it: no error code, no
+/// `peck-` name, and "peck" for what the daemon calls an instance.
+pub fn plainMessage(a: std.mem.Allocator, id: []const u8, err: protocol.ErrorBody) error{OutOfMemory}![]const u8 {
+    const name = try daemonName(a, id);
+    const named = std.mem.indexOf(u8, err.message, name) != null;
+    if (named and std.mem.eql(u8, err.code, protocol.code.not_found))
+        return "this repo has no peck yet; run `pelican run` first";
+    var text = err.message;
+    for ([_][2][]const u8{
+        .{ try std.fmt.allocPrint(a, "instance '{s}'", .{name}), try std.fmt.allocPrint(a, "peck {s}", .{id}) },
+        .{ name, id },
+        .{ "the instance", "the peck" },
+        .{ "instance", "peck" },
+    }) |pair| text = try std.mem.replaceOwned(u8, a, text, pair[0], pair[1]);
+    return text;
+}
 
 // ---- connection ----
 
@@ -177,7 +194,9 @@ fn callIn(ctx: *Ctx, a: std.mem.Allocator, c: *Client, method: protocol.Method, 
     };
     if (resp.@"error") |err| {
         if (std.mem.eql(u8, err.code, protocol.code.not_found)) return dieText(ctx, not_found_msg);
-        return die(ctx, "{s}: {s} ({s})", .{ verbName(method), err.message, err.code });
+        const name = if (params) |p| protocol.getStr(p, "instance") orelse protocol.getStr(p, "name") else null;
+        const id = publicId(name orelse "") orelse "";
+        return die(ctx, "{s}", .{try plainMessage(a, id, err)});
     }
     return resp.result orelse std.json.Value.null;
 }
@@ -368,7 +387,7 @@ pub fn openPeck(ctx: *Ctx, id: []const u8) anyerror!u8 {
             const again = rowNamed(try callOk(ctx, &c, .list, null), name) orelse return dieText(ctx, not_found_msg);
             return reopen(ctx, &c, id, name, again);
         }
-        return die(ctx, "spawn: {s} ({s})", .{ err.message, err.code });
+        return die(ctx, "cannot make the peck: {s}", .{try plainMessage(a, id, err)});
     }
     _ = inspect(ctx, &c, name) catch |e| {
         // It holds nothing yet: do not leave a peck we would refuse to use.
@@ -623,6 +642,7 @@ pub fn remove(ctx: *Ctx, id: []const u8) anyerror!u8 {
     var p = protocol.Obj.init(a);
     try p.str(a, "name", name);
     _ = try callOk(ctx, &c, .destroy, p.value());
+    try ctx.out.print("removed peck {s}, with any work you had not applied\n", .{id});
     return exit.ok;
 }
 
@@ -846,6 +866,18 @@ test "peck: ids are [a-z0-9-]{1,32} and never lead with a hyphen" {
     try testing.expect(!validId("re po"));
     try testing.expect(!validId("re/po"));
     try testing.expect(!validId("x" ** 33));
+}
+
+test "peck: a daemon refusal reaches the user with the public name and no code" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const missing = try plainMessage(a, "web", .{ .code = protocol.code.not_found, .message = "no instance 'peck-web'" });
+    try std.testing.expectEqualStrings("this repo has no peck yet; run `pelican run` first", missing);
+    const busy = try plainMessage(a, "web", .{ .code = protocol.code.busy, .message = "instance 'peck-web' is busy; peck-web waits" });
+    try std.testing.expectEqualStrings("peck web is busy; web waits", busy);
+    const other = try plainMessage(a, "web", .{ .code = protocol.code.not_found, .message = "claude is missing" });
+    try std.testing.expectEqualStrings("claude is missing", other);
 }
 
 test "peck: daemon names carry the prefix, public ids drop it" {

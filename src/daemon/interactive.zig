@@ -537,7 +537,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
     // ---- binary, credential and grants (as turn.start) ----
     const real_bin = turn_mod.resolveBin(m, a, .claude) catch |e| return switch (e) {
         error.WrapperNotResolved => be.fail(R, protocol.code.unsupported, "claude: found a wrapper script, not the native binary; set [agents] claude = \"/path/to/native/claude\""),
-        else => refuse(a, protocol.code.not_found, "claude binary not found ({s}) on the daemon's PATH or at [agents] claude; see pelican doctor", .{@errorName(e)}),
+        else => refuse(a, protocol.code.not_found, "Claude Code was not found on the server ({s}). There, run `curl -fsSL https://claude.ai/install.sh | bash`, then `pelican setup`", .{@errorName(e)}),
     };
     var got = switch (resolveGrants(m, a, instance, true)) {
         .ok => |g| g,
