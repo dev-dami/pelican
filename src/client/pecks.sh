@@ -523,8 +523,9 @@ note_tree() {
 		die "cannot write $trees_file"
 }
 
-# The peck has the copy sent as commit $1 with tree $2, so every other unanswered
-# attempt lost. The lock is held.
+# The peck has the copy sent as commit $1 with tree $2, so every unanswered
+# attempt noted before it lost. Those noted after it, in $tmp/pending.later, are
+# from runs that started later and stay. The lock is held.
 note_copy() {
 	sent=
 	[ ! -e "$base_file" ] || IFS= read -r sent <"$base_file" || sent=
@@ -536,7 +537,11 @@ note_copy() {
 		# The same copy: trees brought back from it since stay.
 		[ -z "$2" ] || note_tree "$2"
 	fi
-	rm -f -- "$pending_file" || die "cannot remove $pending_file"
+	if [ -s "$tmp/pending.later" ]; then
+		save_text "$pending_file" "$tmp/pending.later" || die "cannot write $pending_file"
+	else
+		rm -f -- "$pending_file" || die "cannot remove $pending_file"
+	fi
 }
 
 # The peck's work builds on commit $1. If that is a copy noted as unanswered, it
@@ -545,8 +550,14 @@ settle_locked() {
 	[ -n "$1" ] && [ -e "$pending_file" ] || return 0
 	found=
 	sent_tree=
+	: >"$tmp/pending.later" || die 'cannot write a temporary file'
 	while IFS=' ' read -r sent tree; do
-		[ "$sent" != "$1" ] || { found=true sent_tree=$tree; }
+		if [ "$sent" = "$1" ]; then
+			found=true sent_tree=$tree
+			: >"$tmp/pending.later"
+		elif [ -n "$found" ]; then
+			printf '%s %s\n' "$sent" "$tree" >>"$tmp/pending.later" || die 'cannot write a temporary file'
+		fi
 	done <"$pending_file"
 	[ -z "$found" ] || note_copy "$1" "$sent_tree"
 }
