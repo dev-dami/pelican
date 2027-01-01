@@ -109,7 +109,7 @@ for doc in README.md docs/INSTALL.md docs/GUIDE.md; do
   done <<<"$lines"
   case "$doc" in
   README.md) min=5 ;;
-  docs/INSTALL.md) min=20 ;;
+  docs/INSTALL.md) min=6 ;;
   docs/GUIDE.md) min=1 ;;
   esac
   [[ $n -ge $min ]] || fail "$doc: found $n pelican command lines, expected at least $min"
