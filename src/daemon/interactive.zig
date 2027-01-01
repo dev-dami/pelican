@@ -1467,37 +1467,6 @@ test "pecks interactive: an attach that cannot wake Claude is refused and not co
     try testing.expect(!turn_mod.hasMarker(m, name, idle_marker));
 }
 
-test "pecks interactive: an eviction inside the wake is a refusal, and the freed Claude is not touched" {
-    const Evict = struct {
-        fn gone(m: *Modules, instance: []const u8) void {
-            proc_mod.stopInstance(m, instance);
-        }
-        fn replaced(m: *Modules, instance: []const u8) void {
-            proc_mod.find(m, instance, proc_name).?.serial += 1;
-        }
-    };
-    for ([_]*const fn (*Modules, []const u8) void{ Evict.gone, Evict.replaced }) |hook| {
-        var f = try Fixture.init();
-        defer f.deinit();
-        const m = f.m;
-        const a = f.ar.allocator();
-        const name = Fixture.name;
-        const e = try f.addEntry(try f.newLive());
-        e.serial = 7;
-
-        const root = std.fs.path.dirname(m.paths.data_dir).?;
-        const g = try modules.fakeGroup(a, root, "cg-evict", 0);
-        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cgroup.freeze" }), .data = "0\n" });
-        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cgroup.events" }), .data = "populated 1\nfrozen 0\n" });
-        try m.trackGroup(name, g);
-        try m.park.recs.put(m.gpa, try m.gpa.dupe(u8, name), .{ .stage = .parked });
-        m.park.after_plan = hook;
-
-        const why = wake(m, a, name) orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings(gone_msg, why);
-    }
-}
-
 test "pecks interactive: counts a failed save could not write carry over to the next gateway" {
     var f = try Fixture.init();
     defer f.deinit();

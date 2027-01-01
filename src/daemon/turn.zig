@@ -29,6 +29,7 @@ const hostexec = @import("hostexec.zig");
 const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
 const park_mod = @import("park.zig");
+const capacity = @import("capacity.zig");
 const egress = @import("../egress/root.zig");
 const storage = @import("storage.zig");
 const harness = @import("harness.zig");
@@ -1174,6 +1175,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const rung = m.rung.?;
     if (rung == .full) if (images.agentImageProblem(a, m.io, m.paths.data_dir, meta.imageSlice())) |why|
         return be.fail(H, protocol.code.unsupported, why);
+    // A full server refuses before anything is made or woken.
+    if (capacity.refusal(m, a, name, capacity.capOf(m, meta))) |why| return be.fail(H, protocol.code.limit_reached, why);
     const g = m.ensureGroup(name) catch |e| return be.fromError(H, a, "cgroup", "instance group", e);
     // dx-env: the instance's namespace holder (its program or anchor), if
     // one runs: the turn joins it (one filesystem view, loopback and pid
@@ -1213,8 +1216,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     };
     if (g) |grp| {
         cgroup.sweepLeaves(grp.fd, cgroup.turn_prefix);
-        if (holder == null and !m.adopted.contains(name)) cgroup.setLimits(m.io, grp.*, m.withInstanceCaps(grp.*, .{ .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight })) catch |e|
-            return be.fromError(H, a, "cgroup", "set instance limits", e);
+        if (holder == null) capacity.admit(m, a, name) catch |e| return modules.launchFail(H, a, "turn", e, m.launchDiag());
         // The turn's own leaf t-<session>-<seq>.
         var pb: [48]u8 = undefined;
         const prefix = std.fmt.bufPrint(&pb, cgroup.turn_prefix ++ "{s}-", .{sess}) catch unreachable;
