@@ -276,16 +276,21 @@ pub const Input = struct {
     /// One `proc.input`: how many bytes of `data` the daemon took.
     /// error.Refused: it said no before taking any byte (Claude has not woken
     /// yet, or the process has gone); the bytes are still wanted.
-    /// error.Gone: nothing more is sent (the attach stream reports how it
-    /// ended): the process is gone, or the answer cannot be trusted to mean
-    /// that no byte was taken.
+    /// error.Gone: the process is gone, so nothing more is sent (the attach
+    /// stream reports how it ended).
+    /// error.Unclear: any other refusal. The bytes may have been taken, so
+    /// they cannot go again, and typing on past them would lose input.
     fn sendSome(in: *Input, a: std.mem.Allocator, data: []const u8) !usize {
         var o = try in.params(a);
         const enc = std.base64.standard.Encoder;
         const part = data[0..@min(data.len, send_max)];
         try o.str(a, "data", enc.encode(try a.alloc(u8, enc.calcSize(part.len)), part));
         const r = try in.c.call(a, .proc_input, o.value());
-        if (r.@"error") |e| return if (beforeAnyByte(e.code)) error.Refused else error.Gone;
+        if (r.@"error") |e| {
+            if (beforeAnyByte(e.code)) return error.Refused;
+            if (std.mem.eql(u8, e.code, protocol.code.not_found)) return error.Gone;
+            return error.Unclear;
+        }
         const written = protocol.getU64(r.result orelse return part.len, "written") orelse return part.len;
         return @intCast(@min(written, part.len));
     }
@@ -341,12 +346,14 @@ pub const Input = struct {
                     // order, and go again after a pause instead of being
                     // dropped.
                     error.Refused => again_at = nowMs() + in.retry_ms,
-                    // The attach stream reports how it ended, and the answer
-                    // cannot be trusted to mean nothing was taken.
+                    // The attach stream reports how it ended.
                     error.Gone => {
                         refused = true;
                         off = pending.items.len;
                     },
+                    // A lost daemon, or an answer that does not say whether
+                    // the bytes arrived: the user sees the session end, and
+                    // attaches again to see what got there.
                     else => return in.loseDaemon(),
                 }
                 last_call = nowMs();
@@ -417,7 +424,6 @@ const held_max = 256 * 1024;
 /// same bytes may be sent again. `invalid_state` is a failed wake, or a process
 /// that exited (then it keeps failing until the attach ends). `internal` can
 /// come after the bytes were taken, so sending again could type the line twice.
-/// Every other code would be answered alike the second time.
 fn beforeAnyByte(code: []const u8) bool {
     return std.mem.eql(u8, code, protocol.code.invalid_state);
 }
@@ -743,9 +749,10 @@ test "pecks term: a not-found refusal still stops sending" {
     // again (the attach stream reports how it ended).
     try std.testing.expectEqual(@as(usize, 1), d.data_requests);
     try std.testing.expectEqual(@as(usize, 0), d.got.items.len);
+    try std.testing.expect(!in.lost.load(.acquire));
 }
 
-test "pecks term: bytes taken before an internal answer are not sent twice" {
+test "pecks term: an internal answer loses the connection, and nothing is sent twice" {
     var sv: [2]i32 = undefined;
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)));
     defer _ = linux.close(sv[1]);
@@ -769,6 +776,10 @@ test "pecks term: bytes taken before an internal answer are not sent twice" {
     // asked for once: asking again would type it twice.
     try std.testing.expectEqual(@as(usize, 1), d.data_requests);
     try std.testing.expectEqualStrings(typed, d.got.items);
+    // Nothing more could be typed safely, so the session ends where the user
+    // sees it, instead of swallowing what they type next.
+    try std.testing.expect(in.lost.load(.acquire));
+    try std.testing.expect(in.detached.load(.acquire));
 }
 
 test {
