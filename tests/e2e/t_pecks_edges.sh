@@ -6,8 +6,9 @@
 #
 # setup finds a claude that is not on the service's PATH, status and config
 # set are quiet, run says how to leave, a later run says the peck's copy is
-# old, apply works twice, allow and rm answer, errors use public names, and
-# ssh's "Shared connection ... closed." never reaches the user.
+# old, apply works twice and its second work merges on top of the first, allow
+# and rm answer, errors use public names, and ssh's "Shared connection ...
+# closed." never reaches the user.
 #
 # Creates: a mktemp dir under /tmp, cgroup
 # /sys/fs/cgroup/pelican-test-pecksedges-<pid> and a throwaway sshd. Removes
