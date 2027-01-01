@@ -108,6 +108,8 @@ pub const State = struct {
     /// Instance -> loopback index for its project address (127.77.hi.lo).
     peer_ix: std.StringHashMapUnmanaged(u16) = .empty,
     next_ix: u16 = 1,
+    /// Test hook: the next `fail_reads` record reads fail.
+    fail_reads: u32 = 0,
 };
 
 // ---------------------------------------------------------------- policy
@@ -118,10 +120,15 @@ const unusable_network = "?unusable";
 
 /// The network name an instance was spawned with (cached). "" = it has no
 /// record, so the operator default. A record that cannot be read, is not a
-/// network name, or cannot be cached answers a name that means deny.
+/// network name, or cannot be cached answers a name that means deny;
+/// `peckRefusal` starts nothing on that answer.
 pub fn netName(m: *Modules, name: []const u8) []const u8 {
     if (m.net.names.get(name)) |n| return n;
     var buf: [64]u8 = undefined;
+    if (m.net.fail_reads > 0) {
+        m.net.fail_reads -= 1;
+        return unusable_network;
+    }
     // Not cached, so a passing read error is retried.
     const got = readRecord(m.data_fd, name, &buf) catch return unusable_network;
     const k = m.gpa.dupe(u8, name) catch return unusable_network;
@@ -824,10 +831,16 @@ fn restoreAdopted(m: *Modules, name: []const u8, netns_fd: i32) void {
     slot.* = egress.Proxy.startOn(m.gpa, lfd, grantOptions(m, list, ports)) catch null;
 }
 
-/// Why nothing may run in the peck `name` now; null = it may, or `name` is no
-/// peck. A peck has no network of its own beyond `peck allow`: what a launch
+/// Why nothing may run in `name` now; null = it may. Every instance: its
+/// network record must read. Every launch calls this before its first network
+/// decision, and a read that worked stays cached until the instance is
+/// destroyed, so all of the launch's decisions come from that one read.
+/// A peck also has no network of its own beyond `peck allow`: what a launch
 /// would get now and what a running one already has must both say so.
 pub fn peckRefusal(m: *Modules, name: []const u8) ?[]const u8 {
+    // No instance: nothing to read, and nothing to cache under its name.
+    _ = m.st.get(name) catch return null;
+    if (netName(m, name).ptr == unusable_network.ptr) return unread_record;
     if (!isPeck(m, name)) return null;
     if (policyOf(m, name).mode != .deny) return peck_open_network;
     if (m.rung == .limits_only or m.net_fallback.contains(name)) return peck_host_network;
@@ -843,6 +856,7 @@ pub fn peckRefusal(m: *Modules, name: []const u8) ?[]const u8 {
     return null;
 }
 
+pub const unread_record = "the saved network of this instance cannot be read, so nothing was started in it; try again";
 pub const peck_open_network = "this server gives its sandboxes a network, and a peck must have none: set the default network to \"deny\" (security.network, or [instance.network] mode) and restart pelican";
 pub const peck_host_network = "this peck shares the server's network; restart pelican, then run `pelican rm` and `pelican run`";
 pub const peck_old_network = "this peck still has the network of an older config; restart pelican and try again";
@@ -1422,7 +1436,55 @@ test "a network record that cannot be used means deny, never the operator defaul
         try std.testing.expectEqual(.deny, mode);
         try std.testing.expect(!cached);
     }
-    try std.testing.expectEqual(.host, policyOf(m, "w").mode);
+}
+
+test "a launch takes its network from one read, and a record that cannot be read refuses it" {
+    const modules = @import("modules.zig");
+    const turn = @import("turn.zig");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "[security]\nnetwork = \"deny\"\n[networks.open]\noutbound = \"public\"\n", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+
+    // Each record names an open network; a failed read would answer "deny".
+    for ([_][]const u8{ "peck-x", "plain" }) |n| {
+        try testing.expect(m.backend().spawn(a, .{ .name = n }) == .ok);
+        const path = try std.fs.path.join(a, &.{ m.paths.data_dir, "instances", n, record_file });
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "open" });
+        forget(m, n);
+    }
+    try testing.expect(turn.writeMarker(m, "peck-x", peck_file, "", true));
+    m.rung = .full;
+
+    for ([_][]const u8{ "peck-x", "plain" }) |n| {
+        // One failed read: the whole launch is refused, not run as "deny".
+        m.net.fail_reads = 1;
+        try testing.expectError(error.PeckRefused, m.peckGate(n));
+        try testing.expectEqualStrings(unread_record, m.launchDiag());
+    }
+    // A later launch reads again. Nothing reads the record after its gate, so
+    // a read that would now fail changes no decision.
+    try m.peckGate("plain");
+    m.net.fail_reads = 1;
+    try testing.expect(wantProxy(m, "plain", .full));
+    try testing.expect(ownNetns(m, "plain"));
+    try testing.expect(isolatedNet(m, "plain", .full));
+    try testing.expect(!isDeny(m, "plain"));
+    try testing.expectEqual(1, m.net.fail_reads);
+    m.net.fail_reads = 0;
+    try testing.expectError(error.PeckRefused, m.peckGate("peck-x"));
+    try testing.expectEqualStrings(peck_open_network, m.launchDiag());
+
+    // A program's launch decides things before it reaches the namespace: its
+    // first read is the gate too.
+    m.rung = null;
+    m.net.fail_reads = 1;
+    const refused = m.backend().spawn(a, .{ .name = "run", .argv = &.{"/bin/true"} });
+    try testing.expect(std.mem.indexOf(u8, refused.fail.message, unread_record) != null);
+    // A rolled-back spawn leaves no read behind for the next one of its name.
+    try testing.expect(m.backend().spawn(a, .{ .name = "run", .argv = &.{"/bin/true"} }) == .fail);
+    try testing.expect(!m.net.names.contains("run"));
 }
 
 test "pecks live: allow takes one DNS domain, lowercased" {
