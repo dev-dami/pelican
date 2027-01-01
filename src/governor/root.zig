@@ -99,10 +99,7 @@
 const std = @import("std");
 
 pub const policy = @import("policy.zig");
-pub const sim = @import("sim.zig");
 pub const admit = @import("admit.zig");
-/// External scheduler proposals (dx-sched): store, clamp, snapshot message.
-pub const external = @import("external.zig");
 
 /// Least room over current usage the split gives a live turn before any
 /// fair share (6a, jf2-mem): a tool that allocates in one go (120 MiB in
@@ -627,8 +624,7 @@ pub const Governor = struct {
         const memo: ?*MemoMap = if (self.gpa != null) &self.memo else null;
         if (memo != null) self.confirmTeardowns(snap);
         var elig: std.ArrayList(EligRec) = .empty;
-        const fsnap = try applyFloors(arena, &self.policy, snap);
-        const p = try planImpl(arena, fsnap, &self.policy, memo, &self.carry, &elig);
+        const p = try planImpl(arena, snap, &self.policy, memo, &self.carry, &elig);
         self.carry.last_now = snap.now_ms;
         self.oom_kills_total += p.oom_kills.len;
         if (self.gpa) |gpa| {
@@ -829,41 +825,6 @@ const Work = struct {
         return w.evict == null and !w.inflight;
     }
 };
-
-/// The snapshot with the policy's extra floors applied (Policy.floors,
-/// dx-sched `reserved`), clamped by the core: a resident's memory_min is
-/// raised to at most its memory_max and never lowered; when the raised
-/// floors of the resident set would exceed the floor pool (pool, less
-/// parent_reserve in strict mode) no floor is raised at all. Without a
-/// floors hook it returns `snap` unchanged. Turn admission reads floors
-/// through this too (daemon governorLoad), so a reservation is never lent
-/// to another owner's turn.
-pub fn applyFloors(arena: std.mem.Allocator, pol: *const Policy, snap: Snapshot) Error!Snapshot {
-    const f = pol.floors orelse return snap;
-    const n = snap.instances.len;
-    if (n == 0) return snap;
-    const extra = try arena.alloc(u64, n);
-    @memset(extra, 0);
-    f(pol.ctx, snap.instances, extra);
-    const insts = try arena.dupe(Instance, snap.instances);
-    var total: u128 = 0;
-    var changed = false;
-    for (insts, extra) |*i, x| {
-        if (!i.resident()) continue;
-        const raised = @max(i.memory_min, @min(x, i.memory_max));
-        if (raised != i.memory_min) changed = true;
-        i.memory_min = raised;
-        total += raised;
-    }
-    if (!changed) return snap;
-    const s = &snap.settings;
-    const pool = snap.budget.pool();
-    const fpool: u64 = if (s.hard_limit_mode == .strict) pool -| s.parent_reserve else pool;
-    if (total > fpool) return snap;
-    var out = snap;
-    out.instances = insts;
-    return out;
-}
 
 const Ctx = struct {
     snap: *const Snapshot,
@@ -1812,7 +1773,6 @@ fn waterFill(arena: std.mem.Allocator, total: u64, caps: []const u64, weights: [
 test {
     std.testing.refAllDecls(@This());
     _ = @import("governor_test.zig");
-    _ = @import("bench.zig");
 }
 
 test "capacity reproduces the §3 worked example" {
