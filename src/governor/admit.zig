@@ -1468,4 +1468,3 @@ test "queue: heads lists every instance's head in round-robin order (no head-of-
     const hs3 = try q.heads(arena.allocator(), {}, notBusy, 2);
     try testing.expectEqualSlices(usize, &.{0}, hs3);
 }
-
