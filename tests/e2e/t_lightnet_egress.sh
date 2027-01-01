@@ -233,8 +233,8 @@ echo 256M >"$D/memory.max" 2>/dev/null || true
 
 work="$(mktemp -d /tmp/pelican-lightnet-XXXX)"; chown "$rl_user:" "$work"; chmod 700 "$work"
 bin="$(mktemp -d /tmp/pelican-lightnet-bin-XXXX)"
-cp "$PELICAN" "$bin/pelican"; cp "${BASH_SOURCE[0]}" "$bin/t.sh"
-chmod 755 "$bin" "$bin/pelican" "$bin/t.sh"
+cp "$PELICAN" "$bin/pelican"; cp "${BASH_SOURCE[0]}" "$bin/t.sh"; cp "$E2E_SAFE" "$bin/safe.sh"
+chmod 755 "$bin" "$bin/pelican" "$bin/t.sh" "$bin/safe.sh"
 
 # --- host helpers, in their own test cgroup ----------------------------------
 mkdir "$hcg" && hcg_ours=1

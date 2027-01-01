@@ -61,7 +61,8 @@ if [[ "${1:-}" == "--rootless" ]]; then
   mkdir -p "$rl_work/bin" "$rl_work/full"
   cp "$PELICAN" "$rl_work/bin/pelican"
   cp "${BASH_SOURCE[0]}" "$rl_work/bin/t_b3_journal.sh"
-  chmod 755 "$rl_work/bin" "$rl_work/bin/pelican" "$rl_work/bin/t_b3_journal.sh"
+  cp "$E2E_SAFE" "$rl_work/bin/safe.sh"
+  chmod 755 "$rl_work/bin" "$rl_work/bin/pelican" "$rl_work/bin/t_b3_journal.sh" "$rl_work/bin/safe.sh"
   if mount -t tmpfs -o size=8m,mode=0700 pelican-b3 "$rl_work/full"; then rl_mnt="$rl_work/full"; fi
   chown "$rl_user:" "$rl_home" "$rl_work" "$rl_work/full"
   chmod 700 "$rl_home"; chmod 755 "$rl_work"

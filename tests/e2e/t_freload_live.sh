@@ -242,8 +242,8 @@ else
     chown "$rl_user:" "$D" "$D/cgroup.procs" "$D/cgroup.subtree_control" "$D/cgroup.threads"
     rl_home="$(mktemp -d /tmp/pelican-freload-home-XXXX)"
     rl_work="$(mktemp -d /tmp/pelican-freload-rl-XXXX)"
-    cp "$PELICAN" "$rl_work/pelican"; cp "${BASH_SOURCE[0]}" "$rl_work/t.sh"
-    chmod 755 "$rl_work" "$rl_work/pelican" "$rl_work/t.sh"
+    cp "$PELICAN" "$rl_work/pelican"; cp "${BASH_SOURCE[0]}" "$rl_work/t.sh"; cp "$E2E_SAFE" "$rl_work/safe.sh"
+    chmod 755 "$rl_work" "$rl_work/pelican" "$rl_work/t.sh" "$rl_work/safe.sh"
     chown "$rl_user:" "$rl_home"; chmod 700 "$rl_home"
     echo "# rootless run as $rl_user in $D"
     # shellcheck disable=SC2016
