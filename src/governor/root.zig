@@ -105,7 +105,7 @@ pub const admit = @import("admit.zig");
 /// fair share (6a, jf2-mem): a tool that allocates in one go (120 MiB in
 /// the judge's scenario) needs room between two governor ticks.
 pub const live_grow_min: u64 = 64 * MiB;
-/// Park ladder policy (c4-park): freeze, reclaim to swap, prefetch on wake.
+/// Park ladder policy (c4-park): freeze when idle, thaw on wake.
 pub const park = @import("park.zig");
 pub const Policy = policy.Policy;
 
@@ -280,26 +280,15 @@ pub const Instance = struct {
     /// never evicts it. Real overcommit (used above the high watermark,
     /// guarantees above the pool) still does.
     park_grace: bool = false,
-    /// dx-profiles `hibernate = false`: never a victim (idle, slot,
-    /// pressure, budget, preemption, shrink). It still counts against the
-    /// budget; the daemon refuses a spawn whose pinned floors exceed the
-    /// pool. An OOM kill (already dead) is still accounted.
+    /// Never a victim (idle, slot, pressure, budget, preemption, shrink);
+    /// it still counts against the budget. An OOM kill (already dead) is
+    /// still accounted.
     pinned: bool = false,
-    /// dx-lifecycle (written only by daemon/lifecycle.zig `annotate`):
-    /// 0 = no policy; 1 ephemeral/reactive/scheduled, 2 manual, 3 resident.
-    /// Read by policies (dx-sched), not by the core.
-    tier: u2 = 0,
-    /// The park ladder may freeze it (only persistent and no policy).
-    park: bool = true,
     /// The idle step may evict it (idle_timeout, awaiting). false: never by
-    /// idle (the lifecycle runs its own timers); pressure still may.
+    /// idle; pressure still may.
     idle_evict: bool = true,
-    /// Its idle timeout; 0 = Settings.idle_timeout_ms.
-    idle_timeout_ms: u64 = 0,
-    /// Creator uid (null = unknown) and dx-profiles profile name ("" =
-    /// none): what `reserved` matches and the external proposer sees.
+    /// Creator uid (null = unknown).
     owner: ?u32 = null,
-    profile: []const u8 = "",
 
     pub fn used(self: *const Instance) u64 {
         return self.memory_committed orelse self.memory_current;
@@ -331,11 +320,7 @@ pub const Request = struct {
     cpu_weight: u32 = 100,
     priority: i8 = 0,
     arrived_ms: i64 = 0,
-    /// dx-sched `deadline` policy: start by this (same clock as
-    /// arrived_ms); null = none.
-    deadline_ms: ?i64 = null,
     owner: ?u32 = null,
-    profile: []const u8 = "",
 };
 
 pub const Snapshot = struct {
@@ -1080,7 +1065,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         if (s.park_enabled and w.inst.state == .frozen) continue;
         if (w.inst.isAwaiting()) {
             if (s.hibernate_on_await) try ev.f(w, .awaiting);
-        } else if (elapsed(w.inst.last_active_ms, now) >= (if (w.inst.idle_timeout_ms > 0) w.inst.idle_timeout_ms else s.idle_timeout_ms)) {
+        } else if (elapsed(w.inst.last_active_ms, now) >= s.idle_timeout_ms) {
             try ev.f(w, .idle_timeout);
         }
     };
@@ -1351,7 +1336,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             k += 1;
         }
         for (admit_bounds.items, 0..) |ab, ai| {
-            const as_inst: Instance = .{ .id = ab.r.id, .state = .running, .memory_min = ab.b.min, .memory_default = ab.b.def, .memory_max = ab.b.max, .cpu_weight = ab.r.cpu_weight, .priority = ab.r.priority, .owner = ab.r.owner, .profile = ab.r.profile };
+            const as_inst: Instance = .{ .id = ab.r.id, .state = .running, .memory_min = ab.b.min, .memory_default = ab.b.def, .memory_max = ab.b.max, .cpu_weight = ab.r.cpu_weight, .priority = ab.r.priority, .owner = ab.r.owner };
             items[k] = .{ .id = ab.r.id, .b = ab.b, .want = ab.b.def, .weight = @max(1, pol.weight(pol.ctx, &as_inst)), .busy = false, .admit = ai };
             k += 1;
         }

@@ -140,9 +140,6 @@ ports = []
 outbound = "none"
 owners = [0]
 
-[profiles.minep]
-network = "mine"
-
 [network]
 max_relay_handshakes = 8
 EOF
@@ -183,11 +180,8 @@ P spawn n1 --image host --network noports -- /bin/sh -c "$idle" >/dev/null 2>&1 
 P spawn m1 --image host --network mine -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn m1 (network mine, owner root on its owners list)" || notok "spawn m1"
 P spawn z1 --image host --network default -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn z1 --network default (no [networks.default] table needed)" || notok "spawn --network default"
 P spawn a1 --image host --network db >/dev/null 2>&1 && ok "spawn a1 (network db, no program: anchor per exec)" || notok "spawn a1"
-# The profile's network is owner-restricted: checked on the network resolved.
-out="$(OP spawn q1 --image host --profile minep -- sleep 1 2>&1)"
-[[ $? -ne 0 && "$out" == *"owners"* ]] && ok "profile network with owners: another uid is refused" || notok "profile network owners: $out"
-out="$(OP spawn q2 --image host --profile minep --network default -- /bin/sh -c "$idle" 2>&1)" && ok "explicit --network default overrides the profile's network" || notok "q2: $out"
-[[ "$(cat "$PELICAN_DATA_DIR/instances/q2/network" 2>/dev/null)" == default ]] && ok "explicit default is recorded as 'default' (never falls back to the profile's)" || notok "q2 record: $(cat "$PELICAN_DATA_DIR/instances/q2/network" 2>&1)"
+out="$(OP spawn q2 --image host --network default -- /bin/sh -c "$idle" 2>&1)" && ok "another owner spawns with --network default" || notok "q2: $out"
+[[ "$(cat "$PELICAN_DATA_DIR/instances/q2/network" 2>/dev/null)" == default ]] && ok "explicit default is recorded as 'default'" || notok "q2 record: $(cat "$PELICAN_DATA_DIR/instances/q2/network" 2>&1)"
 out="$(OP spawn o1 --image host --network proj -- /usr/bin/env WHO=o1 python3 -c "$srv" 2>&1)" && ok "other owner spawns o1 on network proj" || { notok "spawn o1"; diag "$out"; }
 sleep 1
 

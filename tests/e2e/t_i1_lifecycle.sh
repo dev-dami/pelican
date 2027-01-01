@@ -6,7 +6,7 @@
 #   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh             # as any non-root user (light rung)
 #
 # Steps (TAP-style "ok N - what" / "not ok N - what"; exit 1 if any fail):
-#   a image  b daemon up  c spawn+list  d exec  e emit/await  f action chain
+#   a image  b daemon up  c spawn+list  d exec  e emit/await  f spawn after completed
 #   g checkpoint/hibernate/resume  h sandbox->socket rejected  i destroy
 #   j stop daemon, nothing left behind (processes, cgroups, mounts)
 #
@@ -21,7 +21,6 @@
 #   pelican write NAME PATH < data | read NAME PATH (instance can read/rm what write made)
 #   pelican checkpoint|hibernate|resume|destroy NAME
 #   daemon stops on SIGTERM; pid in $PELICAN_RUN_DIR/pelican.pid
-#   [actions.X] on/instance/command in $PELICAN_CONFIG_DIR/pelican.toml
 #   daemon emits "<instance>.completed" when an instance's process exits 0
 set -uo pipefail
 
@@ -169,33 +168,9 @@ else
   notok "image create minimal"; diag "$out"
 fi
 
-# --- f (setup). action chain config, written before the daemon starts ---------
-# Relative path: cwd is the workspace on both rungs (/workspace only exists in
-# the full rung's private rootfs).
-cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
-[actions.chain]
-on = "j1.completed"
-instance = "j2"
-command = ["/bin/sh", "-c", "echo fired > fired"]
-
-[actions.hiber]
-on = "t.ha"
-instance = "ha1"
-command = ["/bin/sh", "-c", "echo done > out.txt"]
-hibernate_after = true
-EOF
+# --- config, written before the daemon starts ----------------------------------
+: >"$PELICAN_CONFIG_DIR/pelican.toml"
 if [[ $is_root -eq 1 ]]; then
-  # p (setup): an action-spawned instance with a 48 MiB cap that eats memory
-  # until the OOM killer ends it (root only: rootless without a cgroup has
-  # no memory cap, so this never runs there).
-  cat >>"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
-
-[actions.oomer]
-on = "t.oom"
-instance = "oom1"
-memory_max = "48M"
-command = ["/bin/sh", "-c", "x=aaaaaaaaaaaaaaaa; while :; do x=\"$x$x\"; done"]
-EOF
   printf '\n[security]\nsandbox_user = "%s"\n' "$sb" >>"$PELICAN_CONFIG_DIR/pelican.toml"
 fi
 
@@ -296,37 +271,23 @@ else
   notok "emit t.ping wakes await"; diag "emit rc=$erc: $eo"; diag "await rc=$arc: $(cat "$work/await.out")"
 fi
 
-# --- f. action chain: j1 exits 0 -> j1.completed -> [actions.chain] runs in j2 ---
+# --- f. spawn after completed: j1 exits 0 -> j1.completed, then j2 runs --------
+# Relative path: cwd is the workspace on both rungs (/workspace only exists in
+# the full rung's private rootfs).
+P await j1.completed --timeout 10s >"$work/j1.out" 2>&1 &
+aw=$!
+sleep 0.3
 out="$(P spawn j1 --image minimal -- /bin/true 2>&1)" || diag "spawn j1: $out"
 fired=0
-for _ in $(seq 50); do
-  if P read j2 fired 2>/dev/null | grep -q fired; then fired=1; break; fi
-  sleep 0.2
-done
-if [[ $fired -eq 1 ]]; then ok "action chain j1.completed -> j2 wrote fired"
-else notok "action chain j1.completed -> j2 wrote fired (10s)"; diag "$(P list 2>&1)"; fi
-
-# --- h2. hibernate_after: the action's instance hibernates once its program exits
-# ha1.completed is published first, then ha1 is hibernated with its workspace.
-h2_ok=1 h2_why=""
-P await ha1.completed --timeout 20s >"$work/ha.out" 2>&1 &
-h2_aw=$!
-for _ in $(seq 50); do pgrep -f "await ha1.completed" >/dev/null && break; sleep 0.1; done
-sleep 0.5
-P emit t.ha >/dev/null 2>&1 || { h2_ok=0; h2_why+=" emit"; }
-wait "$h2_aw" || { h2_ok=0; h2_why+=" no-completed($(cat "$work/ha.out"))"; }
-h2_state=""
-for _ in $(seq 50); do
-  h2_state="$(P list 2>/dev/null | awk '$1=="ha1"{print $2}')"
-  [[ "$h2_state" == evicted || "$h2_state" == hibernated ]] && break
-  sleep 0.2
-done
-[[ "$h2_state" == evicted || "$h2_state" == hibernated ]] || { h2_ok=0; h2_why+=" state=$h2_state"; }
-grep -q "hibernated after its action program exited" "$logf" || { h2_ok=0; h2_why+=" no-log"; }
-P read ha1 out.txt 2>/dev/null | grep -q done || { h2_ok=0; h2_why+=" workspace-lost"; }
-P destroy ha1 >/dev/null 2>&1 || { h2_ok=0; h2_why+=" destroy"; }
-if [[ $h2_ok -eq 1 ]]; then ok "hibernate_after: ha1.completed, then ha1 $h2_state with its workspace kept"
-else notok "hibernate_after hibernates the action instance after it exits;$h2_why"; diag "$(grep -E 'ha1|hiber' "$logf" | tail -n 5)"; fi
+if wait "$aw"; then
+  out="$(P spawn j2 --image minimal -- /bin/sh -c "echo fired > fired" 2>&1)" || diag "spawn j2: $out"
+  for _ in $(seq 50); do
+    if P read j2 fired 2>/dev/null | grep -q fired; then fired=1; break; fi
+    sleep 0.2
+  done
+fi
+if [[ $fired -eq 1 ]]; then ok "j1.completed awaited, then j2 wrote fired"
+else notok "j1.completed awaited, then j2 wrote fired"; diag "$(cat "$work/j1.out")"; diag "$(P list 2>&1)"; fi
 
 # --- g. checkpoint / hibernate / resume keeps the workspace ----------------------
 g_ok=1 g_why=""
@@ -591,10 +552,10 @@ if [[ $is_root -eq 1 ]]; then
   aw=$!
   for _ in $(seq 50); do pgrep -f "await oom1.failed" >/dev/null && break; sleep 0.1; done
   sleep 1
-  P emit t.oom >/dev/null 2>&1
+  out="$(P spawn oom1 --image minimal --memory 48M -- /bin/sh -c 'x=aaaaaaaaaaaaaaaa; while :; do x="$x$x"; done' 2>&1)" || diag "spawn oom1: $out"
   wait "$aw"; arc=$?
   if [[ $arc -eq 0 ]] && grep -q '"reason":"oom"' "$work/oom.out"; then ok "OOM-killed instance: oom1.failed with reason oom"
-  else notok "OOM-killed instance: oom1.failed with reason oom"; diag "await rc=$arc: $(cat "$work/oom.out")"; diag "$(grep -E 'oom1|oomer' "$logf" | tail -n 5)"; fi
+  else notok "OOM-killed instance: oom1.failed with reason oom"; diag "await rc=$arc: $(cat "$work/oom.out")"; diag "$(grep -E 'oom1' "$logf" | tail -n 5)"; fi
   P destroy oom1 >/dev/null 2>&1
 else
   ok "skipped: OOM reason needs an instance cgroup with a memory cap (rootless light has none)"

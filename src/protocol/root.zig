@@ -1,4 +1,4 @@
-//! protocol: wire format between client, daemon and portable extensions.
+//! protocol: wire format between client and daemon.
 //! JSON lines over the unix socket `<run dir>/pelican.sock`: one JSON object
 //! per line, UTF-8, '\n' terminated. Every message carries `v` (version).
 //! Full description with examples: docs/PROTOCOL.md.
@@ -437,12 +437,6 @@ pub fn decodeDetailed(arena: std.mem.Allocator, line: []const u8) error{OutOfMem
         return .{ .ok = .{ .chunk = .{ .id = id, .stream = stream, .data = data } } };
     }
     return .{ .fail = .{ .id = id, .code = code.bad_request, .message = "message has none of method, result, error, event, chunk" } };
-}
-
-/// True when `text` nests arrays/objects past `max_depth`. For other
-/// readers of untrusted JSON lines (extension host) before they parse.
-pub fn nestedTooDeep(scratch: std.mem.Allocator, text: []const u8) bool {
-    return scanShape(scratch, text).verdict != .ok;
 }
 
 const Shape = struct { verdict: enum { ok, too_deep, invalid, oom } = .ok, id: u64 = 0 };
@@ -982,8 +976,6 @@ test "depth check fails closed: scanner out of memory is bad_params, never a par
     const r = try decodeDetailed(fa.allocator(), line);
     try testing.expectEqualStrings(code.bad_params, r.fail.code);
     try testing.expect(fa.has_induced_failure);
-    try testing.expect(nestedTooDeep(fa.allocator(), line));
-    try testing.expect(!nestedTooDeep(ar.allocator(), line));
 }
 
 test "checkParams refuses wrong-type and negative optional fields" {
