@@ -1063,18 +1063,25 @@ pub fn pump(m: *Modules, a: std.mem.Allocator) i64 {
 
 /// A re-adopted agent instance (no program) whose re-adopted processes
 /// all ended and no turn runs: its anchor goes too (cgroup.kill), so it
-/// holds 0 processes again; `reap` then forgets it silently.
+/// holds 0 processes again; `reap` then forgets it silently. The same for
+/// an old peck whose processes were only tracked: its slot is free again.
 fn adoptedAnchorSweep(m: *Modules) void {
     var it = m.adopted.keyIterator();
     while (it.next()) |k| {
         const name = k.*;
         if (m.hasProgram(name) or liveCount(m, name) > 0 or m.turns.map.contains(name)) continue;
-        const g = m.groupFor(name) orelse continue;
-        if (cgroup.populatedBesides(g.fd, cgroup.anchor_leaf)) continue;
-        if (!(cgroup.isPopulated(g.*) catch false)) continue;
-        cgroup.killAll(g.*) catch {};
-        m.say("instance {s}: its re-adopted processes ended; namespace anchor stopped", .{name});
+        stopLeftAnchor(m, name);
     }
+    var left = m.groups.keyIterator();
+    while (left.next()) |k| if (m.leftAlone(k.*)) stopLeftAnchor(m, k.*);
+}
+
+fn stopLeftAnchor(m: *Modules, name: []const u8) void {
+    const g = m.groupFor(name) orelse return;
+    if (cgroup.populatedBesides(g.fd, cgroup.anchor_leaf)) return;
+    if (!(cgroup.isPopulated(g.*) catch false)) return;
+    cgroup.killAll(g.*) catch {};
+    m.say("instance {s}: its re-adopted processes ended; namespace anchor stopped", .{name});
 }
 
 pub fn instFor(m: *Modules, instance: []const u8) ?*Inst {

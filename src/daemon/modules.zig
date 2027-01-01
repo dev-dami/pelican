@@ -100,7 +100,8 @@ const OomEnd = struct { signal: i32 = 0, memory_max: u64 = 0, at_ms: i64 = 0 };
 const oom_end_file = "oom_end";
 
 /// `cap` is the memory.max in force on this generation (0 = none).
-const CgInfo = struct { gen: u64 = 0, oom_kill: u64 = 0, oom_reported: u64 = 0, cap: u64 = 0 };
+/// `left`: an old peck's services and anchor run on in it, not re-adopted.
+const CgInfo = struct { gen: u64 = 0, oom_kill: u64 = 0, oom_reported: u64 = 0, cap: u64 = 0, left: bool = false };
 
 /// Per running instance, from the tick's sampling. `mem` is memory.current
 /// (cgroup only; `has_mem`), so list/metrics rows reuse the tick's reads
@@ -1409,6 +1410,7 @@ pub const Modules = struct {
                 gg.close();
                 return false;
             };
+            if (self.cg_info.getPtr(id)) |ci| ci.left = true;
             return true;
         }
         if (proc_mod.readopt(self, id, g.fd) == 0) return self.settleAgentGroup(tree, id, g);
@@ -1655,6 +1657,13 @@ pub const Modules = struct {
 
     pub fn groupFor(self: *Modules, name: []const u8) ?*cgroup.Group {
         return self.groups.getPtr(name);
+    }
+
+    /// An old peck whose processes from before a restart are only tracked.
+    pub fn leftAlone(self: *Modules, name: []const u8) bool {
+        const g = self.groups.getPtr(name) orelse return false;
+        const ci = self.cg_info.get(name) orelse return false;
+        return ci.left and (cgroup.isPopulated(g.*) catch true);
     }
 
     /// The allocator for instance `name`'s long-lived data; freed by `forget`.
@@ -2387,6 +2396,11 @@ pub const Modules = struct {
     pub fn ensureHolder(self: *Modules, a: std.mem.Allocator, name: []const u8) !isolation.Child {
         try self.peckGate(name);
         if (self.procs.get(name)) |p| return p.child;
+        // A new anchor would kill the live one, and its services with it.
+        if (self.leftAlone(name)) {
+            self.setLaunchDiag("peck '{s}' still runs services from before a daemon restart, so nothing new can start in it until they end; `pelican hibernate {s}` stops them and keeps its files", .{ name, name });
+            return error.Readopted;
+        }
         if (self.adopted.contains(name)) {
             if (!self.hasProgram(name))
                 self.setLaunchDiag("instance '{s}' runs services re-adopted after a daemon restart: they run on, but a new process needs a fresh namespace anchor; stop them (pelican proc kill) or hibernate and resume it", .{name})
@@ -2462,9 +2476,10 @@ pub const Modules = struct {
             return error.NoAnchorBinary;
         }
         const meta = try self.st.get(name);
-        const g = try self.ensureGroup(name);
-        if (g == null and self.rung == .limits_only) return error.NoContainment;
+        if (self.tree == null and self.rung == .limits_only) return error.NoContainment;
+        // Before the group is touched: a held daemon says why.
         try capacity.admit(self, a, name);
+        const g = self.groupFor(name);
         var leaf_fd: i32 = -1;
         defer fsx.closeFd(leaf_fd);
         if (g) |grp| {
@@ -3383,9 +3398,13 @@ pub const Modules = struct {
         self.stor.reserve(name);
         self.stor.markDirty(name);
         if (self.specs.get(name) == null) {
+            // Workspace-only: its cgroup comes back (host exec runs there),
+            // before the store says active: a failure leaves it asleep.
+            _ = self.ensureGroup(name) catch |e| {
+                if (capacity.held(self, a)) |why| return be.fail(S, protocol.code.limit_reached, why);
+                return if (e == error.NoSpace) be.fail(S, protocol.code.limit_reached, no_space_msg) else be.fromError(S, a, "cgroup", "create instance group", e);
+            };
             if (meta.state == .evicted or meta.state == .created) _ = self.st.resumeInstance(a, name) catch |e| return be.fromError(S, a, "store", "resume", e);
-            // Workspace-only: its cgroup comes back (host exec runs there).
-            _ = self.ensureGroup(name) catch |e| return if (e == error.NoSpace) be.fail(S, protocol.code.limit_reached, no_space_msg) else be.fromError(S, a, "cgroup", "create instance group", e);
         } else {
             self.startInstance(a, name) catch |e| return launchFail(S, a, "relaunch", e, self.launchDiag());
         }
@@ -5716,6 +5735,76 @@ test "i2: hibernate reports evicted only after the cgroup is removed; the old ge
     // A recreated cgroup is a new generation (its counter restarts).
     try m.trackGroup("w", try fakeGroup(a, root, "cg-w2", 0));
     try std.testing.expect(m.cg_info.get("w").?.gen > gen1);
+}
+
+test "capacity: an old peck's service left running keeps its anchor until it ends, then frees its slot" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    try std.testing.expect(m.backend().spawn(a, .{ .name = "old" }) == .ok);
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    const cwd = std.Io.Dir.cwd();
+    const io = std.testing.io;
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ m.paths.data_dir, "instances/old/agent.json" }), .data = "{\"pelican_agent\":1,\"kind\":\"claude\",\"hooks\":{}}" });
+    try std.testing.expect(turn_mod.oldPeck(m, a, "old") != null);
+    const base = try fakeGroup(a, root, "base", 0);
+    m.tree = .{ .mode = .root, .mount = root, .base = base, .runtime = base };
+    defer {
+        var it = m.groups.valueIterator();
+        while (it.next()) |g| g.close();
+        m.groups.clearRetainingCapacity();
+        fsx.closeFd(base.fd);
+        m.tree = null;
+    }
+    const g = try fakeGroup(a, root, "base/i-old", 0);
+    const Put = struct {
+        fn put(al: std.mem.Allocator, dir: []const u8, rel: []const u8, data: []const u8) !void {
+            const p = try std.fs.path.join(al, &.{ dir, rel });
+            try std.Io.Dir.cwd().createDirPath(std.testing.io, std.fs.path.dirname(p).?);
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = p, .data = data });
+        }
+        fn get(al: std.mem.Allocator, dir: []const u8, rel: []const u8) ![]const u8 {
+            return std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(al, &.{ dir, rel }), al, .limited(64));
+        }
+    };
+    const up = "populated 1\nfrozen 0\n";
+    for ([_][2][]const u8{ .{ "cgroup.events", up }, .{ "cgroup.procs", "" }, .{ "cgroup.kill", "" }, .{ "init/cgroup.events", up }, .{ "init/cgroup.kill", "" }, .{ "p-web/cgroup.events", up } }) |file|
+        try Put.put(a, g.path, file[0], file[1]);
+    try std.testing.expect(m.readoptAgentGroup(m.tree.?, "old", g));
+    // While the service runs: not swept, and no new anchor replaces (kills)
+    // the live one.
+    _ = proc_mod.pump(m, a);
+    m.self_exe = "/bin/true";
+    try std.testing.expectError(error.Readopted, m.ensureHolder(a, "old"));
+    try std.testing.expectEqualStrings("", try Put.get(a, g.path, "init/cgroup.kill"));
+    try std.testing.expectEqualStrings("", try Put.get(a, g.path, "cgroup.kill"));
+    // The service ends: only the anchor is left, and it goes.
+    try Put.put(a, g.path, "p-web/cgroup.events", "populated 0\nfrozen 0\n");
+    _ = proc_mod.pump(m, a);
+    try std.testing.expectEqualStrings("1", try Put.get(a, g.path, "cgroup.kill"));
+}
+
+test "a resume that cannot make its group leaves the peck asleep" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    try std.testing.expect(b.spawn(a, .{ .name = "w" }) == .ok);
+    try std.testing.expect(b.lifecycle(a, "w", .hibernate) == .ok);
+    // A base no group can be made under (not a cgroup2 directory).
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    const base = try fakeGroup(a, root, "base", 0);
+    m.tree = .{ .mode = .root, .mount = root, .base = base, .runtime = base };
+    defer {
+        fsx.closeFd(base.fd);
+        m.tree = null;
+    }
+    try std.testing.expect(b.lifecycle(a, "w", .@"resume") == .fail);
+    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("w")).state);
 }
 
 test "i2: a stop that cannot be verified keeps the process tracked and charged" {
