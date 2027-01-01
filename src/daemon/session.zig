@@ -143,9 +143,14 @@ pub fn read(m: *Modules, a: std.mem.Allocator, inst: []const u8, name: []const u
     if (!validName(name)) return null;
     var pb: [192]u8 = undefined;
     const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/sessions/{s}.json", .{ inst, name }) catch return null;
-    if (readAt(m, a, rel)) |bytes| return decode(a, name, bytes);
-    if (std.mem.eql(u8, name, default_name)) return turn.readLegacyMeta(m, a, inst);
-    return null;
+    var meta = blk: {
+        if (readAt(m, a, rel)) |bytes| break :blk decode(a, name, bytes) orelse return null;
+        if (!std.mem.eql(u8, name, default_name)) return null;
+        break :blk turn.readLegacyMeta(m, a, inst) orelse return null;
+    };
+    // The refusal names the peck: it is shown away from any request for it.
+    if (meta.refused) |why| meta.refused = std.fmt.allocPrint(a, "peck '{s}': {s}", .{ inst, why }) catch why;
+    return meta;
 }
 
 /// The instance's sessions: names (sorted), at most `max_sessions`.

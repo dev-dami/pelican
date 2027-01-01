@@ -376,6 +376,9 @@ fn comesBack(e: *const Entry) bool {
 /// Before an instance's processes are stopped for a hibernate: remember
 /// the ones that should come back. Removes the file when none should.
 pub fn saveForResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void {
+    // An old peck starts none of its saved services, so what it has saved
+    // stays as it is.
+    if (turn_mod.oldPeck(m, a, inst) != null) return;
     var pb: [200]u8 = undefined;
     var tb: [200]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return;
@@ -397,20 +400,32 @@ pub fn saveForResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void {
 
 /// The hibernate did not happen: forget what saveForResume wrote.
 pub fn dropResume(m: *Modules, inst: []const u8) void {
+    var ar = std.heap.ArenaAllocator.init(m.gpa);
+    defer ar.deinit();
+    if (turn_mod.oldPeck(m, ar.allocator(), inst) != null) return;
     var pb: [200]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return;
     _ = linux.unlinkat(m.data_fd, fin, 0);
 }
 
-/// After a successful resume: start the saved processes again. One that
-/// cannot start now stays saved for the next resume.
-pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void {
+/// Are there processes a resume would start again?
+pub fn hasSaved(m: *Modules, inst: []const u8) bool {
     var pb: [200]u8 = undefined;
-    const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return;
+    const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return false;
+    return (fsx.lstatAt(m.data_fd, rel.ptr) catch return true) != null;
+}
+
+/// After a successful resume: start the saved processes again. A failure is
+/// returned when the peck's first process cannot start or there is no room;
+/// the saved file is then untouched. Another process that cannot start now
+/// stays saved for the next resume.
+pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) ?protocol.ErrorBody {
+    var pb: [200]u8 = undefined;
+    const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return null;
     const fd = fsx.openat2(m.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
-    if (linux.errno(fd) != .SUCCESS) return; // nothing saved
+    if (linux.errno(fd) != .SUCCESS) return null; // nothing saved
     defer fsx.closeFd(@intCast(fd));
-    const buf = a.alloc(u8, resume_file_max) catch return;
+    const buf = a.alloc(u8, resume_file_max) catch return .{ .code = protocol.code.internal, .message = "out of memory" };
     var n: usize = 0;
     while (n < buf.len) {
         const r = linux.read(@intCast(fd), buf[n..].ptr, buf.len - n);
@@ -421,8 +436,13 @@ pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void
     const rf = std.json.parseFromSliceLeaky(ResumeFile, a, buf[0..n], .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
         m.say("proc: {s}: unreadable {s}; dropped", .{ inst, resume_file });
         _ = linux.unlinkat(m.data_fd, rel, 0);
-        return;
+        return null;
     };
+    // The first process (the namespace anchor) is what needs room.
+    if (rf.procs.len > 0 and !m.procs.contains(inst) and !m.adopted.contains(inst)) {
+        if (m.envRefusal(a, inst, "resume")) |f| return f;
+        _ = m.ensureHolder(a, inst) catch |e| return modules.launchFail(ProcRef, a, "resume", e, m.launchDiag()).fail;
+    }
     var failed: std.ArrayList(ResumeProc) = .empty;
     for (rf.procs) |rp| {
         const caller: be.Caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() };
@@ -430,6 +450,7 @@ pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void
             .ok => m.say("proc: {s}/{s}: restarted on resume", .{ inst, rp.name }),
             .fail => |f| {
                 m.say("proc: {s}/{s}: not restarted on resume: {s}", .{ inst, rp.name, f.message });
+                if (std.mem.eql(u8, f.code, protocol.code.limit_reached)) return f;
                 // A name already running is done; anything else is retried.
                 if (!std.mem.eql(u8, f.code, protocol.code.exists)) failed.append(a, rp) catch {};
             },
@@ -437,12 +458,13 @@ pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void
     }
     if (failed.items.len == 0) {
         _ = linux.unlinkat(m.data_fd, rel, 0);
-        return;
+        return null;
     }
     var tb: [200]u8 = undefined;
-    const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/procs/" ++ resume_file ++ ".tmp", .{inst}) catch return;
-    const blob = std.json.Stringify.valueAlloc(a, ResumeFile{ .procs = failed.items }, .{}) catch return;
+    const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/procs/" ++ resume_file ++ ".tmp", .{inst}) catch return null;
+    const blob = std.json.Stringify.valueAlloc(a, ResumeFile{ .procs = failed.items }, .{}) catch return null;
     turn_mod.writeFileAtomic(m, tmp, rel, blob) catch {};
+    return null;
 }
 
 /// Remove `name`'s launch record and output file (it is gone for good).

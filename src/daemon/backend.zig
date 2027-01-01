@@ -222,6 +222,9 @@ pub const TurnCheck = struct {
     /// Why the turn cannot run (not an agent instance, hibernated, storage
     /// stopped, gone); null = it may.
     err: ?ErrorBody = null,
+    /// `err` is for a peck made with something removed: nothing may wake it
+    /// for a turn.
+    removed: bool = false,
 };
 
 /// How a turn's process ended, as the server saw it.
@@ -375,17 +378,14 @@ pub const Status = struct {
     /// an unusable uid range, or a failed startup launch probe. Machine
     /// readable for installers and monitors (status JSON `launch`).
     launch_refused: []const u8 = "",
-    /// Extra status lines: journal health, governor capacity, queue,
+    /// Extra status lines: journal health, governor capacity,
     /// rung warnings (Child.reduced).
     details: []const []const u8 = &.{},
-    /// Queued spawns: the server shows each only to who may touch it.
-    queued: []const Queued = &.{},
     /// Live instance count per owner uid is not exposed; `active` and
     /// `total` are host-wide counters.
     /// c4-top: measured instance storage in total and host.storage.
     storage_used: u64 = 0,
     storage_limit: u64 = 0,
-    pub const Queued = struct { name: []const u8, reason: []const u8 };
 };
 
 /// An event the backend produced on its own (instance exit

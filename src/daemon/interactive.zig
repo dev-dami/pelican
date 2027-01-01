@@ -641,6 +641,11 @@ pub fn restartLive(m: *Modules) void {
     const ids = m.st.reg.list(a) catch return;
     for (ids) |id| {
         if (!turn_mod.hasMarker(m, id, live_marker)) continue;
+        // Before its markers go and anything resumes it.
+        if (turn_mod.oldPeck(m, a, id)) |why| {
+            m.say("peck live: claude was not restarted: {s}", .{why});
+            continue;
+        }
         if (!turn_mod.setMarkerDurable(m, id, live_marker, false)) continue;
         // It was idle with nobody there, frozen or about to be: it stays gone.
         if (turn_mod.hasMarker(m, id, idle_marker)) {
@@ -1616,4 +1621,89 @@ test "round2-claude: an old peck's record in either version is refused, not run 
     try data.writeFile(io, .{ .sub_path = "instances/" ++ name ++ "/sessions/review.json", .data = "{\"v\":2,\"session\":\"review\",\"agent\":\"codex\"}" });
     const turn = turn_mod.start(m, a, .{ .uid = linux.geteuid(), .gid = linux.getegid() }, .{ .name = name, .prompt = "hi" });
     try testing.expect(std.mem.indexOf(u8, turn.fail.message, "removed") != null);
+}
+
+// ---- pecks late: refusals that come before anything is touched -------------
+
+const old_session = "{\"v\":2,\"session\":\"default\",\"agent\":\"claude\",\"hooks\":\"{}\"}";
+/// Not how this daemon writes it, so a rewrite shows.
+const saved_file = "{ \"procs\": [ {\"name\":\"web\",\"restart\":\"always\",\"argv\":[\"/bin/true\"],\"env\":[],\"cwd\":\"\"} ] }";
+const saved_path = "instances/" ++ Fixture.name ++ "/procs/_resume.json";
+
+/// Put the fixture's peck to sleep as `pelican hibernate` does, with one
+/// saved service.
+fn sleepWithSaved(f: *Fixture) !void {
+    const m = f.m;
+    try testing.expect(m.backend().lifecycle(f.ar.allocator(), Fixture.name, .hibernate) == .ok);
+    try testing.expect(turn_mod.hasMarker(m, Fixture.name, turn_mod.user_hold_file));
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    try data.createDirPath(testing.io, "instances/" ++ Fixture.name ++ "/procs");
+    try data.writeFile(testing.io, .{ .sub_path = saved_path, .data = saved_file });
+}
+
+fn expectAsleepAndSaved(f: *Fixture) !void {
+    const m = f.m;
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    try testing.expectEqual(.evicted, (try m.st.get(Fixture.name)).state);
+    try testing.expect(turn_mod.hasMarker(m, Fixture.name, turn_mod.user_hold_file));
+    try testing.expectEqualStrings(saved_file, try data.readFileAlloc(testing.io, saved_path, f.ar.allocator(), .limited(4096)));
+}
+
+test "pecks late: a daemon start leaves an old peck's live marker and says why" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    try data.writeFile(testing.io, .{ .sub_path = "instances/" ++ Fixture.name ++ "/sessions/default.json", .data = old_session });
+    const why = session_mod.read(m, f.ar.allocator(), Fixture.name, "default").?.refused.?;
+    try testing.expect(std.mem.indexOf(u8, why, "peck '" ++ Fixture.name ++ "'") != null);
+    try testing.expect(std.mem.indexOf(u8, why, "pelican rm") != null);
+    for ([_]bool{ false, true }) |idle| {
+        try testing.expect(turn_mod.setMarker(m, Fixture.name, live_marker, true));
+        try testing.expect(turn_mod.setMarker(m, Fixture.name, idle_marker, idle));
+        restartLive(m);
+        try testing.expect(turn_mod.hasMarker(m, Fixture.name, live_marker));
+        try testing.expectEqual(idle, turn_mod.hasMarker(m, Fixture.name, idle_marker));
+    }
+}
+
+test "pecks late: an old peck wakes for its work to be copied out, but its saved services and hold stay" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    try data.writeFile(testing.io, .{ .sub_path = "instances/" ++ Fixture.name ++ "/sessions/default.json", .data = old_session });
+    try sleepWithSaved(&f);
+    try testing.expect(m.backend().lifecycle(a, Fixture.name, .@"resume") == .ok);
+    try testing.expect(turn_mod.hasMarker(m, Fixture.name, turn_mod.user_hold_file));
+    try testing.expectEqualStrings(saved_file, try data.readFileAlloc(testing.io, saved_path, a, .limited(4096)));
+    // A second sleep does not forget them either.
+    try testing.expect(m.backend().lifecycle(a, Fixture.name, .hibernate) == .ok);
+    try expectAsleepAndSaved(&f);
+    const ck = m.backend().turnCheck(a, Fixture.name).?;
+    try testing.expect(ck.removed);
+}
+
+test "pecks late: resume on a full server fails and leaves the peck as it was" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    try sleepWithSaved(&f);
+    m.cfg.runtime.max_active_instances = 0;
+    const r = m.backend().lifecycle(a, Fixture.name, .@"resume");
+    try testing.expect(r == .fail);
+    try testing.expectEqualStrings(protocol.code.limit_reached, r.fail.code);
+    try expectAsleepAndSaved(&f);
+}
+
+test "pecks late: a resume whose saved services cannot get a first process is undone" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // No isolation rung in this fixture, so no first process can start.
+    try sleepWithSaved(&f);
+    const r = f.m.backend().lifecycle(f.ar.allocator(), Fixture.name, .@"resume");
+    try testing.expect(r == .fail);
+    try expectAsleepAndSaved(&f);
 }

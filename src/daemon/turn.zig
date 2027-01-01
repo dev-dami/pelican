@@ -5,9 +5,8 @@
 //! CLI's home (sessions, settings) in `<data>/instances/<n>/agent/` (owned by
 //! the instance uid; bound at /home/agent on the full rung).
 //!
-//! One turn at a time per instance. Admission (card a2-admit) lives in the
-//! server's queue: a second `turn` on a busy instance waits there (FIFO per
-//! instance); `start` still refuses `busy` as a safety net. `start` and
+//! One turn at a time per instance: a second `turn` on a busy instance is
+//! refused `busy`.
 //!
 //! The server owns the process (pidfd, pipes, deadline); this file builds
 //! the launch (src/agents `plan`), and is the `TurnSink` that turns stdout
@@ -288,6 +287,13 @@ pub fn readMeta(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Meta {
     return null;
 }
 
+/// Why this peck was made with something that was removed; null = it was not
+/// (or it is no agent instance). Asked before anything wakes it for a turn,
+/// starts its services or touches its markers.
+pub fn oldPeck(m: *Modules, a: std.mem.Allocator, name: []const u8) ?[]const u8 {
+    return if (readMeta(m, a, name)) |x| x.refused else null;
+}
+
 /// Read a v0.2 `agent.json`; null = none.
 pub fn readLegacyMeta(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Meta {
     var fb: [160]u8 = undefined;
@@ -370,7 +376,7 @@ pub fn addUsage(meta: *Meta, u: gateway.Gateway.Snapshot) void {
 
 /// `instances/<n>/agent.hibernated`: the user hibernated this agent
 /// instance (`pelican hibernate`). Without it, an evicted agent instance
-/// (governor: idle or memory pressure) is resumed by its next turn.
+/// is resumed by its next turn.
 pub const user_hold_file = "agent.hibernated";
 /// `instances/<n>/turn.running`: written (empty) before a turn's CLI can
 /// run; `result <seq>` once its `<n>.agent.result` is journaled; removed
@@ -948,20 +954,19 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // Notices for the turn's client, sent before the CLI's first event.
     var notices: std.ArrayList([]const u8) = .empty;
     if (meta.state == .evicted) {
-        // Hibernated by the user: stays so until `pelican resume`. Evicted
-        // by the daemon (idle, memory pressure): this turn resumes it.
+        // Hibernated by the user: stays so until `pelican resume`. Put to
+        // sleep by the daemon: this turn resumes it.
         if (userHibernated(m, name))
             return failMsg(a, protocol.code.invalid_state, "instance '{s}' was hibernated with `pelican hibernate`; resume it first: pelican resume {s}", .{ name, name });
         if (m.turns.map.contains(name))
             return failMsg(a, protocol.code.busy, "a turn is already running on '{s}' (one turn at a time per instance); retry when it ends", .{name});
         switch (m.resumeForTurn(a, name)) {
-            .fail => |f| return be.fail(H, f.code, std.fmt.allocPrint(a, "instance '{s}' was evicted by the daemon and could not be resumed for this turn: {s}", .{ name, f.message }) catch f.message),
+            .fail => |f| return be.fail(H, f.code, std.fmt.allocPrint(a, "instance '{s}' was asleep and could not be resumed for this turn: {s}", .{ name, f.message }) catch f.message),
             .ok => {},
         }
         meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
-        if (meta.state == .evicted) return failMsg(a, protocol.code.busy, "instance '{s}' was evicted by the daemon and its resume is queued (no capacity yet); retry shortly", .{name});
-        notices.append(a, "the instance had been evicted by the daemon (idle or memory pressure); it was resumed for this turn") catch {};
-        m.say("turn on {s}: resumed the evicted instance for this turn", .{name});
+        notices.append(a, "the instance was asleep; it was resumed for this turn") catch {};
+        m.say("turn on {s}: resumed the sleeping instance for this turn", .{name});
     }
     if (m.turns.map.get(name)) |cur|
         return failMsg(a, protocol.code.busy, "a turn is already running on '{s}' (session {s}; one turn at a time per instance); retry when it ends", .{ name, cur.sess });

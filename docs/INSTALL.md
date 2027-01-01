@@ -237,10 +237,16 @@ Codex, custom `[agents.<name>]` adapters, `[agents.mcp.<name>]` tables and
 `agents.hooks_file` were removed. A config that still sets one of them (or
 `agents.codex`, `codex_base_url`, the OpenAI or Codex key files,
 `gateway.openai_upstream`) is refused by name at start; delete the line.
+`hibernation.compression` and `hibernation.lazy_restore` did nothing and are
+gone too: `"lz4"` and `true`, which the old template wrote, are still
+accepted, and any other value is refused.
 A peck made for a removed agent, with its own MCP servers, hooks or
-settings, or with a fork that never ran, is refused before anything runs in
-it, and its records are left as they are: get the work out with `pelican
-diff` and `pelican apply`, then `pelican rm` it.
+settings, or with a fork that never ran, is refused before Claude or a turn
+runs in it, and its records are left as they are: get the work out with
+`pelican diff` and `pelican apply`, then `pelican rm` it. It still wakes for
+that, but its saved services are not started. Services still running from
+before a daemon restart are left running, outside `pelican proc`; `pelican
+rm` stops them.
 
 **Claude only.** The gateway serves Claude's Anthropic route and nothing
 else. A config with `[providers.*]` (also `[providers.anthropic]`),
@@ -806,7 +812,7 @@ With `network = "allow"` on the `full` and `light` rungs the instance still
 has its own net namespace; its only way out is the daemon's egress proxy, which listens
 on `127.0.0.1:3128` inside the instance. Every instance process gets
 `HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) set to it and
-`NO_PROXY=localhost,127.0.0.1,::1`, so Claude Code, Codex, git, curl, npm and
+`NO_PROXY=localhost,127.0.0.1,::1`, so Claude Code, git, curl, npm and
 pip use it without setup. The listener exists before the instance's program
 starts. The proxy speaks HTTP `CONNECT` only (https and any other TCP);
 plain `http://` requests get `405` (use https). It resolves names on the
@@ -849,7 +855,7 @@ seccomp and no network policy: instances there use the host network freely.
 
 Nested user namespaces. Pelican does not block `unshare(CLONE_NEWUSER)`
 inside an instance: seccomp has no rule against it, because agents'
-own sandboxes (bubblewrap in Claude Code and Codex) need it. In the `full`
+own sandboxes (bubblewrap in Claude Code) need it. In the `full`
 rung the instance's namespace caps how many it may create at 64
 (`/proc/sys/user/max_user_namespaces`, written before the capabilities
 are dropped, so the program cannot raise it), and each instance is owned

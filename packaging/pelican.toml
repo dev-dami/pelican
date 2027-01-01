@@ -42,8 +42,6 @@ swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill ins
 enabled = true
 idle_timeout = "5m"         # no CPU or IO activity this long -> hibernate
 hibernate_on_await = true
-compression = "lz4"        # "lz4" or "none"
-lazy_restore = true
 
 [security]
 network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)

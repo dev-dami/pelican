@@ -1245,14 +1245,6 @@ pub const Server = struct {
                     try o.put(a, "launch", lo.value());
                     var det = std.json.Array.init(a);
                     for (s.details) |x| try det.append(.{ .string = x });
-                    // Queued names: only those this caller may touch.
-                    var nq: usize = 0;
-                    for (s.queued) |q| if (self.mayTouch(c, q.name)) {
-                        nq += 1;
-                    };
-                    try det.append(.{ .string = try std.fmt.allocPrint(a, "queue: {d}", .{nq}) });
-                    for (s.queued) |q| if (self.mayTouch(c, q.name))
-                        try det.append(.{ .string = try std.fmt.allocPrint(a, "  queued {s} ({s})", .{ q.name, q.reason }) });
                     try o.put(a, "details", .{ .array = det });
                     var fa = std.json.Array.init(a);
                     for (protocol.features) |f| try fa.append(.{ .string = f });
@@ -1743,6 +1735,8 @@ pub const Server = struct {
                     if (t > max_to_s) return self.sendError(c, req.id, protocol.code.bad_params, try std.fmt.allocPrint(a, "timeout_s {d} exceeds limits.max_turn_timeout ({d} s)", .{ t, max_to_s }));
                     break :blk t;
                 } else if (c.turn_timeout_ms != 0 and c.turn_timeout_ms != self.limits().turn_timeout_ms) @max(1, c.turn_timeout_ms / 1000) else null;
+                // An old peck is refused before auto-wake touches it.
+                if (self.backend.turnCheck(a, name)) |ck| if (ck.removed) return self.sendFail(c, req.id, ck.err.?);
                 if (!try self.wakeFor(c, a, req.id, name, protocol.getBool(p, "wake"))) return;
                 const session = protocol.getStr(p, "session");
                 if (prompt.len == 0 or prompt.len > l.max_prompt_upload)
@@ -2496,6 +2490,8 @@ pub const Server = struct {
         caller: be.Caller,
         /// A lost-session retry (jf2-turn): never retried again.
         retried: bool = false,
+        /// Set when a turn that did not run has already journaled its result.
+        ended: ?*bool = null,
     };
 
     /// Start one turn now. null = it runs; else why not.
@@ -2507,7 +2503,10 @@ pub const Server = struct {
                 const before = self.execs.items.len;
                 const conn: ?*Conn = if (t.conn_id != 0) self.conns.get(t.conn_id) else null;
                 self.startTurn(t.conn_id, conn, t.req_id, t.name, th, t.caller, t.prompt, t.timeout_s);
-                if (self.execs.items.len == before) return .{ .code = protocol.code.internal, .message = "the turn could not be started; see the daemon log" };
+                if (self.execs.items.len == before) {
+                    if (t.ended) |x| x.* = true;
+                    return .{ .code = protocol.code.internal, .message = "the turn could not be started; see the daemon log" };
+                }
                 const e = self.execs.items[self.execs.items.len - 1];
                 e.retried = t.retried;
                 if (t.session) |sn| if (sn.len > 0) {
@@ -2836,10 +2835,14 @@ pub const Server = struct {
         // The stored session was lost (and cleared): the same turn once
         // more, fresh, for the same client, with the same
         // instance and storage checks; its answer is the retry's.
-        if (fin.retry and !e.retried and e.turn_prompt.len > 0 and (conn != null or e.conn_id == 0)) {
-            if (self.tryTurn(ar.allocator(), .{ .conn_id = e.conn_id, .req_id = e.req_id, .name = e.turn_name, .prompt = e.turn_prompt, .timeout_s = e.turn_timeout_s, .session = if (e.turn_session.len > 0) e.turn_session else null, .caller = e.turn_caller, .retried = true })) |f| {
-                if (conn) |cn| self.sendFail(cn, e.req_id, f);
-            }
+        if (fin.retry) {
+            var ended = false;
+            const refused: protocol.ErrorBody = if (!e.retried and e.turn_prompt.len > 0 and (conn != null or e.conn_id == 0))
+                self.tryTurn(ar.allocator(), .{ .conn_id = e.conn_id, .req_id = e.req_id, .name = e.turn_name, .prompt = e.turn_prompt, .timeout_s = e.turn_timeout_s, .session = if (e.turn_session.len > 0) e.turn_session else null, .caller = e.turn_caller, .retried = true, .ended = &ended }) orelse return
+            else
+                fin.result.fail;
+            if (!ended) self.endRefusedRetry(ar.allocator(), e, conn, refused);
+            if (conn) |cn| self.sendFail(cn, e.req_id, refused);
             return;
         }
         if (conn) |cn| if (!cn.closing) self.flushTurnBacklog(e, cn);
@@ -2847,6 +2850,31 @@ pub const Server = struct {
             .ok => |v| self.sendResult(cn, e.req_id, v),
             .fail => |f| self.sendFail(cn, e.req_id, f),
         };
+    }
+
+    /// A turn whose fresh-session retry was refused still ends: its one
+    /// failed result, journaled, and the error event beside it.
+    fn endRefusedRetry(self: *Server, a: std.mem.Allocator, e: *Exec, conn: ?*Conn, f: protocol.ErrorBody) void {
+        self.publishRefusedRetry(a, e, conn, f) catch
+            self.log("turn on {s}: out of memory; its failed result was not recorded", .{e.turn_name});
+    }
+
+    fn publishRefusedRetry(self: *Server, a: std.mem.Allocator, e: *Exec, conn: ?*Conn, f: protocol.ErrorBody) error{OutOfMemory}!void {
+        const msg = try std.fmt.allocPrint(a, "the stored session was lost, and the retry with a fresh one was refused: {s}", .{f.message});
+        const owner = if (self.backend.vt.owner) |get| get(self.backend.ptr, e.turn_name) else null;
+        var result = Obj.init(a);
+        try result.boolean(a, "ok", false);
+        try result.str(a, "error", f.code);
+        var err = Obj.init(a);
+        try err.str(a, "reason", f.code);
+        var evs: [2]be.Event = undefined;
+        for ([_]*Obj{ &result, &err }, [_][]const u8{ "result", "error" }, &evs) |o, kind, *ev| {
+            try o.str(a, "message", msg);
+            try o.str(a, "instance", e.turn_name);
+            try o.str(a, "agent", "claude");
+            ev.* = .{ .topic = try std.fmt.allocPrint(a, "{s}.agent.{s}", .{ e.turn_name, kind }), .source = "pelican", .payload = o.value(), .owner = owner, .durable = std.mem.eql(u8, kind, "result") };
+        }
+        self.sendTurnEvents(e, conn, &evs);
     }
 
     fn watchExec(self: *Server, e: *Exec) bool {

@@ -1398,6 +1398,19 @@ pub const Modules = struct {
             const ts: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
             _ = linux.nanosleep(&ts, null);
         }
+        // An old peck's services are left as they are: not adopted and not
+        // killed. Its group is tracked, so `pelican rm` can stop them.
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        if (turn_mod.oldPeck(self, ar.allocator(), id)) |why| {
+            self.say("restart: its services were left running, not re-adopted: {s}", .{why});
+            self.trackGroup(id, g) catch {
+                var gg = g;
+                gg.close();
+                return false;
+            };
+            return true;
+        }
         if (proc_mod.readopt(self, id, g.fd) == 0) return self.settleAgentGroup(tree, id, g);
         self.adopt(id, g) catch |e| {
             self.say("restart: agent instance {s}: its services cannot be re-adopted ({s}); killing them", .{ id, @errorName(e) });
@@ -2810,8 +2823,8 @@ pub const Modules = struct {
         return me(p).st.j.takeSeq() catch 0;
     }
 
-    /// jf2-turn: a turn on an agent instance the daemon evicted (idle,
-    /// memory pressure) resumes it first, as `pelican resume` would.
+    /// jf2-turn: a turn on an agent instance the daemon put to sleep
+    /// resumes it first, as `pelican resume` would.
     pub fn resumeForTurn(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
         return lifecycle(self, a, name, .@"resume");
     }
@@ -2830,9 +2843,10 @@ pub const Modules = struct {
         const am = turn_mod.readMeta(m, a, name);
         if (am == null)
             out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude", .{name}) catch "not an agent instance" }
-        else if (am.?.refused) |why|
-            out.err = .{ .code = protocol.code.invalid_state, .message = why }
-        else if (!turn_mod.credsConfigured(m))
+        else if (am.?.refused) |why| {
+            out.err = .{ .code = protocol.code.invalid_state, .message = why };
+            out.removed = true;
+        } else if (!turn_mod.credsConfigured(m))
             // Before starting: the CLI would only say "Not logged in".
             out.err = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage() }
         else if (meta.state == .evicted and turn_mod.userHibernated(m, name))
@@ -3363,7 +3377,9 @@ pub const Modules = struct {
         if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
         if (self.storageRefusal(a, name, "resume")) |msg| return be.fail(S, protocol.code.limit_reached, msg);
         if (self.hostStorageRefusal(a, "resume", false)) |msg| return be.fail(S, protocol.code.limit_reached, msg);
-        if (self.specs.get(name) != null) if (capacity.refusal(self, a, name, capacity.capOf(self, meta))) |why| return be.fail(S, protocol.code.limit_reached, why);
+        // A program needs room, and so do saved services (their first process).
+        if (self.specs.get(name) != null or (turn_mod.oldPeck(self, a, name) == null and proc_mod.hasSaved(self, name)))
+            if (capacity.refusal(self, a, name, capacity.capOf(self, meta))) |why| return be.fail(S, protocol.code.limit_reached, why);
         self.stor.reserve(name);
         self.stor.markDirty(name);
         if (self.specs.get(name) == null) {
@@ -3376,6 +3392,16 @@ pub const Modules = struct {
         const m = self.st.get(name) catch return .{ .ok = "active" };
         m.last_active_ms = loop_mod.wallMs();
         return .{ .ok = @tagName(m.state) };
+    }
+
+    /// Put back to sleep a peck whose resume could not be finished. Unlike
+    /// hibernate, nothing is saved or forgotten.
+    fn undoResume(self: *Modules, name: []const u8) void {
+        if (!self.stopProc(name) or !self.dropGroup(name)) {
+            self.say("resume {s}: failed, and it could not be stopped again; it stays active", .{name});
+            return;
+        }
+        if (self.st.evict(name, null)) |_| {} else |_| self.st.transition(name, .evicted) catch {};
     }
 
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
@@ -3400,11 +3426,22 @@ pub const Modules = struct {
                 return r;
             },
             .@"resume" => {
+                const was_evicted = meta.state == .evicted;
                 const r = self.resumeInner(a, name, meta);
-                // The user's hold goes only once the resume succeeded.
-                if (r == .ok) _ = turn_mod.setMarker(self, name, turn_mod.user_hold_file, false);
+                if (r != .ok) return r;
+                // An old peck wakes only so that its work can be copied out
+                // (pelican diff, apply): its saved services and hold stay.
+                if (turn_mod.oldPeck(self, a, name)) |why| {
+                    self.say("resume: its saved services were not started: {s}", .{why});
+                    return r;
+                }
                 // p6-fix: named processes saved at the hibernate start again
-                if (r == .ok) proc_mod.restoreOnResume(self, a, name);
+                if (proc_mod.restoreOnResume(self, a, name)) |f| {
+                    if (was_evicted) self.undoResume(name);
+                    return be.fail(S, f.code, std.fmt.allocPrint(a, "resume {s}: its saved services could not start: {s}", .{ name, f.message }) catch f.message);
+                }
+                // The user's hold goes only once the resume succeeded.
+                _ = turn_mod.setMarker(self, name, turn_mod.user_hold_file, false);
                 return r;
             },
             .destroy => {

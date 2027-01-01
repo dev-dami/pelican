@@ -35,6 +35,15 @@ const Fake = struct {
     /// jf2-turn: a turn whose prompt is "flood" writes ~24 MB of text,
     /// one text_delta event per stdout chunk.
     flood: bool = false,
+    /// pecks late: a turn whose prompt is "lost" asks for the fresh-session
+    /// retry, and that retry is refused.
+    lost: bool = false,
+    /// pecks late: journaled `.agent.result` events, and the last one.
+    results: std.atomic.Value(u32) = .init(0),
+    result_code: [32]u8 = @splat(0),
+    result_msg: [512]u8 = @splat(0),
+    /// pecks late: resumes asked of the instance named "old".
+    old_resumes: std.atomic.Value(u32) = .init(0),
     /// jf2-quota: set from the test thread: exec_stop answers for every
     /// instance (a storage freeze).
     stop_execs: std.atomic.Value(bool) = .init(false),
@@ -65,6 +74,7 @@ const Fake = struct {
         .proc_input = procInput,
         .proc_resize = procResize,
         .turn_check = turnCheck,
+        .journal_event = journalEvent,
         .fast_tick = fastTick,
         .exec_stop = execStop,
         .exec_ended = execEnded,
@@ -115,9 +125,14 @@ const Fake = struct {
         if (self.indexOf(req.name) == null) return be.fail(be.TurnHandle, protocol.code.not_found, "no such instance");
         if (std.mem.eql(u8, req.prompt, "failstart")) return be.fail(be.TurnHandle, protocol.code.turn_failed, "the fake refuses to start this turn");
         self.flood = std.mem.eql(u8, req.prompt, "flood");
+        if (std.mem.eql(u8, req.prompt, "lost")) {
+            if (self.lost) return be.fail(be.TurnHandle, protocol.code.limit_reached, "the server is full");
+            self.lost = true;
+        }
         const flood_argv = [_][]const u8{ "/bin/sh", "-c", "head -c 24000000 /dev/zero | tr '\\0' a" };
         const sleep_argv = [_][]const u8{ "sleep", req.prompt };
-        const argv: []const []const u8 = if (self.flood) &flood_argv else &sleep_argv;
+        const lost_argv = [_][]const u8{ "sleep", "0" };
+        const argv: []const []const u8 = if (self.flood) &flood_argv else if (self.lost) &lost_argv else &sleep_argv;
         const child = std.process.spawn(testing.io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) catch |e| return be.fromError(be.TurnHandle, a, "fake", "spawn", e);
         const pfd = linux.pidfd_open(child.id.?, 0);
         self.turn_live += 1;
@@ -147,6 +162,7 @@ const Fake = struct {
         _ = end;
         const self = me(p);
         self.turn_live -|= 1;
+        if (self.lost) return .{ .retry = true, .result = .{ .fail = .{ .code = protocol.code.turn_failed, .message = "stored session lost" } } };
         return .{ .result = .{ .ok = .{ .bool = true } } };
     }
     fn turnCheck(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
@@ -154,8 +170,23 @@ const Fake = struct {
         const self = me(p);
         const i = self.indexOf(name) orelse return .{ .err = .{ .code = protocol.code.not_found, .message = "no such instance" } };
         if (i >= self.gens.items.len) return .{};
+        if (std.mem.eql(u8, name, "old")) return .{ .err = .{ .code = protocol.code.invalid_state, .message = "peck 'old': made for something removed" }, .removed = true };
         if (self.hib.items[i]) return .{ .err = .{ .code = protocol.code.invalid_state, .message = "instance is hibernated" } };
         return .{};
+    }
+    fn journalEvent(p: *anyopaque, topic: []const u8, source: []const u8, payload: ?std.json.Value, who: ?u32) u64 {
+        _ = source;
+        _ = who;
+        const self = me(p);
+        self.seq += 1;
+        if (std.mem.endsWith(u8, topic, ".agent.result")) {
+            const pl = payload orelse std.json.Value.null;
+            _ = std.fmt.bufPrint(&self.result_code, "{s}", .{protocol.getStr(pl, "error") orelse ""}) catch {};
+            const msg = protocol.getStr(pl, "message") orelse "";
+            @memcpy(self.result_msg[0..@min(msg.len, self.result_msg.len)], msg[0..@min(msg.len, self.result_msg.len)]);
+            _ = self.results.fetchAdd(1, .acq_rel);
+        }
+        return self.seq;
     }
     fn owner(p: *anyopaque, name: []const u8) ?u32 {
         const self = me(p);
@@ -181,7 +212,7 @@ const Fake = struct {
     fn list(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const be.InstanceRow) {
         const self = me(p);
         const rows = a.alloc(be.InstanceRow, self.names.items.len) catch unreachable;
-        for (self.names.items, 0..) |n, i| rows[i] = .{ .name = n, .state = "active", .memory_max = 256 << 20, .memory_current = 1 << 20, .last_active_ms = 1, .agent = if (std.mem.startsWith(u8, n, "ag")) "claude" else "" };
+        for (self.names.items, 0..) |n, i| rows[i] = .{ .name = n, .state = if (std.mem.eql(u8, n, "old")) "evicted" else "active", .memory_max = 256 << 20, .memory_current = 1 << 20, .last_active_ms = 1, .agent = if (std.mem.startsWith(u8, n, "ag")) "claude" else "" };
         return .{ .ok = rows };
     }
     fn spawn(p: *anyopaque, a: std.mem.Allocator, s: be.SpawnSpec) be.Outcome(be.InstanceRow) {
@@ -236,6 +267,7 @@ const Fake = struct {
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, n: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
         _ = a;
         const self = me(p);
+        if (op == .@"resume" and std.mem.eql(u8, n, "old")) _ = self.old_resumes.fetchAdd(1, .acq_rel);
         // Only names that came through spawn (other tests append names
         // directly, without the turn fakes' parallel lists).
         if (self.indexOf(n)) |i| if (i < self.gens.items.len) switch (op) {
@@ -263,10 +295,9 @@ const Fake = struct {
         return .{ .ok = .{ .seq = self.seq, .durable = false } };
     }
     fn status(p: *anyopaque, a: std.mem.Allocator) be.Outcome(be.Status) {
+        _ = a;
         const self = me(p);
-        const q = a.alloc(be.Status.Queued, self.names.items.len) catch return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = 0 } };
-        for (self.names.items, q) |n, *x| x.* = .{ .name = n, .reason = "memory" };
-        return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len), .queued = q } };
+        return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len) } };
     }
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
         _ = a;
@@ -905,12 +936,10 @@ test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only met
     const got = (try w.recv()).event;
     try testing.expectEqual(wid, got.id);
     try testing.expectEqualStrings("web.completed", got.topic);
-    // status lists only the caller's queued instances.
+    // Nothing is queued, and status does not speak of a queue.
     const st = (try c.call(.status, null)).result;
-    for (protocol.getField(st, "details").?.array.items) |d| {
-        try testing.expect(std.mem.indexOf(u8, d.string, "theirs") == null);
-        try testing.expect(std.mem.indexOf(u8, d.string, "sys") == null);
-    }
+    for (protocol.getField(st, "details").?.array.items) |d|
+        try testing.expect(std.mem.indexOf(u8, d.string, "queue") == null);
 }
 
 test "in-process daemon: admins act on any instance; backend events are drained to awaiters" {
@@ -1333,4 +1362,45 @@ test "pecks e6: a client of an ended process cannot reach the one that took its 
     try testing.expect((try c.call(.proc_resize, o.value())).@"error" == null);
     try testing.expectEqual(@as(usize, 7), hs.fake.typed_len);
     try testing.expectEqual(@as(u32, 1), hs.fake.resizes);
+}
+
+test "pecks late: a turn on an old peck is refused before auto-wake resumes it" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    try spawnName(&c, "old");
+    const a = c.arena.allocator();
+    var o = c.obj();
+    try o.str(a, "instance", "old");
+    try o.str(a, "prompt", "1");
+    try o.boolean(a, "wake", true);
+    const r = try c.call(.turn, o.value());
+    try testing.expectEqualStrings("peck 'old': made for something removed", r.@"error".?.message);
+    try testing.expectEqual(@as(u32, 0), hs.fake.old_resumes.load(.acquire));
+}
+
+test "pecks late: a refused fresh-session retry still ends the turn with one journaled result" {
+    for ([_]bool{ true, false }) |detach| {
+        var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+        defer hs.stop();
+        var c = try hs.client();
+        defer c.close();
+        try spawnName(&c, "agf");
+        const id = try c.send(.turn, try turnParams(&c, "agf", "lost", detach));
+        const first = try turnUntil(&c, id);
+        if (detach) {
+            try testing.expect(first.resp.@"error" == null);
+        } else try testing.expectEqualStrings("the server is full", first.resp.@"error".?.message);
+        var waited: u32 = 0;
+        while (hs.fake.results.load(.acquire) == 0 and waited < 3000) : (waited += 20) nap(20);
+        nap(200);
+        try testing.expectEqual(@as(u32, 1), hs.fake.results.load(.acquire));
+        try testing.expectEqualStrings(protocol.code.limit_reached, std.mem.sliceTo(&hs.fake.result_code, 0));
+        try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&hs.fake.result_msg, 0), "the server is full") != null);
+        // It is the instance's last result (status, list, `await`).
+        const row = try c.call(.list, null);
+        const text = try std.json.Stringify.valueAlloc(c.arena.allocator(), row.result.?, .{});
+        try testing.expect(std.mem.indexOf(u8, text, "the server is full") != null);
+    }
 }
