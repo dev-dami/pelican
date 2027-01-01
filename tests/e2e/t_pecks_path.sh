@@ -430,7 +430,7 @@ journey() {
   P 'printf "more\n" >>/workspace/claude.txt'
   local heads; heads="$("$git_bin" for-each-ref refs/heads)"
   C apply >"$work/apply.out" 2>&1; rc=$?
-  [[ $rc -eq 1 && "$(cat "$work/apply.out")" == "pelican: branch pelican/$id already exists" ]] \
+  [[ $rc -eq 1 && "$(cat "$work/apply.out")" == "pelican: branch pelican/$id already exists; rename it "* ]] \
     && ok "$mode: a colliding apply exits 1 with the exact message" \
     || { notok "$mode: colliding apply (got $rc)"; diag "$(cat "$work/apply.out")"; }
   same "$mode: a colliding apply moved no branch" "$heads" "$("$git_bin" for-each-ref refs/heads)"

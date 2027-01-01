@@ -117,7 +117,7 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     // 6. Install both under the lock, or put the key back.
     if (!try installBoth(arena, ctx, &f, &cfg, key_path, key, next)) return exit.failure;
 
-    try ctx.err.print("pelican setup: next: `pelican config reload` if the daemon is running, else `pelican daemon start`\n", .{});
+    try ctx.err.print("pelican setup: next: `pelican config reload` if the daemon is running, else `systemctl enable --now pelican`\n", .{});
     return exit.ok;
 }
 

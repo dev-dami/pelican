@@ -174,8 +174,11 @@ remote() {
 # Exits with the contract's status (64 usage, 1 failure) after a failed remote.
 remote_failed() {
 	[ "$1" -ne 64 ] || exit 64
-	if [ "$1" -eq 255 ] && [ -n "$dest" ]; then
-		say "cannot reach $dest"
+	if [ -n "$dest" ]; then
+		case $1 in
+		255) say "cannot reach $dest" ;;
+		127) say "pelican is not installed on $dest, or is not on its PATH" ;;
+		esac
 	fi
 	exit 1
 }
@@ -495,7 +498,7 @@ apply_result() {
 	fetch_result
 	branch=pelican/$id
 	ref=refs/heads/$branch
-	exists="branch $branch already exists"
+	exists="branch $branch already exists; rename it (git branch -m $branch NEW-NAME) and run \`pelican apply\` again"
 	if g symbolic-ref -q "$ref" >/dev/null; then
 		die "$exists"
 	fi
