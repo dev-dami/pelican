@@ -375,14 +375,37 @@ snapshot() {
 # One line when the files here are neither what the peck was given nor a result
 # since brought back from it. Says nothing if that cannot be worked out.
 note_older_copy() {
-	[ -s "$trees_file" ] || return 0
+	[ -s "$trees_file" ] || [ -s "$pending_file" ] || return 0
 	(work_tree) >/dev/null 2>&1 || return 0
 	IFS= read -r tree <"$tmp/tree" || return 0
-	! grep -qxF "$tree" "$trees_file" || return 0
+	! grep -qxF "$tree" "$trees_file" 2>/dev/null || return 0
+	# An unsettled copy may be the one the peck has.
+	! grep -q " $tree\$" "$pending_file" 2>/dev/null || return 0
 	say 'this peck still has the older copy of your files. For a fresh one: `pelican apply`, merge what you want, `pelican rm`, `pelican run`.'
 }
 
-# Sets is_new from the one-line answer of `peck open`, or fails.
+# The peck's work builds on commit $1. If that is a copy we sent, it arrived and
+# every other unanswered attempt lost: record it and forget them.
+settle() {
+	[ -n "$1" ] && [ -e "$pending_file" ] || return 0
+	found=
+	sent_tree=
+	while IFS=' ' read -r sent tree; do
+		[ "$sent" != "$1" ] || { found=true sent_tree=$tree; }
+	done <"$pending_file"
+	if [ -n "$found" ]; then
+		save_line "$base_file" "$1" || die "cannot write $base_file"
+		# An older script noted no tree beside the commit.
+		[ -z "$sent_tree" ] || save_line "$trees_file" "$sent_tree" || die "cannot write $trees_file"
+	else
+		sent=
+		[ ! -e "$base_file" ] || IFS= read -r sent <"$base_file" || sent=
+		[ "$sent" = "$1" ] || return 0
+	fi
+	rm -f -- "$pending_file" || die "cannot remove $pending_file"
+}
+
+# Sets is_new and peck_base from the one-line answer of `peck open`, or fails.
 parse_open() {
 	lines=$(wc -l <"$1") || return 1
 	[ "$((lines))" -eq 1 ] || return 1
@@ -404,12 +427,23 @@ parse_open() {
 	*) return 1 ;;
 	esac
 	state=${state%'"}'}
+	# A server from before receipts sends no base.
+	peck_base=
+	case $state in
+	*'","base":"'*)
+		peck_base=${state#*'","base":"'}
+		state=${state%%'","base":"'*}
+		;;
+	esac
+	case $peck_base in
+	*[!0-9a-f]*) return 1 ;;
+	esac
 	case $state in
 	'' | *[\"\\]* | *[[:cntrl:]]*) return 1 ;;
 	esac
 }
 
-# Opens the peck. Sets is_new: it still needs a copy of the repo.
+# Opens the peck. Sets is_new (it still needs a copy of the repo) and peck_base.
 open_peck() {
 	remote open "$id" </dev/null >"$tmp/open" || remote_failed $?
 	parse_open "$tmp/open" || die 'unexpected answer from the server to peck open'
@@ -425,10 +459,10 @@ cmd_run() {
 	open_peck
 	if [ "$is_new" = true ]; then
 		snapshot
-		# Every commit we try to send is noted, so that the record survives a
-		# copy that arrives while the answer is lost.
-		mkdir -p -- "$state_dir" && printf '%s\n' "$snap" >>"$pending_file" &&
-			printf '%s\n' "$tree" >>"$trees_file" || die "cannot write $pending_file"
+		# Every commit we try to send is noted with its tree, so that the record
+		# survives a copy that arrives while the answer is lost.
+		mkdir -p -- "$state_dir" && printf '%s %s\n' "$snap" "$tree" >>"$pending_file" ||
+			die "cannot write $pending_file"
 		# A new peck holds none of what an earlier one of this name was given.
 		rm -f -- "$applied_file" || die "cannot remove $applied_file"
 		if remote put "$id" <"$tmp/send.bundle" >/dev/null 2>"$tmp/put.err"; then
@@ -444,10 +478,12 @@ cmd_run() {
 				say 'copying the repo failed, so Claude was not started. Run `pelican run` to try again.'
 				exit 1
 			fi
+			settle "$peck_base"
 		fi
 	elif [ ! -e "$base_file" ] && [ ! -e "$pending_file" ]; then
 		say "no record of what was sent to peck $id; diff and apply will not work from here."
 	else
+		settle "$peck_base"
 		note_older_copy
 	fi
 	cleanup
@@ -505,7 +541,7 @@ fetch_result() {
 	# The recorded base, or else whichever unanswered copy the work builds on.
 	cat -- "$base_file" "$pending_file" >"$tmp/bases" 2>/dev/null
 	base=
-	while IFS= read -r sent; do
+	while IFS=' ' read -r sent _; do
 		case $sent in
 		'' | *[!0-9a-f]*) die "the record of what was sent is damaged; see $base_file" ;;
 		esac
@@ -524,6 +560,8 @@ fetch_result() {
 		die 'could not fetch the returned work'
 	fetched=$(g rev-parse -q --verify "refs/peck/$id") || die 'could not fetch the returned work'
 	[ "$fetched" = "$tip" ] || die 'could not fetch the returned work'
+	# Before the fetched tree is noted: settling later would drop it.
+	settle "$base"
 	if [ -s "$trees_file" ]; then
 		tree=$(g rev-parse -q --verify "$tip^{tree}") || die 'could not fetch the returned work'
 		grep -qxF "$tree" "$trees_file" || printf '%s\n' "$tree" >>"$trees_file" ||

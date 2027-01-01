@@ -29,7 +29,7 @@ implementation. `pelican client` prints it, which is how a laptop installs it.
 
 | Command | Does | Owner |
 |---|---|---|
-| `pelican peck open <id>` | create the peck if missing, wake it if asleep. Prints one JSON line: `{"id","new","state"}` | path |
+| `pelican peck open <id>` | create the peck if missing, wake it if asleep. Prints one JSON line: `{"id","new","state","base"}`. `base` is the commit a peck with work was given, or `""`; the laptop believes it only if it sent that commit | path |
 | `pelican peck put <id>` | git bundle on stdin becomes the peck's `/workspace`, checked out on branch `pelican` | path |
 | `pelican peck get <id>` | commits Claude's leftover changes inside the peck, writes a git bundle to stdout | path |
 | `pelican peck list [--json]`, `pelican peck rm <id>` | | path |
