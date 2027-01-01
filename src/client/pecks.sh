@@ -578,13 +578,19 @@ settle_locked() {
 	[ -z "$found" ] || note_copy "$1" "$sent_tree"
 }
 
-# The server has the copy just sent, commit $snap with tree $tree. Its note may be
-# gone: an `rm` takes those it saw, and this copy can have reached the peck made
+# The server may have the copy just sent, commit $snap with tree $tree. Its note can
+# be gone: an `rm` takes those it saw, and this copy can have reached the peck made
 # after that one. It is noted again then; for a peck that is gone it does no harm.
-settle_sent() {
-	lock
+# The lock is held.
+note_sent() {
 	is_base "$snap" || grep -q "^$snap " "$pending_file" 2>/dev/null ||
 		printf '%s %s\n' "$snap" "$tree" >>"$pending_file" || die "cannot write $pending_file"
+}
+
+# The server has the copy just sent.
+settle_sent() {
+	lock
+	note_sent
 	settle_locked "$snap"
 	unlock
 }
@@ -735,6 +741,10 @@ cmd_run() {
 		else
 			# The server keeps two copies from mixing. If the peck now has
 			# work, another run (or this one, unanswered) finished the copy.
+			# Noted first, as this look can be lost too.
+			lock
+			note_sent
+			unlock
 			open_peck
 			if [ "$is_new" = true ]; then
 				plain <"$tmp/put.err" >&2
