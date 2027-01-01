@@ -73,6 +73,8 @@ pub const Limits = struct {
     response_ms: u32 = 60_000,
     idle_ms: u32 = 5 * 60_000,
     connect_ms: u32 = 5000,
+    /// One pump starts no further batch of accepts after this long.
+    pump_ms: u32 = 50,
 };
 
 const max_heads = 256;
@@ -766,6 +768,7 @@ pub const Service = struct {
             if (c.fd < 0 or c.state != .queued) moved = true;
         }
         var waiting = false;
+        const enough = after(s.limits.pump_ms);
         // Each batch is read before the next is accepted, so that a newcomer
         // to a full table finds answered connections to replace.
         for (0..batches_per_pump) |_| {
@@ -780,7 +783,7 @@ pub const Service = struct {
                 if (c.fd >= 0) waiting = true;
             }
             // A short batch emptied the backlog.
-            if (taken < accepts_per_batch) break;
+            if (taken < accepts_per_batch or proxy.monoNs() >= enough) break;
         }
         const longest: i64 = if (waiting) waiting_delay else if (streams) stream_delay else idle_delay;
         s.delay = if (moved) active_delay else @min(s.delay * 2, longest);
@@ -1746,6 +1749,8 @@ test "preview io: one pump takes a whole backlog, up to sixteen batches" {
     var r = try Rig.init();
     defer r.deinit();
     _ = linux.listen(r.svc.listen_fd, 1024);
+    // The count is what is under test here, however slow the machine.
+    r.svc.limits.pump_ms = 60_000;
     var open: [16 * 32 + 8]fd_t = @splat(-1);
     defer for (open) |fd| proxy.closeFd(fd);
     for (&open) |*fd| fd.* = try r.client("GET /no HTTP/1.1\r\n\r\n");
@@ -1760,6 +1765,18 @@ test "preview io: one pump takes a whole backlog, up to sixteen batches" {
     // The rest wait for the next one.
     for (open[16 * 32 ..]) |fd| try testing.expect(!readable(fd, 0));
     try has(try r.read(open[open.len - 1], &out, null), "HTTP/1.1 403 ");
+}
+
+test "preview io: a pump that has run long enough starts no further batch" {
+    var r = try Rig.init();
+    defer r.deinit();
+    r.svc.limits.pump_ms = 0;
+    var open: [40]fd_t = @splat(-1);
+    defer for (open) |fd| proxy.closeFd(fd);
+    for (&open) |*fd| fd.* = try r.client("GET /no HTTP/1.1\r\n\r\n");
+    r.pump();
+    for (open[0..32]) |fd| try testing.expect(readable(fd, 1000));
+    for (open[32..]) |fd| try testing.expect(!readable(fd, 0));
 }
 
 test "preview io: connections waiting for a login body are capped, oldest first" {
