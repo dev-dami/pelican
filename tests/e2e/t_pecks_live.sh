@@ -864,6 +864,7 @@ rm -f "$q"
 driver_start idleC 24 80 "$(jq -cn --arg q "$q" '{argv:[], steps:['"$ready_step"', {op:"sendfile", path:$q, secs:60, settle:6},
     {op:"key", key:"ctrl-]", settle:1.0}, {op:"expect", text:"Detached from Claude.", secs:30}, {op:"exit", secs:30}]}')"
 check "idle: reconnecting thaws the leaf" poll 30 running
+check "idle: a woken Claude is no longer recorded as idle" test ! -e "$PELICAN_DATA_DIR/instances/$inst/claude.idle"
 diag "idle figures: client start to thawed leaf $(( $(now_ms) - t0 )) ms"
 off="$(reqoff)"; t0="$(now_ms)"; printf '%s\n' "$msgC" >"$q"
 check "idle: the woken Claude sends fresh input to the model" poll 60 reqs_since_have "$off" "$msgC" || driver_diag idleC
@@ -902,9 +903,55 @@ for how in TERM KILL; do
   check "idle ($how): with --continue" bash -c '[[ "$1 " == *" --continue "* ]]' _ "$(cmdline_of "$(claude_pid "$inst")")"
   check "idle ($how): that client detaches" driver_done "idle$how" 60
 done
+# A daemon killed between asking for the freeze and seeing it take.
+P proc kill "$inst" claude >/dev/null 2>&1
+check "idle (mid-freeze): no Claude to start with" poll 30 no_claude
+kill -TERM "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
+export PELICAN_TEST_CRASH_AT=claude-freeze
+check "idle (mid-freeze): the daemon is up, set to die at the freeze" start_daemon || diag "$(tail -20 "$logf" | redact)"
+unset PELICAN_TEST_CRASH_AT
+check "idle (mid-freeze): peck open wakes the peck" wake_peck
+driver_start idleE 24 80 "$(plan_next "pecks-idle-midfreeze-$$")"
+daemon_dead() { [[ ! -e /proc/$daemon_pid ]] || grep -q '^State:.Z' "/proc/$daemon_pid/status" 2>/dev/null; }
+check "idle (mid-freeze): the daemon dies at the freeze" poll 90 daemon_dead || driver_diag idleE
+wait "$daemon_pid" 2>/dev/null; rc=$?
+check "idle (mid-freeze): it was killed" test "$rc" = 137
+check "idle (mid-freeze): the daemon is up again" start_daemon || diag "$(tail -20 "$logf" | redact)"
+sleep 4
+check "idle (mid-freeze): an idle Claude does not come back by itself" no_claude || diag "$(grep -a 'peck live' "$logf" | tail -5 | redact)"
 check "idle: no process of the peck has the key" scan_procs $(inst_pids)
 for t in idleA idleC idleD idleKILL; do check "idle: the raw PTY output of $t holds no key" scan_pty "$work/$t.raw"; done
 check "idle: no writable file of the peck holds the key" scan_files $(peck_dirs "$inst")
+# ---- a key replaced while usage cannot be saved: nothing is lost -----------
+idir="$PELICAN_DATA_DIR/instances/$inst"
+day_tokens() { jq -r '.day_tokens' "$idir/usage.json"; }
+sess_requests() { jq -r '.usage_requests' "$idir/sessions/default.json"; }
+logged() { tail -n "+$((mark + 1))" "$logf" | grep -aq "$1"; }
+q="$work/rot-q"; rm -f "$q"
+check "rotate: peck open wakes the peck" wake_peck
+driver_start rot 24 80 "$(jq -cn --arg q "$q" '{argv:[], steps:['"$ready_step"', {op:"sendfile", path:$q, secs:120, settle:1.0},
+    {op:"linger", secs:180}]}')"
+check "rotate: Claude is live with a client" driver_step_ok rot 0 150 || driver_diag rot
+sleep 8
+before="$(day_tokens)" rbefore="$(sess_requests)" mark="$(wc -l <"$logf")"
+mkdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
+off="$(reqoff)"; printf '%s\n' "pecks-rotate-$$" >"$q"
+check "rotate: a request is made while usage cannot be saved" poll 60 reqs_since_have "$off" "pecks-rotate-$$" || driver_diag rot
+check "rotate: the save fails" poll 30 logged "cannot save the instance's token count"
+sleep 3
+printf '%s-next\n' "$KEY" >"$work/etc/claude.key"
+check "rotate: the gateway is replaced for the new key" poll 30 logged 'the key or grants changed'
+rmdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
+sleep 8
+after="$(day_tokens)" rafter="$(sess_requests)"
+check "rotate: the day's tokens from before the change are saved ($before -> $after)" test "$after" -ge "$((before + 150))"
+check "rotate: and the session's requests ($rbefore -> $rafter)" test "$rafter" -gt "$rbefore"
+sleep 6
+check "rotate: nothing is counted again later" test "$(day_tokens) $(sess_requests)" = "$after $rafter"
+printf '%s\n' "$KEY" >"$work/etc/claude.key"
+kill_client rot
+driver_done rot 60
+
 mockset "/__set?always=0"
 unset PELICAN_TEST_CLAUDE_IDLE_MS
 P hibernate "$inst" >/dev/null 2>&1
