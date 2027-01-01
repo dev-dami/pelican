@@ -585,9 +585,9 @@ fn credential(hs: []const gateway.Header, name: []const u8) error{Duplicate}!?[]
 /// dev server's own login and does pass.
 fn stripped(name: []const u8) bool {
     for ([_][]const u8{
-        "host",      "origin",      "cookie",         "cookie2",       "referer",    "forwarded",
-        "via",       "x-real-ip",   "x-client-ip",    "true-client-ip", "x-rewrite-url", "connection",
-        "keep-alive", "te",          "trailer",        "upgrade",       "content-length", "http2-settings",
+        "host",       "origin",    "cookie",      "cookie2",        "referer",        "forwarded",
+        "via",        "x-real-ip", "x-client-ip", "true-client-ip", "x-rewrite-url",  "connection",
+        "keep-alive", "te",        "trailer",     "upgrade",        "content-length", "http2-settings",
     }) |n| if (is(name, n)) return true;
     for ([_][]const u8{ "proxy-", "x-forwarded-", "x-original-", "cf-" }) |p|
         if (std.ascii.startsWithIgnoreCase(name, p)) return true;
@@ -1390,10 +1390,10 @@ test "preview auth: a dev server's Set-Cookie is moved out of the session's way"
     try testing.expectEqualStrings("pk-sid=1; Secure; SameSite=None", rewriteSetCookie("sid=1; samesite=NONE; secure", false, &buf).?);
 
     for ([_][]const u8{
-        "",                      "=",                  "=__Host-pelican=x",  "__Host-pelican",
-        " =x",                   "a b=1",              "a\tb=1",             "a\x00=1",
-        "a=1\r\nSet-Cookie: b=2", "a=\x01",             "a=\t1\t2",           "a=caf\xc3\xa9",
-        "a(=1",                  "a,b=1",              "\"a\"=1",            "a=" ++ "v" ** 4096,
+        "",                       "=",      "=__Host-pelican=x", "__Host-pelican",
+        " =x",                    "a b=1",  "a\tb=1",            "a\x00=1",
+        "a=1\r\nSet-Cookie: b=2", "a=\x01", "a=\t1\t2",          "a=caf\xc3\xa9",
+        "a(=1",                   "a,b=1",  "\"a\"=1",           "a=" ++ "v" ** 4096,
         "n" ** 4096 ++ "=1",
     }) |bad| for ([_]bool{ true, false }) |is_public|
         try testing.expectEqual(null, rewriteSetCookie(bad, is_public, &buf));
