@@ -159,8 +159,9 @@ remote() {
 		"$bin" peck "$@"
 		return
 	fi
+	call=$1
 	tty=-T
-	[ "$1" != live ] || tty=-t
+	[ "$call" != live ] || tty=-t
 	line=pelican
 	for arg in peck "$@"; do
 		line="$line $(quote_arg "$arg")"
@@ -170,22 +171,60 @@ remote() {
 	else
 		set -- -o ControlMaster=no -o ControlPath=none
 	fi
-	# Whatever ssh says on stderr can hold text the server took from the peck,
-	# so it is made harmless before it reaches a terminal.
+	# ssh's stderr is passed on as it comes, because it may be asking for a
+	# touch. The reader stops at the end mark and not at end of file, which a
+	# child ssh leaves behind could hold off for as long as it lives.
 	make_tmp
-	if [ "$tty" != -t ]; then
-		ssh "$tty" "$@" -- "$dest" "$line" 2>"$tmp/ssh.err"
-		status=$?
-		plain <"$tmp/ssh.err" >&2
-		return "$status"
-	fi
-	# A terminal session ends with "... to <host> closed." on stderr even when
-	# all is well. Everything else ssh says there is passed on.
-	ssh "$tty" "$@" -- "$dest" "$line" 2>"$tmp/ssh.err"
-	status=$?
-	LC_ALL=C grep -v -e '^Shared connection to .* closed\.' -e '^Connection to .* closed\.' "$tmp/ssh.err" | plain >&2
+	end=${tmp##*/}.end-of-ssh
+	: >"$tmp/ssh.status" || die 'cannot write a temporary file'
+	{
+		{
+			ssh "$tty" "$@" -- "$dest" "$line" 2>&1 1>&3 3>&- 4>&-
+			echo $? >"$tmp/ssh.status"
+			printf '\n%s\n' "$end"
+		} | relay "$end" "$tty" "$call"
+	} 3>&1
+	IFS= read -r status <"$tmp/ssh.status" || status=255
 	return "$status"
 }
+
+# relay <end mark> <-t or -T> <verb>: stdin to stderr line by line, up to the
+# end mark. It can hold text the server took from the peck, so it is made
+# harmless before it reaches a terminal.
+relay() (
+	LC_ALL=C
+	export LC_ALL
+	# The screen's terminal is raw while ssh runs: a bare newline would not
+	# return to the left edge.
+	eol=
+	[ "$2" != -t ] || [ ! -t 2 ] || eol=$(printf '\r')
+	# One empty line is held back: the end mark brings one of its own.
+	blank=
+	while IFS= read -r said; do
+		[ "$said" != "$1" ] || break
+		[ -z "$blank" ] || printf '%s\n' "$eol" >&2
+		blank=
+		[ -n "$said" ] || {
+			blank=1
+			continue
+		}
+		# A terminal session ends with "... to <host> closed." even when all is
+		# well.
+		if [ "$2" = -t ]; then
+			case $said in
+			'Shared connection to '*' closed.'* | 'Connection to '*' closed.'*) continue ;;
+			esac
+		fi
+		said=$(printf '%s\n' "$said" | plain)$eol
+		case $3:$said in
+		# The server's verdict on a copy goes where cmd_run collects it; what
+		# else is said goes to the user now, on the descriptor cmd_run kept.
+		'put:pelican: '*) printf '%s\n' "$said" >&2 ;;
+		put:*) printf '%s\n' "$said" >&4 ;;
+		*) printf '%s\n' "$said" >&2 ;;
+		esac
+	done
+)
 
 # Exits with the contract's status (64 usage, 1 failure) after a failed remote.
 remote_failed() {
@@ -465,6 +504,9 @@ cmd_run() {
 			die "cannot write $pending_file"
 		# A new peck holds none of what an earlier one of this name was given.
 		rm -f -- "$applied_file" || die "cannot remove $applied_file"
+		# The server's verdict is shown only if the peck ends up empty. Anything
+		# ssh itself says is shown at once, on the user's stderr kept as 4.
+		exec 4>&2
 		if remote put "$id" <"$tmp/send.bundle" >/dev/null 2>"$tmp/put.err"; then
 			save_line "$base_file" "$snap" || die "cannot write $base_file"
 			save_line "$trees_file" "$tree" || die "cannot write $trees_file"
@@ -624,25 +666,41 @@ work_to_apply() {
 
 # Succeeds when a worktree is using branch $1: it has that branch checked out,
 # or it is rebasing or bisecting it, which git records in the worktree's git
-# directory and shows as a detached worktree. Read-only, so it cannot undo a
-# move someone made since the branch was read.
+# directory and shows as a detached worktree. Those directories are read where
+# the repository keeps them, so a worktree whose own directory is away still
+# counts. Read-only, so it cannot undo a move someone made since the branch was
+# read. Refuses the move when it cannot tell.
 branch_in_use() {
 	want=${1#refs/heads/}
 	g worktree list --porcelain >"$tmp/worktrees" || die 'cannot list the worktrees'
 	grep -qxF "branch refs/heads/$want" "$tmp/worktrees" && return 0
-	# Worktree paths can hold spaces; -C takes one argument.
-	LC_ALL=C sed -n 's/^worktree //p' "$tmp/worktrees" >"$tmp/worktree-paths" || return 1
-	while IFS= read -r path; do
-		dir=$(g -C "$path" rev-parse --absolute-git-dir 2>/dev/null </dev/null) || continue
-		for name in rebase-merge/head-name rebase-apply/head-name BISECT_START; do
+	common=$(g rev-parse --git-common-dir) || die 'cannot find the git directory'
+	linked=$common/worktrees
+	if [ -e "$linked" ]; then
+		[ -d "$linked" ] && [ -r "$linked" ] && [ -x "$linked" ] || in_use_unknown "$linked"
+	fi
+	# The main worktree's git directory, then each linked worktree's.
+	for dir in "$common" "$linked"/* "$linked"/.[!.]*; do
+		# A pattern that matched nothing.
+		[ -e "$dir" ] || continue
+		[ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] && [ -f "$dir/HEAD" ] || in_use_unknown "$dir"
+		for name in HEAD rebase-merge/head-name rebase-apply/head-name BISECT_START; do
+			state=${name%/*}
+			[ "$state" = "$name" ] || [ ! -e "$dir/$state" ] || [ -x "$dir/$state" ] || in_use_unknown "$dir/$state"
 			[ -e "$dir/$name" ] || continue
-			IFS= read -r held <"$dir/$name" || continue
+			held=
+			[ -f "$dir/$name" ] || in_use_unknown "$dir/$name"
+			{ IFS= read -r held <"$dir/$name"; } 2>/dev/null || [ -n "$held" ] || in_use_unknown "$dir/$name"
 			case $held in
-			"refs/heads/$want" | "$want") return 0 ;;
+			"ref: refs/heads/$want" | "refs/heads/$want" | "$want") return 0 ;;
 			esac
 		done
-	done <"$tmp/worktree-paths"
+	done
 	return 1
+}
+
+in_use_unknown() {
+	die "cannot tell whether a worktree is using the branch, so it was not moved: cannot read $1"
 }
 
 # Creates or moves forward branch pelican/<id> to the returned work, and changes

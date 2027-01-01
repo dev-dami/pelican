@@ -686,6 +686,49 @@ first_copy() {
   cd "$work" || exit 1
 }
 
+# ---------------------------------------------------------------- the look
+# `open` never calls a copy that is still arriving work.
+opened() { timeout 180 "$PELICAN" peck open "$1" 2>&1; }
+look() {
+  mode=local
+  local ws p1 out sent answers="" t0 ms worst=0
+  # Between the marker check and the look: files, no marker yet, and the lock
+  # the one copying holds. Held by hand so that the moment is not left to luck.
+  opened lookheld >/dev/null
+  ws="$PELICAN_DATA_DIR/instances/peck-lookheld/workspace"
+  timeout 120 "$PELICAN" exec peck-lookheld -- /bin/sh -c 'exec 9</workspace && flock 9 && mkdir -p /workspace/.git && echo x >/workspace/half && sleep 4 && : >/workspace/.git/peck-partial' >/dev/null 2>&1 </dev/null & p1=$!
+  for _ in $(seq 200); do [[ -e $ws/half ]] && break; sleep 0.05; done
+  out="$(opened lookheld)"
+  [[ $out == *'"new":true,'* && -e $ws/.git/peck-partial ]] && ok "open waits for the copy's lock and never calls half a copy work" \
+    || { notok "open called half a copy work"; diag "$out"; }
+  wait "$p1"
+  "$PELICAN" peck rm lookheld >/dev/null 2>&1
+
+  # A real copy of 20,000 files, looked at all the way through.
+  new_repo "$work/look"; mkdir many; for i in $(seq 20000); do echo "$i" >"many/$i"; done
+  "$git_bin" add -A; "$git_bin" commit -qm one; "$git_bin" branch pelican
+  "$git_bin" bundle create -q "$work/look.bundle" refs/heads/pelican
+  sent="$("$git_bin" rev-parse HEAD)"
+  opened lookput >/dev/null
+  ws="$PELICAN_DATA_DIR/instances/peck-lookput/workspace"
+  { sleep 4; cat "$work/look.bundle"; } | timeout 180 "$PELICAN" peck put lookput >/dev/null 2>"$work/look.err" & p1=$!
+  for _ in $(seq 400); do [[ -e $ws/.git/peck-partial ]] && break; sleep 0.05; done
+  out="$(opened lookput)"
+  [[ $out == *'"new":true,'* ]] && ok "open between the claim and the put says the peck is empty" || { notok "open between claim and put"; diag "$out"; }
+  while kill -0 "$p1" 2>/dev/null; do
+    t0=$(date +%s%N); out="$(opened lookput)"; ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    [[ $ms -le $worst ]] || worst=$ms
+    answers+="$out"$'\n'
+  done
+  wait "$p1" && ok "a 20,000-file copy arrives while it is looked at" || { notok "the looked-at copy"; diag "$(cat "$work/look.err")"; }
+  out="$(grep -v -e '"new":true,' -e "\"new\":false,.*\"base\":\"$sent\"}" <<<"$answers" | grep .)"
+  [[ -z $out ]] && ok "every answer during the copy was empty, or work with the whole copy's base" || { notok "an answer during the copy"; diag "$out"; }
+  diag "$(grep -c . <<<"$answers") looks during the copy, the slowest ${worst} ms"
+  [[ "$(opened lookput)" == *'"new":false,'*"\"base\":\"$sent\"}" ]] && ok "open after the copy says work" || notok "open after the copy"
+  "$PELICAN" peck rm lookput >/dev/null 2>&1
+  cd "$work" || exit 1
+}
+
 # ---------------------------------------------------------------- receipts
 # The peck says which copy it holds, and the laptop believes only a copy it sent.
 restart_daemon() {
@@ -976,6 +1019,7 @@ else
   echo "# stage E: what is copied, what comes back, and the guards"
   copies
   first_copy
+  look
   receipts
   work_of_claude
   guards
