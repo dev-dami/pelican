@@ -542,6 +542,49 @@ show_diff() {
 	plain <"$tmp/diff" | LESS=${LESS-FRX} LV=${LV--c} sh -c "${pager:-cat}"
 }
 
+# Sets apply to the commit to put on the branch: the fetched work, or a join of
+# it onto the last apply. Claude's work is usually uncommitted, so each apply
+# wraps the whole work tree in one commit on top of the copy that was sent, and
+# without joining, a second apply would be a sibling of the first and collide
+# with the work the user already merged. Sets last to what the applied file
+# holds, if it is still there.
+work_to_apply() {
+	apply=$tip
+	last=
+	[ ! -e "$applied_file" ] || IFS= read -r last <"$applied_file" || last=
+	[ -z "$last" ] && return 0
+	if ! g cat-file -e "$last^{commit}" 2>/dev/null; then
+		last=
+		return 0
+	fi
+	[ "$last" != "$tip" ] || return 0
+	g merge-base --is-ancestor "$last" "$tip" 2>/dev/null && return 0
+	tree=$(g rev-parse -q --verify "$tip^{tree}") || die 'could not read the returned work'
+	# Nothing new: the peck holds what the last apply has, or a fresh copy of
+	# the work the last join was made from.
+	if g merge-base --is-ancestor "$tip" "$last" 2>/dev/null &&
+		[ "$(g rev-parse -q --verify "$last^{tree}")" = "$tree" ]; then
+		apply=$last
+		return 0
+	fi
+	parents=$(g log -1 --format=%P "$last") || parents=
+	first=${parents%% *}
+	if [ "$first" != "$parents" ] && [ "$(g rev-parse -q --verify "$first^{tree}")" = "$tree" ] &&
+		[ "$(g log -1 --format=%P "$first")" = "$(g log -1 --format=%P "$tip")" ]; then
+		apply=$last
+		return 0
+	fi
+	# One commit with the fetched work's tree, on top of the last apply, so the
+	# branch keeps moving forward. Both dates come from the fetched commit, so
+	# the same inputs give the same id.
+	when=$(g log -1 --format=%cd --date=raw "$tip") || die 'could not read the returned work'
+	apply=$(GIT_AUTHOR_NAME=Pelican GIT_AUTHOR_EMAIL=pelican@localhost \
+		GIT_COMMITTER_NAME=Pelican GIT_COMMITTER_EMAIL=pelican@localhost \
+		GIT_AUTHOR_DATE=$when GIT_COMMITTER_DATE=$when \
+		g commit-tree "$tree" -p "$tip" -p "$last" -m 'pelican: work since the last apply') ||
+		die 'could not record the work on top of the last apply'
+}
+
 # Creates or moves forward branch pelican/<id> to the returned work, and changes
 # nothing else. It moves only a branch that is where the last apply left it, or
 # whose commits the new work already holds.
@@ -553,15 +596,14 @@ apply_result() {
 	if g symbolic-ref -q "$ref" >/dev/null; then
 		die "$exists"
 	fi
+	work_to_apply
 	if old=$(g rev-parse -q --verify "$ref"); then
-		if [ "$old" != "$tip" ]; then
-			last=
-			[ ! -e "$applied_file" ] || IFS= read -r last <"$applied_file" || last=
-			[ "$old" = "$last" ] || g merge-base --is-ancestor "$old" "$tip" 2>/dev/null || die "$exists"
+		if [ "$old" != "$apply" ]; then
+			[ "$old" = "$last" ] || g merge-base --is-ancestor "$old" "$apply" 2>/dev/null || die "$exists"
 			# Moves nothing; git refuses it for a branch some worktree is using.
 			g branch -f "$branch" "$old" >/dev/null 2>&1 ||
 				die "branch $branch is checked out; switch away from it, then run \`pelican apply\` again"
-			g update-ref --no-deref "$ref" "$tip" "$old" || die "could not move branch $branch"
+			g update-ref --no-deref "$ref" "$apply" "$old" || die "could not move branch $branch"
 		fi
 	else
 		g worktree list --porcelain >"$tmp/worktrees" || die 'cannot list the worktrees'
@@ -569,12 +611,12 @@ apply_result() {
 		if grep -qxF "branch $ref" "$tmp/worktrees"; then
 			die "branch $branch is checked out; switch away from it first"
 		fi
-		if ! g update-ref --no-deref "$ref" "$tip" ''; then
+		if ! g update-ref --no-deref "$ref" "$apply" ''; then
 			old=$(g rev-parse -q --verify "$ref") || die "could not create branch $branch"
-			[ "$old" = "$tip" ] || die "$exists"
+			[ "$old" = "$apply" ] || die "$exists"
 		fi
 	fi
-	save_line "$applied_file" "$tip" || die "cannot write $applied_file"
+	save_line "$applied_file" "$apply" || die "cannot write $applied_file"
 	printf 'git switch %s\n' "$branch"
 }
 

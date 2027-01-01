@@ -6,8 +6,9 @@
 #
 # setup finds a claude that is not on the service's PATH, status and config
 # set are quiet, run says how to leave, a later run says the peck's copy is
-# old, apply works twice, allow and rm answer, errors use public names, and
-# ssh's "Shared connection ... closed." never reaches the user.
+# old, apply works twice and its second work merges on top of the first, allow
+# and rm answer, errors use public names, and ssh's "Shared connection ...
+# closed." never reaches the user.
 #
 # Creates: a mktemp dir under /tmp, cgroup
 # /sys/fs/cgroup/pelican-test-pecksedges-<pid> and a throwaway sshd. Removes
@@ -222,6 +223,61 @@ git worktree remove --force "$work/wt"
 git branch -q -f "$branch" "$held^"
 out="$(C apply 2>&1)"; rc=$?
 check "3: an ancestor of the new work moves forward" eval '[[ $rc -eq 0 && $(git show "$branch:notes.txt") == *third* ]]'
+
+# ---------------------------------------------------------------- merging a second apply
+# Claude leaves its work uncommitted, so each apply wraps the whole work tree in
+# one commit on top of the copy that was sent. A second apply must build on the
+# first, or merging it collides with what the user has already merged.
+git switch -q main
+# Main holds exactly what the last apply brought back, as a user who merged it.
+git reset -q --hard "$branch"
+merge() { out="$(git merge -q -m "pecks edges: $1" "$branch" 2>&1)"; rc=$?; [[ $rc -eq 0 ]] || git merge --abort >/dev/null 2>&1; }
+peck 'printf "%s\n" one >/workspace/together.txt'
+out="$(C apply 2>&1)"; rc=$?
+check "9: apply a new file" test $rc -eq 0
+merge "the first apply"
+check "9: ...it merges" test $rc -eq 0
+peck 'printf "%s\n" two >>/workspace/together.txt'
+out="$(C apply 2>&1)"; rc=$?
+check "9: a second apply succeeds" test $rc -eq 0
+merge "the second apply"
+check "9: ...and merges without a conflict" test $rc -eq 0
+out="$(cat together.txt 2>&1)"
+check "9: ...with both lines" eval '[[ $(cat together.txt) == *one*two* ]]'
+
+# Applying again with no new work changes nothing at all.
+before="$(git rev-parse "$branch")"
+out="$(C apply 2>&1)"; rc=$?
+check "9: applying with no new work exits 0" test $rc -eq 0
+check "9: ...and leaves the branch on the same commit" eval '[[ $(git rev-parse "$branch") == "$before" ]]'
+
+# Claude undoes its work: the undo has to reach the user too.
+peck 'printf "%s\n" one >/workspace/together.txt'
+out="$(C apply 2>&1)"; rc=$?
+check "9: an undo applies" test $rc -eq 0
+merge "the undo"
+check "9: ...merges" test $rc -eq 0
+out="$(cat together.txt 2>&1)"
+check "9: ...and the line is gone" eval '[[ $(cat together.txt) != *two* ]]'
+
+# Claude commits its work in the peck between two applies.
+peck 'export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=Claude GIT_AUTHOR_EMAIL=claude@example.invalid GIT_COMMITTER_NAME=Claude GIT_COMMITTER_EMAIL=claude@example.invalid; cd /workspace && printf "%s\n" three >committed.txt && git add committed.txt && git commit -qm "work in the peck"'
+out="$(C apply 2>&1)"; rc=$?
+check "9: apply after Claude committed in the peck" test $rc -eq 0
+merge "the commit in the peck"
+check "9: ...merges" test $rc -eq 0
+out="$(cat committed.txt 2>&1)"
+check "9: ...with the committed file" has three
+
+# The user merged and deleted the branch, then the peck moves on.
+git branch -q -D "$branch"
+peck 'printf "%s\n" four >>/workspace/together.txt'
+out="$(C apply 2>&1)"; rc=$?
+check "9: apply after the user deleted the branch" test $rc -eq 0
+merge "after the branch was deleted"
+check "9: ...merges" test $rc -eq 0
+out="$(cat together.txt 2>&1)"
+check "9: ...with the new line" has four
 
 # ---------------------------------------------------------------- over ssh
 d="$work/ssh" laptop="$work/laptop" sport=$((20000 + RANDOM % 20000))
