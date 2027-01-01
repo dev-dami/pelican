@@ -187,7 +187,7 @@ else
 fi
 
 "$PELICAN" peck live z </dev/null >/dev/null 2>"$work/live.err"; rc=$?
-[[ $rc -eq 1 && "$(cat "$work/live.err")" == "pelican peck live: "* ]] && ok "peck live for a peck that does not exist fails plainly" || { notok "peck live without a peck (got $rc)"; diag "$(cat "$work/live.err")"; }
+[[ $rc -eq 1 && "$(cat "$work/live.err")" == "pelican: this repo has no peck yet"* ]] && ok "peck live for a peck that does not exist fails plainly" || { notok "peck live without a peck (got $rc)"; diag "$(cat "$work/live.err")"; }
 
 standin="$work/standin"
 mkdir -p "$standin/bin" "$standin/log"

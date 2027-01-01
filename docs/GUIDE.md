@@ -8,9 +8,8 @@ A *peck* is a sandbox for one repo.
 Run all of this as root.
 
 1. **Check the machine.** Linux 6.5 or later with cgroup v2. No KVM.
-2. **Install Claude Code** with its own installer, then link it:
-   `ln -s /root/.local/bin/claude /usr/local/bin/claude`. The service looks in
-   system folders such as `/usr/local/bin`, not in `/root/.local/bin`.
+2. **Install Claude Code** with its own installer:
+   `curl -fsSL https://claude.ai/install.sh | bash`.
 3. **Install the tools Claude should have** (compilers, `node`, `python3`) with
    your package manager. A peck sees the server's `/usr`, read-only.
 4. **Build and install**, in your clone of the repository:
@@ -25,7 +24,9 @@ Run all of this as root.
 5. **Give it your API key:** `pelican setup`. It checks the machine first, then
    asks for the key without showing it. The key goes to
    `/etc/pelican/claude.key`, which only root can read. To read it from a file
-   instead: `pelican setup --key-file PATH`.
+   instead: `pelican setup --key-file PATH`. It also looks for `claude`; one the
+   service would miss, such as `/root/.local/bin/claude`, is written to
+   `agents.claude` in the config.
 6. **Start it:** `systemctl enable --now pelican`.
 7. **Check it:** `pelican doctor`. The `claude` and `claude key` lines should
    have a tick. Lines about `codex` or a missing image do not matter for pecks.
@@ -73,7 +74,6 @@ Bring back any work you want first (`pelican apply`). On the server:
 systemctl disable --now pelican
 sh /usr/local/share/pelican/install.sh --uninstall --purge-data
 rm -rf /etc/pelican                  # your API key is in here
-rm /usr/local/bin/claude             # only the link you made
 ```
 
 `--purge-data` deletes every peck and everything in it.
@@ -106,23 +106,30 @@ On the server: `systemctl start pelican`. If it stops again:
 You logged in as a user that is not root. Log in as root, or do what the rest of
 the message says.
 
-**`claude binary not found (BinaryNotFound) on the daemon's PATH ...`**
-On the server: `ln -s /root/.local/bin/claude /usr/local/bin/claude`, then
-`pelican run` again. The repo is already in the peck.
+**`Claude Code was not found on the server`**
+On the server: install it (step 2), run `pelican setup` again, then
+`pelican config reload`. Then `pelican run`; the repo is already in the peck.
 
 **`nothing was sent from this repo to this server; run `pelican run` first`**
 `diff` and `apply` need a peck made by `run`, from the same folder.
 
+**`this peck still has the older copy of your files`**
+Your files changed after they were sent. To send them again: `pelican apply`,
+merge what you want, `pelican rm`, `pelican run`. `rm` also drops the peck's
+conversation.
+
 **`branch pelican/<peck> already exists`**
-You applied this peck before. Rename the old branch and apply again:
-`git branch -m pelican/<peck> first-try`.
+The branch has commits that the peck's new work does not, such as your own. Rename
+it and apply again: `git branch -m pelican/<peck> first-try`.
 
-**`no instance 'peck-...' (not_found)`** or **`peck not found`**
-This repo has no peck. `pelican run` makes one; then `allow` works.
+**`branch pelican/<peck> is checked out`**
+Switch to another branch in that worktree, then `pelican apply` again.
 
-**`expected one DNS domain (bad_params)`**
-Give `pelican allow` a bare name such as `pypi.org`: no `https://`, no path, no
-`*`, no IP address.
+**`this repo has no peck yet`** or **`peck not found`**
+`pelican run` makes one; then `allow` works.
+
+**`give one site name, such as pypi.org`**
+`pelican allow` takes a bare name: no `https://`, no path, no `*`, no IP address.
 
 **`Claude is already running in this peck; reconnecting without sending the prompt.`**
 Type the request on Claude's screen.

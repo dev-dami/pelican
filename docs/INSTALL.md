@@ -1082,11 +1082,10 @@ Procedure:
 **The data dir must be format 4.** There is no migration: a daemon that finds
 another format, or state without a `FORMAT` file, refuses to start.
 
-**The daemon never rewrites your config file.** Three deprecated spellings
-keep working: `agents.turn_timeout` (now `limits.turn_timeout`) and a string
-`agents.claude` or `agents.codex` (now `command` under `[agents.claude]` or
-`[agents.codex]`). The daemon logs `... is deprecated, use <new key> (still
-works)` at start. Edit the file by hand, then `pelican config reload`.
+**The daemon never rewrites your config file.** One deprecated spelling keeps
+working: `agents.turn_timeout` (now `limits.turn_timeout`). The daemon logs
+`... is deprecated, use limits.turn_timeout (still works)` at start. Edit the file
+by hand, then `pelican config reload`.
 
 **Some removed settings stop the daemon** (and fail a reload, which keeps the
 running config), because ignoring them would run instances less restricted
