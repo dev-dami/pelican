@@ -24,6 +24,8 @@ pub const login_ms: u64 = 2 * std.time.ms_per_min;
 pub const session_ms: u64 = 8 * std.time.ms_per_hour;
 /// Largest request body that is passed on.
 pub const max_body: u64 = 16 << 20;
+/// A buffer this large always gets an answer from `admit`, not `more` for ever.
+pub const max_buffered = gateway.max_head + relay.token_hex_len;
 
 /// Which loopback the dev server listens on inside the peck.
 pub const Family = enum { ip4, ip6 };
@@ -91,24 +93,563 @@ pub const Admit = union(enum) {
 /// `Full`: no free slot; nothing already issued was dropped to make one.
 pub const IssueError = error{ OutOfMemory, BadId, BadDomain, BadTarget, Full };
 
+const Token = [relay.token_hex_len]u8;
+const login_path = "/.pelican/login";
+const public_cookie = "__Host-pelican";
+const local_cookie = "pelican-local";
+/// `<id>.preview.<domain>` at DNS's limit; a local name is far shorter.
+const max_name = 253;
+/// Hex characters of randomness in a local host name.
+const local_random = 16;
+
+/// A pending login or a live session. `expires` 0 is a free slot.
+const Entry = struct {
+    token: Token = @splat(0),
+    expires: u64 = 0,
+
+    fn live(e: Entry, now_ms: u64) bool {
+        return now_ms < e.expires;
+    }
+    fn clear(e: *Entry) void {
+        std.crypto.secureZero(u8, &e.token);
+        e.expires = 0;
+    }
+};
+
+/// Everything issued for one peck, under its one host name.
+const Route = struct {
+    used: bool = false,
+    id_buf: [32]u8 = undefined,
+    id_len: u8 = 0,
+    name_buf: [max_name]u8 = undefined,
+    name_len: u8 = 0,
+    public: bool = false,
+    owner: u32 = 0,
+    ns: NsId = .{ .dev = 0, .ino = 0 },
+    port: u16 = 0,
+    family: Family = .ip4,
+    listener_port: u16 = 0,
+    logins: [max_logins]Entry = @splat(.{}),
+    sessions: [max_sessions]Entry = @splat(.{}),
+
+    fn id(r: *const Route) []const u8 {
+        return r.id_buf[0..r.id_len];
+    }
+    /// The host name, lower case, without a port.
+    fn name(r: *const Route) []const u8 {
+        return r.name_buf[0..r.name_len];
+    }
+    fn defaultPort(r: *const Route) u16 {
+        return if (r.public) 443 else 80;
+    }
+    /// The port in this route's URL, as a browser writes it.
+    fn urlPort(r: *const Route, buf: *[6]u8) []const u8 {
+        if (r.public or r.listener_port == 80) return "";
+        return std.fmt.bufPrint(buf, ":{d}", .{r.listener_port}) catch unreachable;
+    }
+    fn scheme(r: *const Route) []const u8 {
+        return if (r.public) "https://" else "http://";
+    }
+    /// Whether a Host header names this route: the exact name, and the
+    /// exact port (which may be left out only when it is the default).
+    fn matches(r: *const Route, host: []const u8) bool {
+        const colon = std.mem.indexOfScalar(u8, host, ':');
+        if (!std.ascii.eqlIgnoreCase(host[0 .. colon orelse host.len], r.name())) return false;
+        const want: u16 = if (r.public) 443 else r.listener_port;
+        const c = colon orelse return want == r.defaultPort();
+        var buf: [5]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{d}", .{want}) catch unreachable;
+        return std.mem.eql(u8, host[c + 1 ..], text);
+    }
+    /// Whether an Origin header is exactly this route's.
+    fn isOrigin(r: *const Route, origin: []const u8) bool {
+        var port_buf: [6]u8 = undefined;
+        var buf: [max_name + 16]u8 = undefined;
+        const want = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ r.scheme(), r.name(), r.urlPort(&port_buf) }) catch unreachable;
+        return std.mem.eql(u8, origin, want);
+    }
+    fn clear(r: *Route) void {
+        for (&r.logins) |*e| e.clear();
+        for (&r.sessions) |*e| e.clear();
+        r.used = false;
+    }
+};
+
 pub const Gate = struct {
-    /// A login URL for `t`, owned by the caller.
+    routes: [max_routes]Route = @splat(.{}),
+
+    /// A login URL for `t`, owned by the caller. Asking again for the same
+    /// peck and target adds a link and keeps who is signed in; any change of
+    /// owner, namespace, port, family, domain or listener revokes first.
     pub fn issue(g: *Gate, a: std.mem.Allocator, t: Target, now_ms: u64) IssueError![]const u8 {
-        _ = .{ g, a, t, now_ms, gateway.max_head, relay.token_hex_len, validId };
-        return error.Full;
+        // `validId` allows a trailing hyphen; a DNS label does not.
+        if (!validId(t.id) or t.id[t.id.len - 1] == '-') return error.BadId;
+        if (t.port == 0 or t.listener_port == 0) return error.BadTarget;
+        const public = t.domain.len > 0;
+        var name_buf: [max_name]u8 = undefined;
+        var name: []const u8 = "";
+        if (public) {
+            if (!validDomain(t.domain)) return error.BadDomain;
+            name = std.fmt.bufPrint(&name_buf, "{s}.preview.{s}", .{ t.id, t.domain }) catch return error.BadDomain;
+            _ = std.ascii.lowerString(name_buf[0..name.len], name);
+        }
+
+        g.purge(now_ms);
+        var route: ?*Route = g.find(t.id);
+        if (route) |r| {
+            const same = r.public == public and r.owner == t.owner and r.ns.eql(t.ns) and r.port == t.port and
+                r.family == t.family and r.listener_port == t.listener_port and
+                (!public or std.mem.eql(u8, r.name(), name));
+            if (!same) {
+                r.clear();
+                route = null;
+            }
+        }
+        const fresh = route == null;
+        const r = route orelse for (&g.routes) |*slot| {
+            if (!slot.used) break slot;
+        } else return error.Full;
+        const login = freeSlot(&r.logins, now_ms) orelse return error.Full;
+
+        if (fresh and !public) {
+            const random = relay.newToken();
+            name = std.fmt.bufPrint(&name_buf, "{s}-{s}.localhost", .{ t.id, random[0..local_random] }) catch unreachable;
+        } else if (!fresh) {
+            name = r.name();
+        }
+        var token = relay.newToken();
+        defer std.crypto.secureZero(u8, &token);
+        var next: Route = .{ .public = public, .listener_port = t.listener_port };
+        var port_buf: [6]u8 = undefined;
+        const url = try std.fmt.allocPrint(a, "{s}{s}{s}" ++ login_path ++ "#{s}", .{ next.scheme(), name, next.urlPort(&port_buf), &token });
+
+        if (fresh) {
+            next.used = true;
+            next.owner = t.owner;
+            next.ns = t.ns;
+            next.port = t.port;
+            next.family = t.family;
+            next.id_len = @intCast(t.id.len);
+            @memcpy(next.id_buf[0..t.id.len], t.id);
+            next.name_len = @intCast(name.len);
+            @memcpy(next.name_buf[0..name.len], name);
+            r.* = next;
+        }
+        login.* = .{ .token = token, .expires = now_ms +| login_ms };
+        return url;
     }
 
     /// Judge the bytes buffered so far on one connection.
     pub fn admit(g: *Gate, buf: []const u8, a: std.mem.Allocator, now_ms: u64) error{OutOfMemory}!Admit {
-        _ = .{ g, buf, a, now_ms };
-        return .more;
+        g.purge(now_ms);
+        var store: [gateway.max_headers]gateway.Header = undefined;
+        const head = switch (gateway.parseHead(buf, &store)) {
+            .incomplete => return if (buf.len >= gateway.max_head) refuse(a, .head_too_large, false) else .more,
+            .bad => return refuse(a, .bad_request, false),
+            .ok => |h| h,
+        };
+        const is_head = std.mem.eql(u8, head.method, "HEAD");
+        if (head.head_len > gateway.max_head) return refuse(a, .head_too_large, is_head);
+        const req = Request.read(head) catch |err| return refuse(a, switch (err) {
+            error.Malformed => .bad_request,
+            error.BodyTooLarge => .body_too_large,
+            error.Method => .method,
+            error.ServiceWorker => .forbidden,
+        }, is_head);
+        // The request line is what `parseHead` accepted; 1.0 is not enough here.
+        const line = buf[0..std.mem.indexOf(u8, buf, "\r\n").?];
+        if (!std.mem.endsWith(u8, line, " HTTP/1.1")) return refuse(a, .bad_request, is_head);
+
+        const route = for (&g.routes) |*r| {
+            if (r.used and r.matches(req.host)) break r;
+        } else return refuse(a, .no_preview, is_head);
+
+        // Anyone else's page, a sibling preview included, is turned away
+        // before anything of the request is used. SameSite cookies do not
+        // separate siblings.
+        if (req.origin) |o| if (!route.isOrigin(o)) return refuse(a, .forbidden, is_head);
+        const same_origin = if (req.site) |s| std.mem.eql(u8, s, "same-origin") else false;
+        const typed = if (req.site) |s| std.mem.eql(u8, s, "none") else false;
+        if (req.site != null and !same_origin and !typed) return refuse(a, .forbidden, is_head);
+        // Typed, pasted or bookmarked: no page caused it.
+        const direct = typed and req.ws_key == null and (is_head or std.mem.eql(u8, head.method, "GET")) and
+            eqlOpt(req.mode, "navigate") and eqlOpt(req.dest, "document");
+
+        if (req.reserved) {
+            if (!std.mem.eql(u8, head.target, login_path) or req.ws_key != null) return refuse(a, .not_found, is_head);
+            if (std.mem.eql(u8, head.method, "GET")) {
+                if (!direct) return refuse(a, .forbidden, is_head);
+                return loginPage(a);
+            }
+            if (!std.mem.eql(u8, head.method, "POST")) return refuse(a, .method, is_head);
+            if (req.origin == null or !same_origin) return refuse(a, .forbidden, is_head);
+            if (!eqlOpt(req.content_length, std.fmt.comptimePrint("{d}", .{relay.token_hex_len}))) return refuse(a, .bad_request, is_head);
+            const body = buf[head.head_len..];
+            if (body.len < relay.token_hex_len) return .more;
+            if (body.len > relay.token_hex_len) return refuse(a, .bad_request, is_head);
+            return redeem(route, a, body, now_ms);
+        }
+
+        if (req.ws_key != null) {
+            if (req.origin == null or typed) return refuse(a, .forbidden, is_head);
+        } else if (!direct) {
+            if (!same_origin) return refuse(a, .forbidden, is_head);
+            if (!is_head and !std.mem.eql(u8, head.method, "GET") and req.origin == null) return refuse(a, .forbidden, is_head);
+        }
+
+        const cookie = credential(head.headers, if (route.public) public_cookie else local_cookie) catch
+            return refuse(a, .bad_request, is_head);
+        if (!holds(&route.sessions, cookie orelse "", now_ms)) return refuse(a, .signed_out, is_head);
+
+        const id = try a.dupe(u8, route.id());
+        errdefer a.free(id);
+        const ws_key = if (req.ws_key) |k| try a.dupe(u8, k) else null;
+        errdefer if (ws_key) |k| a.free(k);
+        return .{ .forward = .{
+            .id = id,
+            .owner = route.owner,
+            .ns = route.ns,
+            .port = route.port,
+            .family = route.family,
+            .head = try rewrite(a, head, req, route.port),
+            .head_len = head.head_len,
+            .body_len = req.body_len,
+            .is_head = is_head,
+            .ws_key = ws_key,
+        } };
     }
 
     /// Revoke everything issued for `id`.
     pub fn drop(g: *Gate, id: []const u8) void {
-        _ = .{ g, id };
+        if (g.find(id)) |r| r.clear();
+    }
+
+    fn find(g: *Gate, id: []const u8) ?*Route {
+        for (&g.routes) |*r| if (r.used and std.mem.eql(u8, r.id(), id)) return r;
+        return null;
+    }
+
+    /// Forget what has expired, and pecks with nothing left.
+    fn purge(g: *Gate, now_ms: u64) void {
+        for (&g.routes) |*r| {
+            if (!r.used) continue;
+            var any = false;
+            for ([_][]Entry{ &r.logins, &r.sessions }) |entries| for (entries) |*e| {
+                if (e.live(now_ms)) any = true else if (e.expires != 0) e.clear();
+            };
+            if (!any) r.clear();
+        }
     }
 };
+
+fn freeSlot(entries: []Entry, now_ms: u64) ?*Entry {
+    for (entries) |*e| if (!e.live(now_ms)) return e;
+    return null;
+}
+
+/// Whether a live entry holds `presented`. Every slot is compared.
+fn holds(entries: []const Entry, presented: []const u8, now_ms: u64) bool {
+    if (presented.len != relay.token_hex_len) return false;
+    var found = false;
+    for (entries) |*e| {
+        const equal = relay.tokenEql(presented, &e.token);
+        found = (equal and e.live(now_ms)) or found;
+    }
+    return found;
+}
+
+/// Spend a login link: one new session, once.
+fn redeem(route: *Route, a: std.mem.Allocator, presented: []const u8, now_ms: u64) error{OutOfMemory}!Admit {
+    const login = for (&route.logins) |*e| {
+        if (holds(e[0..1], presented, now_ms)) break e;
+    } else return refuse(a, .bad_link, false);
+    const session = freeSlot(&route.sessions, now_ms) orelse return refuse(a, .too_many, false);
+    var token = relay.newToken();
+    defer std.crypto.secureZero(u8, &token);
+    var cookie_buf: [160]u8 = undefined;
+    defer std.crypto.secureZero(u8, &cookie_buf);
+    const cookie = std.fmt.bufPrint(&cookie_buf, "Set-Cookie: {s}={s};{s} HttpOnly; SameSite=Strict; Path=/\r\n", .{
+        if (route.public) public_cookie else local_cookie,
+        &token,
+        if (route.public) " Secure;" else "",
+    }) catch unreachable;
+    const out = try respond(a, "200 OK", "default-src 'none'; ", cookie, "text/plain", "", false);
+    session.* = .{ .token = token, .expires = now_ms +| session_ms };
+    login.clear();
+    return out;
+}
+
+// ---- request -------------------------------------------------------------------
+
+/// The parts of a well formed head that admission looks at.
+const Request = struct {
+    host: []const u8,
+    origin: ?[]const u8,
+    site: ?[]const u8,
+    mode: ?[]const u8,
+    dest: ?[]const u8,
+    content_length: ?[]const u8,
+    body_len: u64,
+    ws_key: ?[]const u8,
+    /// The path is inside `/.pelican/`.
+    reserved: bool,
+
+    const ReadError = error{ Malformed, BodyTooLarge, Method, ServiceWorker };
+
+    fn read(head: gateway.Head) ReadError!Request {
+        if (std.mem.eql(u8, head.method, "CONNECT") or std.mem.eql(u8, head.method, "TRACE")) return error.Method;
+        const hs = head.headers;
+        var upgrading = false;
+        for (hs) |h| {
+            if (!isToken(h.name)) return error.Malformed;
+            if (is(h.name, "transfer-encoding") or is(h.name, "expect")) return error.Malformed;
+            if (is(h.name, "service-worker")) return error.ServiceWorker;
+            if (!is(h.name, "connection")) continue;
+            var it = std.mem.splitScalar(u8, h.value, ',');
+            while (it.next()) |part| {
+                const option = std.mem.trim(u8, part, " \t");
+                if (option.len == 0) continue;
+                if (!isToken(option) or endToEnd(option)) return error.Malformed;
+                if (is(option, "upgrade")) upgrading = true;
+            }
+        }
+        const dest = try one(hs, "sec-fetch-dest");
+        if (eqlOpt(dest, "serviceworker")) return error.ServiceWorker;
+        const content_length = try one(hs, "content-length");
+        const body_len = if (content_length) |v| gateway.parseLength(v) orelse return error.Malformed else 0;
+        if (body_len > max_body) return error.BodyTooLarge;
+        // Repeats of these would let the dev server read another value.
+        _ = try one(hs, "content-type");
+        _ = try one(hs, "content-encoding");
+        const version = try one(hs, "sec-websocket-version");
+        const key = try one(hs, "sec-websocket-key");
+        const upgrade = try one(hs, "upgrade");
+        var ws_key: ?[]const u8 = null;
+        if (upgrade != null or upgrading) {
+            if (!upgrading or !std.ascii.eqlIgnoreCase(upgrade orelse "", "websocket")) return error.Malformed;
+            if (!std.mem.eql(u8, head.method, "GET") or body_len != 0 or !eqlOpt(version, "13")) return error.Malformed;
+            ws_key = key orelse return error.Malformed;
+            if (!validKey(ws_key.?)) return error.Malformed;
+        }
+        return .{
+            .host = try one(hs, "host") orelse return error.Malformed,
+            .origin = try one(hs, "origin"),
+            .site = try one(hs, "sec-fetch-site"),
+            .mode = try one(hs, "sec-fetch-mode"),
+            .dest = dest,
+            .content_length = content_length,
+            .body_len = body_len,
+            .ws_key = ws_key,
+            .reserved = try reservedPath(head.target),
+        };
+    }
+};
+
+fn is(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b);
+}
+
+fn eqlOpt(v: ?[]const u8, want: []const u8) bool {
+    return std.mem.eql(u8, v orelse return false, want);
+}
+
+/// The value of a header that may appear once.
+fn one(hs: []const gateway.Header, name: []const u8) error{Malformed}!?[]const u8 {
+    var found: ?[]const u8 = null;
+    for (hs) |h| {
+        if (!is(h.name, name)) continue;
+        if (found != null) return error.Malformed;
+        found = h.value;
+    }
+    return found;
+}
+
+/// An RFC 9110 token.
+fn isToken(s: []const u8) bool {
+    for (s) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => {},
+        else => return false,
+    };
+    return s.len > 0;
+}
+
+/// Fields that `Connection` has no business marking as hop-by-hop.
+fn endToEnd(name: []const u8) bool {
+    for ([_][]const u8{ "host", "origin", "cookie", "authorization", "content-length", "content-type", "content-encoding", "transfer-encoding", "expect", "service-worker" }) |n|
+        if (is(name, n)) return true;
+    return std.ascii.startsWithIgnoreCase(name, "sec-");
+}
+
+fn validKey(key: []const u8) bool {
+    const Decoder = std.base64.standard.Decoder;
+    var raw: [16]u8 = undefined;
+    if ((Decoder.calcSizeForSlice(key) catch return false) != raw.len) return false;
+    Decoder.decode(&raw, key) catch return false;
+    return true;
+}
+
+/// Refuse targets that a server could read as another path or authority;
+/// say whether the path, percent-decoded, is inside `/.pelican/`.
+fn reservedPath(target: []const u8) error{Malformed}!bool {
+    if (std.mem.indexOfScalar(u8, target, '#') != null) return error.Malformed;
+    const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+    if (std.mem.startsWith(u8, path, "//") or std.mem.indexOfScalar(u8, path, '\\') != null) return error.Malformed;
+    var buf: [gateway.max_head]u8 = undefined;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < path.len) : (n += 1) {
+        const escaped: ?u8 = if (path[i] == '%' and i + 2 < path.len)
+            std.fmt.parseInt(u8, path[i + 1 .. i + 3], 16) catch null
+        else
+            null;
+        buf[n] = escaped orelse path[i];
+        i += if (escaped != null) 3 else 1;
+    }
+    const decoded = buf[0..n];
+    // A browser resolves dot segments itself, so none arrives honestly.
+    var segments = std.mem.splitAny(u8, decoded, "/\\");
+    while (segments.next()) |s| {
+        if (std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return error.Malformed;
+    }
+    const prefix = "/.pelican";
+    return std.ascii.startsWithIgnoreCase(decoded, prefix) and (decoded.len == prefix.len or decoded[prefix.len] == '/');
+}
+
+/// Lower or upper case LDH labels; no trailing dot, no port.
+fn validDomain(domain: []const u8) bool {
+    var labels = std.mem.splitScalar(u8, domain, '.');
+    while (labels.next()) |l| {
+        if (l.len == 0 or l.len > 63 or l[0] == '-' or l[l.len - 1] == '-') return false;
+        for (l) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    }
+    return true;
+}
+
+/// The one credential cookie, if any. Two of them is an error.
+fn credential(hs: []const gateway.Header, name: []const u8) error{Duplicate}!?[]const u8 {
+    var found: ?[]const u8 = null;
+    for (hs) |h| {
+        if (!is(h.name, "cookie")) continue;
+        var it = std.mem.splitScalar(u8, h.value, ';');
+        while (it.next()) |part| {
+            const pair = std.mem.trim(u8, part, " \t");
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            if (!std.mem.eql(u8, pair[0..eq], name)) continue;
+            if (found != null) return error.Duplicate;
+            found = pair[eq + 1 ..];
+        }
+    }
+    return found;
+}
+
+// ---- upstream head -------------------------------------------------------------
+
+/// Never passed on: credentials, routing claims, hop-by-hop fields, and the
+/// ones written afresh.
+fn stripped(name: []const u8) bool {
+    for ([_][]const u8{
+        "host",           "origin",     "cookie",    "cookie2",     "authorization",  "referer",
+        "forwarded",      "via",        "x-real-ip", "x-client-ip", "true-client-ip", "x-rewrite-url",
+        "connection",     "keep-alive", "te",        "trailer",     "upgrade",        "content-length",
+        "http2-settings",
+    }) |n| if (is(name, n)) return true;
+    for ([_][]const u8{ "proxy-", "x-forwarded-", "x-original-", "cf-" }) |p|
+        if (std.ascii.startsWithIgnoreCase(name, p)) return true;
+    return false;
+}
+
+fn nominated(hs: []const gateway.Header, name: []const u8) bool {
+    for (hs) |h| {
+        if (!is(h.name, "connection")) continue;
+        var it = std.mem.splitScalar(u8, h.value, ',');
+        while (it.next()) |part| if (is(std.mem.trim(u8, part, " \t"), name)) return true;
+    }
+    return false;
+}
+
+/// A fresh head for the dev server, which sees only its own localhost.
+fn rewrite(a: std.mem.Allocator, head: gateway.Head, req: Request, port: u16) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.print(a, "{s} {s} HTTP/1.1\r\nHost: localhost:{d}\r\n", .{ head.method, head.target, port });
+    if (req.origin != null) try out.print(a, "Origin: http://localhost:{d}\r\n", .{port});
+    for (head.headers) |h| {
+        if (stripped(h.name) or nominated(head.headers, h.name)) continue;
+        try out.print(a, "{s}: {s}\r\n", .{ h.name, h.value });
+    }
+    if (req.content_length != null) try out.print(a, "Content-Length: {d}\r\n", .{req.body_len});
+    try out.appendSlice(a, if (req.ws_key != null) "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n" else "Connection: close\r\n\r\n");
+    return out.toOwnedSlice(a);
+}
+
+// ---- replies -------------------------------------------------------------------
+
+const Refusal = enum {
+    bad_request,
+    signed_out,
+    bad_link,
+    forbidden,
+    not_found,
+    no_preview,
+    method,
+    body_too_large,
+    too_many,
+    head_too_large,
+};
+
+fn refuse(a: std.mem.Allocator, why: Refusal, is_head: bool) error{OutOfMemory}!Admit {
+    const status: []const u8, const text: []const u8 = switch (why) {
+        .bad_request => .{ "400 Bad Request", "This preview cannot pass that request on.\n" },
+        .signed_out => .{ "401 Unauthorized", "Not signed in to this preview. Open a new preview link.\n" },
+        .bad_link => .{ "401 Unauthorized", "This preview link was used or has expired.\n" },
+        .forbidden => .{ "403 Forbidden", "Refused. Open the preview address directly.\n" },
+        .not_found => .{ "404 Not Found", "Not found.\n" },
+        .no_preview => .{ "404 Not Found", "No preview here.\n" },
+        .method => .{ "405 Method Not Allowed", "Method not allowed.\n" },
+        .body_too_large => .{ "413 Content Too Large", "Request body too large for a preview.\n" },
+        .too_many => .{ "429 Too Many Requests", "Too many browsers are signed in to this preview.\n" },
+        .head_too_large => .{ "431 Request Header Fields Too Large", "Request headers too large.\n" },
+    };
+    return respond(a, status, "default-src 'none'; ", "", "text/plain; charset=utf-8", text, is_head);
+}
+
+/// A complete response. Nothing here is cached, framed or referred from.
+fn respond(a: std.mem.Allocator, status: []const u8, csp: []const u8, extra: []const u8, content_type: []const u8, body: []const u8, is_head: bool) error{OutOfMemory}!Admit {
+    return .{ .reply = try std.fmt.allocPrint(a, "HTTP/1.1 {s}\r\n" ++
+        "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n" ++
+        "X-Frame-Options: DENY\r\nContent-Security-Policy: {s}frame-ancestors 'none'\r\n{s}" ++
+        "Content-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, csp, extra, content_type, body.len, if (is_head) "" else body }) };
+}
+
+/// The token is in the URL fragment, which the browser never sends: the page
+/// removes it from the address bar and posts it. The fetch keeps its default
+/// "cors" mode on purpose: in "same-origin" mode, no-referrer would make the
+/// browser send `Origin: null`.
+fn loginPage(a: std.mem.Allocator) error{OutOfMemory}!Admit {
+    const nonce = relay.newToken();
+    var csp_buf: [192]u8 = undefined;
+    const csp = std.fmt.bufPrint(&csp_buf, "default-src 'none'; script-src 'nonce-{s}'; connect-src 'self'; base-uri 'none'; form-action 'none'; ", .{&nonce}) catch unreachable;
+    const body = try std.fmt.allocPrint(a,
+        \\<!doctype html>
+        \\<meta charset="utf-8">
+        \\<meta name="viewport" content="width=device-width,initial-scale=1">
+        \\<title>Preview</title>
+        \\<p id="s">Opening the preview...</p>
+        \\<script nonce="{s}">
+        \\(() => {{
+        \\  const token = location.hash.slice(1);
+        \\  history.replaceState(null, '', location.pathname);
+        \\  const fail = () => {{ document.getElementById('s').textContent = 'This preview link did not work. Ask for a new one.'; }};
+        \\  if (!/^[0-9a-f]{{64}}$/.test(token)) return fail();
+        \\  fetch('/.pelican/login', {{method:'POST', credentials:'same-origin', body:token}})
+        \\    .then(r => {{ if (r.ok) location.replace('/'); else fail(); }}, fail);
+        \\}})();
+        \\</script>
+        \\
+    , .{&nonce});
+    defer a.free(body);
+    return respond(a, "200 OK", csp, "", "text/html; charset=utf-8", body, false);
+}
 
 // ---- tests ---------------------------------------------------------------------
 
@@ -453,7 +994,8 @@ test "preview auth: malformed framing and reserved paths are refused" {
     @memset(long, 'a');
     @memcpy(long[0..5], "GET /");
     try testing.expectEqual(431, try t.status(long, 2000));
-    try testing.expectEqual(431, try t.status(t.fmt("GET /{s} HTTP/1.1\r\n\r\n", .{long}), 2000));
+    try testing.expect(long.len < max_buffered);
+    try testing.expectEqual(431, try t.status(t.fmt("GET /{s} HTTP/1.1\r\n\r\n", .{long[5..]}), 2000));
 }
 
 test "preview auth: the upstream bytes are exact and carry neither secret" {
