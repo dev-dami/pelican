@@ -1027,7 +1027,7 @@ test "create agent: copied userland, closure, passwd/gitconfig, mountpoints, siz
     }
     const prof = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/profile" }), a, .limited(4096));
     try std.testing.expect(std.mem.indexOf(u8, prof, "export SHELL=/bin/bash\n") != null);
-    for ([_][]const u8{ "opt/pelican/agents/claude", "opt/pelican/agents/codex", "tmp", "workspace" }) |dir| {
+    for ([_][]const u8{ "opt/pelican/agents/claude", "tmp", "workspace" }) |dir| {
         const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, dir }), .{});
         try std.testing.expectEqual(std.Io.File.Kind.directory, s.kind);
     }

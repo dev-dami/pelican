@@ -139,10 +139,10 @@ pub const Agents = struct {
     @"gateway.allow_http_loopback": bool = false,
     /// More API calls the gateway forwards, beyond the built-in list
     /// (Claude Code / codex calls): "METHOD /anthropic/<path>" or
-    /// "METHOD /openai/v1/<path>", matched exactly. Everything else: 403.
+    /// matched exactly. Everything else: 403.
     @"gateway.extra_paths": []const []const u8 = &.{},
     /// Largest request body the gateway buffers to rewrite with its new
-    /// Content-Length (an OpenAI body under max_tokens_per_day, which may
+    /// Content-Length (a body under max_tokens_per_day, which may
     /// get max_output_tokens inserted); larger ones get 413.
     @"gateway.max_request_body": u64 = egress_gateway.default_max_request_body,
     /// Per instance, input + output tokens per UTC day counted at the
@@ -1045,7 +1045,7 @@ pub const default_template =
     \\# daemon swaps in the real key and forwards over TLS to these upstreams.
     \\gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
     \\gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
-    \\gateway.max_request_body = "8MiB"    # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
+    \\gateway.max_request_body = "8MiB"    # a body under max_tokens_per_day is buffered whole; larger: 413
     \\max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
     \\
     \\[limits]

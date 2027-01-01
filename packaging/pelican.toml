@@ -71,7 +71,7 @@ creds.claude_oauth_token_file = ""   # instead of the API key (CLAUDE_CODE_OAUTH
 # daemon swaps in the real key and forwards over TLS to these upstreams.
 gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
 gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
-gateway.max_request_body = "8MiB"    # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
+gateway.max_request_body = "8MiB"    # a body under max_tokens_per_day is buffered whole; larger: 413
 max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
 
 [limits]
@@ -93,31 +93,6 @@ on_disconnect = "cancel"   # "cancel" kills a dropped client's execs; "detach" k
 proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
 max_durable_procs = 32     # durable processes (exec --detach) per instance
 auto_wake = false          # true: a turn or exec on a hibernated instance resumes it first
-
-# Providers and secrets (the credential gateway; values never enter an instance).
-# [secrets.or-key]
-# file = "/etc/pelican/secrets/openrouter"   # 0600, owned by the daemon user; or from_env = "VAR"
-# grant = ["*"]              # * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only)
-# [providers.openrouter]
-# preset = "openrouter"      # openrouter | gemini | glm | local (defaults below)
-# secret = "or-key"
-# upstream = ""              # preset's; local: http://<IP>:<port>/v1 (an IP you write down)
-# auth = ""                  # bearer | x-api-key | header:<Name> | query:<param> | none
-# calls = ""                 # anthropic | openai | openai-chat | any; extra_calls = ["POST /x"]
-# output_field = ""          # the body's output cap ("none" = none); output_insert = "true"
-# models = []                # allowed "model" values (empty = any)
-# headers = []               # non-secret extra headers, "Name: value"
-# grant = ["*"]
-# budget_tokens_per_day = 0  # provider-wide; also budget_requests_per_day,
-#                            # project_/instance_tokens_per_day, project_/instance_requests_per_day
-# allow_private = false      # https upstream on a loopback/private address
-# [projects.web]             # `spawn --project web`: listed owners only; project:web grants match it
-# owners = ["1000", "alice"] # uids or user names
-# [secrets.github]           # git over HTTPS: the instance's git is rewritten to the gateway
-# kind = "git-token"         # api-key (default) | git-token | header
-# file = "/etc/pelican/secrets/github"
-# hosts = ["github.com"]
-# grant = ["project:web"]
 
 # Networks (dx-net). Named policies for `spawn --network <name>`;
 # [instance.network] (same keys) replaces [security] network /

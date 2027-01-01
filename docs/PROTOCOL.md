@@ -314,10 +314,8 @@ The params `mcp`, `hooks` and `settings` were removed: `spawn` and
 `session.open` answer a request that has one of them (with any value, null
 included) with `bad_params` naming it.
 
-`spawn {project}` (dx-secrets) joins a `[projects.<name>]` table: `bad_params` for an unknown
-project, `permission_denied` unless the caller's uid (or user name) is a listed owner. Rows
-carry `"instance_id"` (16 hex digits, fresh per spawn; what `instance:` grants name) and
-`"project"` (absent = none).
+`spawn {project}` is refused with `bad_params`: credential projects were removed. Rows
+carry `"instance_id"` (16 hex digits, fresh per spawn).
 
 `agent`, `model` and `tools` are recorded in the instance's `agent.json`
 (daemon-owned, next to its workspace) before the reply; the whole record is

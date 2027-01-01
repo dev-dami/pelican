@@ -29,7 +29,7 @@ Run all of this as root.
    `agents.claude` in the config.
 6. **Start it:** `systemctl enable --now pelican`.
 7. **Check it:** `pelican doctor`. The `claude` and `claude key` lines should
-   have a tick. Lines about `codex` or a missing image do not matter for pecks.
+   have a tick. A missing image does not matter for pecks.
 
 Then set up the laptop as the README says. Use an ssh key: the laptop script
 opens more than one connection.
