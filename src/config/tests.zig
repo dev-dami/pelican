@@ -18,72 +18,13 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     try t.expectEqualStrings("/etc/pelican/claude.key", cfg.agents.@"creds.claude_api_key_file");
     // jf2-author r1: relative key paths are refused (daemon and doctor
     // would resolve them against different working directories).
-    try f.bad("[agents]\ncreds.openai_api_key_file = \"keys/k\"\n", 2, "must be an absolute path");
-    const dotted = try f.ok("[agents]\ncreds.openai_api_key_file = \"/k\"\n");
-    try t.expectEqualStrings("/k", dotted.agents.@"creds.openai_api_key_file");
+    try f.bad("[agents]\ncreds.claude_api_key_file = \"keys/k\"\n", 2, "must be an absolute path");
+    const dotted = try f.ok("[agents]\ncreds.claude_api_key_file = \"/k\"\n");
+    try t.expectEqualStrings("/k", dotted.agents.@"creds.claude_api_key_file");
     var aw: std.Io.Writer.Allocating = .init(f.a());
     try c.writeToml(&cfg, &aw.writer);
     const again = try f.ok(aw.written());
     try t.expect(!c.diff(&cfg, &again).any());
-}
-
-test "dx-harness: [agents.<name>] adapter tables, built-in command alias, validation" {
-    var f = Fx.init();
-    defer f.deinit();
-    const cfg = try f.ok(
-        \\[agents]
-        \\turn_timeout = "90s"
-        \\[agents.creds]
-        \\claude_api_key_file = "/k"
-        \\[agents.claude]
-        \\command = "/opt/claude"
-        \\[agents.aider]
-        \\command = "/opt/aider/bin/aider"
-        \\args = ["--yes-always", "--message-file", "{prompt_file}"]
-        \\resume_args = ["--restore-chat-history", "--message-file", "{prompt_file}"]
-        \\env = ["AIDER_ANALYTICS=false"]
-        \\protocol = "text"
-        \\prompt = "file"
-        \\session_id = "none"
-        \\result = "exit-code"
-        \\max_line = "64KiB"
-        \\[agents.pytest]
-        \\command = "python3"
-        \\args = ["-m", "pytest", "-q", "{prompt}"]
-        \\protocol = "text"
-        \\result = "exit-code"
-        \\
-    );
-    try t.expectEqual(@as(usize, 1), f.d.warnings.len); // agents.turn_timeout
-    // [agents.claude] command is the v0.2 path key; no adapter entry.
-    try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
-    try t.expectEqualStrings("/k", cfg.agents.@"creds.claude_api_key_file");
-    try t.expectEqual(@as(usize, 2), cfg.agent_adapters.len);
-    const ai = cfg.agent_adapters[0];
-    try t.expectEqualStrings("aider", ai.name);
-    try t.expectEqualStrings("{prompt_file}", ai.args[2]);
-    try t.expectEqualStrings("text", ai.protocol);
-    try t.expectEqual(@as(u64, 64 * 1024), ai.max_line);
-    try t.expectEqualStrings("pelican-jsonl", (try f.ok("[agents.x]\ncommand = \"/x\"\n")).agent_adapters[0].protocol);
-    // Dump round-trips.
-    var aw: std.Io.Writer.Allocating = .init(f.a());
-    try c.writeToml(&cfg, &aw.writer);
-    const again = try f.ok(aw.written());
-    try t.expect(!c.diff(&cfg, &again).any());
-    // The legacy scalar still works alone.
-    try t.expectEqualStrings("/c", (try f.ok("[agents]\ncodex = \"/c\"\n")).agents.codex);
-    try f.bad("[agents.claude]\ncommand = \"/c\"\nargs = [\"x\"]\n", 3, "takes only 'command'");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprotocol = \"text\"\n", 0, "result = \"exit-code\"");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprotocol = \"claude-stream-json\"\n", 3, "built-in claude/codex parser");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprotocol = \"pelican_jsonl\"\n", 3, "protocol must be");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nargs = [\"{prompt_file}\"]\n", 3, "'{prompt_file}' is not a placeholder");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nargs = [\"{shell}\"]\n", 3, "'{shell}'");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nenv = [\"1A=b\"]\n", 3, "NAME=value");
-    try f.bad("[agents.x]\ncommand = \"bin/x\"\n", 2, "absolute path or a bare program name");
-    try f.bad("[agents.x]\nargs = [\"a\"]\n", 0, "needs command");
-    try f.bad("[agents.Bad]\ncommand = \"/x\"\n", 0, "adapter name");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nsession = \"persistent\"\n", 0, "prompt = \"stdin\"");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"openai\"\n", 3, "serve the claude / codex adapters only");
 }
 
 test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
@@ -100,11 +41,6 @@ test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
         \\secret = "k"
         \\instance_requests_per_day = 2
         \\models = ["a/b"]
-        \\[agents.x]
-        \\command = "/x"
-        \\provider = "or"
-        \\key_env = "K"
-        \\base_url_env = "B"
         \\
     ;
     const cf = try f.ok(good);
@@ -124,7 +60,6 @@ test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
     try f.bad("[providers.anthropic]\nupstream = \"https://h\"\n", 2, "built-in provider takes only");
     _ = try f.ok("[providers.anthropic]\ninstance_tokens_per_day = 5\ngrant = [\"owner:1000\"]\n");
     try f.bad("[secrets.k]\nfile = \"/k\"\ngrant = [\"*\"]\n[providers.p]\nupstream = \"https://h\"\nsecret = \"k\"\nheaders = [\"Authorization: x\"]\n", 7, "Name: value");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"nope\"\n", 3, "is not configured");
     // r1: projects are declared; instance: takes the unique id; agent: only narrows.
     try t.expectEqualStrings("alice", cf.projects[0].owners[1]);
     try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"project:web\"]\n", 3, "grant entry");
@@ -137,9 +72,6 @@ test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
     // usage = "none" cannot carry a token budget.
     try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_tokens_per_day = 5\n", 4, "token budget cannot be enforced");
     _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_requests_per_day = 5\n");
-    // codex auth.json mode: OpenAI controls cannot hold.
-    try f.bad("[agents]\ncreds.codex_auth_json_file = \"/a\"\n[providers.openai]\nmodels = [\"gpt-5\"]\n", 0, "switch to the gateway key mode");
-    _ = try f.ok("[agents]\ncreds.codex_auth_json_file = \"/a\"\ncreds.openai_api_key_file = \"/k\"\n[providers.openai]\nmodels = [\"gpt-5\"]\n");
 }
 
 const GiB: u64 = 1 << 30;

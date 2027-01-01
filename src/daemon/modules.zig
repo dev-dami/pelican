@@ -1168,8 +1168,8 @@ pub const Modules = struct {
     fn isPlainPeck(spec: be.SpawnSpec) bool {
         const ag = spec.agent orelse return false;
         return std.mem.startsWith(u8, spec.name, "peck-") and std.mem.eql(u8, spec.image, "host") and
-            std.mem.eql(u8, ag.kind, "claude") and ag.model == null and ag.tools == null and ag.mcp == null and
-            ag.hooks == null and ag.settings == null and spec.argv.len == 0 and spec.session == null and spec.project == null;
+            std.mem.eql(u8, ag.kind, "claude") and ag.model == null and ag.tools == null and
+            spec.argv.len == 0 and spec.session == null and spec.project == null;
     }
 
     /// A plain peck is born with its launch spec (session.1, as a first
@@ -1766,21 +1766,7 @@ pub const Modules = struct {
             r.agent_output_tokens = am.usage_output_tokens;
             r.agent_day_tokens = session_mod.instDayTokens(self, a, r.name, turn_mod.utcDay());
             r.agent_max_tokens_per_day = self.cfg.agents.max_tokens_per_day;
-            const ag = self.cfg.agents;
-            if (std.mem.eql(u8, am.kind, "codex") and ag.@"creds.codex_auth_json_file".len > 0 and ag.@"creds.openai_api_key_file".len == 0) {
-                const w = "agents.creds.codex_auth_json_file: the ChatGPT login is copied into this instance's agent home; the instance can read it (use openai_api_key_file for the credential gateway)";
-                r.warning = if (r.warning.len > 0) (std.fmt.allocPrint(a, "{s}; {s}", .{ r.warning, w }) catch w) else w;
-            }
-            // d5-mcp: a remote MCP server the network policy blocks.
-            var why: []const u8 = "";
-            const kind = agents_mod.Kind.parse(am.kind) orelse .claude;
-            const w: []const u8 = if (turn_mod.nativeFor(self, a, kind, am, true, &why)) |nat|
-                turn_mod.remoteMcpWarning(self, a, nat.mcp)
-            else |e| switch (e) {
-                error.InvalidSpec => std.fmt.allocPrint(a, "agent config: {s} (turns are refused)", .{why}) catch why,
-                error.OutOfMemory => "",
-            };
-            if (w.len > 0) r.warning = if (r.warning.len > 0) (std.fmt.allocPrint(a, "{s}; {s}", .{ r.warning, w }) catch w) else w;
+            if (am.refused) |why| r.warning = if (r.warning.len > 0) (std.fmt.allocPrint(a, "{s}; {s}", .{ r.warning, why }) catch why) else why;
         }
         return r;
     }
@@ -2699,7 +2685,7 @@ pub const Modules = struct {
         if (self.brokenRefusal(a, instance_name)) |e| return .{ .fail = e };
         _ = self.st.get(instance_name) catch |e| return be.lookupError(V, a, instance_name, e);
         if (!session_mod.validName(spec.session)) return be.fail(V, protocol.code.bad_params, "session must be 1..32 chars of [a-z0-9-]");
-        if (turn_mod.checkSpawn(a, .{ .kind = spec.agent, .model = spec.model, .tools = spec.tools }, false)) |why| return be.fail(V, protocol.code.bad_params, why);
+        if (turn_mod.checkSpawn(a, .{ .kind = spec.agent, .model = spec.model, .tools = spec.tools })) |why| return be.fail(V, protocol.code.bad_params, why);
         if (session_mod.read(self, a, instance_name, spec.session) != null)
             return be.fail(V, protocol.code.exists, std.fmt.allocPrint(a, "instance '{s}' already has a session '{s}'", .{ instance_name, spec.session }) catch "session exists");
         if (session_mod.list(self, a, instance_name).len >= session_mod.max_sessions)
@@ -2817,12 +2803,13 @@ pub const Modules = struct {
         } };
         var out: be.TurnCheck = .{};
         const am = turn_mod.readMeta(m, a, name);
-        const kind: ?agents_mod.Kind = if (am) |x| agents_mod.Kind.parse(x.kind) else null;
         if (am == null)
-            out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name}) catch "not an agent instance" }
-        else if (kind != null and !turn_mod.credsConfigured(m, kind.?))
+            out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude", .{name}) catch "not an agent instance" }
+        else if (am.?.refused) |why|
+            out.err = .{ .code = protocol.code.invalid_state, .message = why }
+        else if (!turn_mod.credsConfigured(m))
             // Before starting: the CLI would only say "Not logged in".
-            out.err = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage(kind.?) }
+            out.err = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage() }
         else if (meta.state == .evicted and turn_mod.userHibernated(m, name))
             out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' was hibernated with `pelican hibernate`; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" }
         else if (m.storageRefusal(a, name, "turn")) |msg|
@@ -2910,22 +2897,14 @@ pub const Modules = struct {
             .ok => |n| n,
             .refuse => |why| return be.fail(R, protocol.code.bad_params, why),
         };
-        if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0) orelse @import("harness.zig").checkAgent(self, a, ag.kind)) |why| return be.fail(R, protocol.code.bad_params, why);
-        // Agent instance: kind, model, tools and the d5-mcp config (MCP
-        // servers, hooks, settings) are recorded at birth in agent.json.
+        if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag)) |why| return be.fail(R, protocol.code.bad_params, why);
+        // Agent instance: model and tools are recorded at birth in agent.json.
         var agent_meta: ?turn_mod.Meta = null;
         if (spec.session) |sn| {
             if (spec.agent == null) return be.fail(R, protocol.code.bad_params, "session names an agent session: it needs --agent");
             if (!session_mod.validName(sn)) return be.fail(R, protocol.code.bad_params, "session must be 1..32 chars of [a-z0-9-]");
         }
-        if (spec.agent) |ag| {
-            var why: []const u8 = "";
-            const am = turn_mod.metaFor(a, ag, &why) catch |e| return if (e == error.InvalidSpec) be.fail(R, protocol.code.bad_params, why) else be.fail(R, protocol.code.internal, "out of memory");
-            // d5-mcp r1: refused at spawn too, not first at the turn.
-            if (self.rung == .limits_only) if (turn_mod.containmentNeed(am)) |what|
-                return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "{s} (--{s})", .{ agents_mod.limits_only_refusal, what }) catch agents_mod.limits_only_refusal);
-            agent_meta = am;
-        }
+        if (spec.agent) |ag| agent_meta = .{ .kind = ag.kind, .model = ag.model, .tools = ag.tools };
         if (spec.argv.len > 0) if (spec.caller) |c| {
             const d = hostexec.decide(self.rung, self.allowHostExec(), c.uid, linux.geteuid());
             switch (d) {
@@ -3555,15 +3534,6 @@ pub const Modules = struct {
             det.append(a, pr(a, "journal: {s} ({s})", .{ @tagName(jh), self.jdiag.message() }) catch "") catch {};
         const all = capacity.pool(self) orelse 0;
         det.append(a, pr(a, "capacity: pecks may hold {d} MiB of memory in all; at most {d} run at once", .{ all >> 20, self.maxActive() }) catch "") catch {};
-        // dx-secrets r1: how codex reaches OpenAI (auth.json mode is past
-        // the gateway: no grant, model allowlist or budget holds there).
-        const ag = &self.cfg.agents;
-        det.append(a, if (ag.@"creds.openai_api_key_file".len > 0)
-            "codex creds: gateway key mode (agents.creds.openai_api_key_file; OpenAI grants, models and budgets enforced)"
-        else if (ag.@"creds.codex_auth_json_file".len > 0)
-            "codex creds: auth.json mode (agents.creds.codex_auth_json_file; the instance can read the login and reaches OpenAI past the gateway: no OpenAI grants, models or budgets)"
-        else
-            "codex creds: none") catch {};
         if (self.reduced_note.len > 0) det.append(a, pr(a, "rung warning: {s}", .{self.reduced_note}) catch "") catch {};
         det.append(a, self.networkLine(a)) catch {};
         if (self.rung_probe.len > 0) det.append(a, pr(a, "rung probe: {s}", .{self.rung_probe}) catch "") catch {};
@@ -4611,10 +4581,6 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
         lm.say("config: {s}:{s}", .{ file, w });
     // d5-mcp r1: the hooks file is part of the config: a start
     // with one that a turn could not use is refused with the reason.
-    if (turn_mod.checkHooksFile(why_a, cfg.agents.hooks_file)) |msg| {
-        why.* = msg;
-        return error.InvalidConfig;
-    }
     return cfg;
 }
 

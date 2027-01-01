@@ -241,12 +241,6 @@ pub fn problem(a: std.mem.Allocator, c: *const config.Config) error{OutOfMemory}
             if (!is_uid and !validUserName(o)) return try mk(a, "projects", pj.name, "owners", "owner '{s}' is not a uid or a user name", .{o});
         }
     }
-    // a2-creds auth.json mode: codex reads the ChatGPT login itself and
-    // talks to OpenAI directly, past the gateway: no OpenAI control holds.
-    if (c.agents.@"creds.codex_auth_json_file".len > 0 and c.agents.@"creds.openai_api_key_file".len == 0) {
-        for (c.providers) |p| if (std.mem.eql(u8, p.name, "openai"))
-            return try mk(a, "providers", p.name, "grant", "grants, models and budgets cannot be enforced while codex uses agents.creds.codex_auth_json_file (auth.json mode talks to OpenAI past the gateway): switch to the gateway key mode (agents.creds.openai_api_key_file) or remove [providers.openai]", .{});
-    }
     for (c.secrets, 0..) |s, i| {
         if (!gateway.validName(s.name)) return try mk(a, "secrets", s.name, "kind", "a secret name is [a-z][a-z0-9-]{{0,31}}", .{});
         for (c.secrets[0..i]) |o| if (std.mem.eql(u8, o.name, s.name)) return try mk(a, "secrets", s.name, "kind", "is defined twice", .{});

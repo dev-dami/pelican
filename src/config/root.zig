@@ -19,8 +19,6 @@ const egress_policy = @import("../egress/policy.zig");
 const removed = @import("removed.zig");
 const egress_gateway = @import("../egress/gateway.zig");
 const egress_secrets = @import("../egress/secrets.zig");
-const agents_adapter = @import("../agents/adapter.zig");
-const agents_native = @import("../agents/root.zig").native;
 
 const KiB: u64 = 1024;
 const MiB: u64 = 1024 * KiB;
@@ -125,30 +123,20 @@ pub const Agents = struct {
     /// Path of the `claude` binary; "" = look it up in the daemon's PATH.
     /// Symlinks are resolved (claude lives at ~/.local/share/claude/versions/<v>).
     claude: []const u8 = "",
-    /// Path of the native `codex` binary; "" = PATH. An npm wrapper
-    /// (codex.js) is resolved to the vendored musl binary next to it.
-    codex: []const u8 = "",
     /// API base URL override (a proxy, or a test mock); "" = the CLI default.
     claude_base_url: []const u8 = "",
-    codex_base_url: []const u8 = "",
     /// Default per-turn timeout; the whole turn's process tree is killed then.
     turn_timeout_ms: u64 = 600_000,
     /// Files holding the API keys, read by the daemon at turn time. Must be
     /// regular files owned by the daemon user, mode 0600 or stricter.
     @"creds.claude_api_key_file": []const u8 = "",
-    @"creds.openai_api_key_file": []const u8 = "",
     /// Claude: an OAuth token (`CLAUDE_CODE_OAUTH_TOKEN` form) instead of an
     /// API key; same file rules. Like the key, it stays in the daemon.
     @"creds.claude_oauth_token_file": []const u8 = "",
-    /// Codex: a ChatGPT login (auth.json). It cannot go through the
-    /// gateway, so it is copied into the agent home: the instance CAN read
-    /// it (status and doctor warn). Off by default; an API key wins.
-    @"creds.codex_auth_json_file": []const u8 = "",
     /// Credential gateway (card a2-creds) upstreams, in base-URL form ("" =
     /// claude_base_url / codex_base_url, else the public API). https only;
     /// http:// only to a loopback host with allow_http_loopback (tests).
     @"gateway.anthropic_upstream": []const u8 = "",
-    @"gateway.openai_upstream": []const u8 = "",
     @"gateway.allow_http_loopback": bool = false,
     /// More API calls the gateway forwards, beyond the built-in list
     /// (Claude Code / codex calls): "METHOD /anthropic/<path>" or
@@ -161,49 +149,6 @@ pub const Agents = struct {
     /// Per instance, input + output tokens per UTC day counted at the
     /// gateway; past it requests get 429. 0 = no budget.
     max_tokens_per_day: u64 = 0,
-    /// d5-mcp: a hooks file (JSON, Claude Code hooks schema, which codex
-    /// shares) applied to every agent instance; a spawn's `--hooks` wins.
-    /// Read at turn time: a regular file owned by root or the daemon user,
-    /// not group/other-writable, at most 16 KiB. The hooks run inside the
-    /// instance. "" = none.
-    hooks_file: []const u8 = "",
-};
-
-/// d5-mcp: one `[agents.mcp.<name>]` table, an MCP server every agent
-/// instance gets (a spawn's `--mcp <name>=...` of the same name wins).
-/// `command` (+ `args`, `env` as "KEY=value") runs it inside the instance
-/// over stdio; `url` (+ `headers` as "Name: value") is a remote
-/// streamable-HTTP server reached through the instance's network policy.
-pub const AgentMcp = struct {
-    name: []const u8,
-    command: []const u8 = "",
-    args: []const []const u8 = &.{},
-    env: []const []const u8 = &.{},
-    url: []const u8 = "",
-    headers: []const []const u8 = &.{},
-};
-
-/// One `[agents.<name>]` table (card dx-harness, ADR 0002 §2): a harness
-/// adapter. Strings are checked by `problem` (agents/adapter.zig parses
-/// them at turn time). On `claude` / `codex` only `command` is allowed
-/// (it is the v0.2 `agents.claude` / `agents.codex` path).
-pub const AgentAdapter = struct {
-    name: []const u8,
-    command: []const u8 = "",
-    args: []const []const u8 = &.{},
-    resume_args: []const []const u8 = &.{},
-    env: []const []const u8 = &.{},
-    protocol: []const u8 = "pelican-jsonl",
-    session: []const u8 = "per-turn",
-    prompt: []const u8 = "argv",
-    session_id: []const u8 = "event",
-    result: []const u8 = "event",
-    provider: []const u8 = "none",
-    key_env: []const u8 = "",
-    base_url_env: []const u8 = "",
-    home_template: []const u8 = "",
-    max_line: u64 = 256 * 1024,
-    idle_exit_ms: u64 = 600_000,
 };
 
 /// `[limits]` (card dx-limits, ADR 0002 §7): protocol limits as operator
@@ -267,10 +212,6 @@ pub const Config = struct {
     security: Security = .{},
     agents: Agents = .{},
     limits: Limits = .{},
-    /// `[agents.<name>]` tables (dx-harness), in file order.
-    agent_adapters: []const AgentAdapter = &.{},
-    /// d5-mcp: `[agents.mcp.<name>]` tables (not settable with `config set`).
-    agent_mcp: []const AgentMcp = &.{},
     /// dx-secrets: `[providers.<name>]` tables, in file order.
     providers: []const ProviderCfg = &.{},
     /// dx-secrets: `[secrets.<name>]` tables, in file order.
@@ -564,7 +505,7 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     const sec = key[0..dot];
     const rest = key[dot + 1 ..];
     inline for (std.meta.fields(Config)) |sf| {
-        if (comptime std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
         if (std.mem.eql(u8, sec, sf.name)) {
             inline for (std.meta.fields(sf.type)) |ff| {
                 if (std.mem.eql(u8, rest, comptime keyName(ff.name))) {
@@ -573,32 +514,6 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
                 }
             }
             return false;
-        }
-    }
-    return false;
-}
-
-fn isBuiltin(name: []const u8) bool {
-    return std.mem.eql(u8, name, "claude") or std.mem.eql(u8, name, "codex");
-}
-
-/// `agents.<name>.<key>` with <name> not a `[agents]` subtable.
-fn adapterKey(path: []const u8) ?struct { name: []const u8, field: []const u8 } {
-    if (!std.mem.startsWith(u8, path, "agents.")) return null;
-    const rest = path["agents.".len..];
-    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
-    const name = rest[0..d];
-    const field = rest[d + 1 ..];
-    if (agents_adapter.reserved(name) or std.mem.indexOfScalar(u8, field, '.') != null) return null;
-    return .{ .name = name, .field = field };
-}
-
-fn adapterField(ad: *AgentAdapter, field: []const u8, visitor: anytype) FieldErr!bool {
-    inline for (std.meta.fields(AgentAdapter)) |ff| {
-        if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-        if (std.mem.eql(u8, field, comptime keyName(ff.name))) {
-            try visitor.visit(ff.type, comptime kindOf(ff.name), &@field(ad.*, ff.name));
-            return true;
         }
     }
     return false;
@@ -686,45 +601,6 @@ fn namedIndex(comptime T: type, items: []const T, name: []const u8) ?usize {
     return null;
 }
 
-fn mcpTableName(path: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, path, "agents.mcp.")) return null;
-    const n = path["agents.mcp.".len..];
-    if (n.len == 0 or std.mem.indexOfScalar(u8, n, '.') != null) return null;
-    return n;
-}
-
-const McpEntry = struct { name: []const u8, field: []const u8 };
-
-/// "agents.mcp.<name>.<field>" (field may hold dots: an unknown key).
-fn mcpEntry(path: []const u8) ?McpEntry {
-    if (!std.mem.startsWith(u8, path, "agents.mcp.")) return null;
-    const rest = path["agents.mcp.".len..];
-    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
-    if (d == 0) return null;
-    return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
-}
-
-fn mcpIndex(items: []const AgentMcp, name: []const u8) ?usize {
-    for (items, 0..) |s, i| if (std.mem.eql(u8, s.name, name)) return i;
-    return null;
-}
-
-fn mcpField(s: *AgentMcp, field: []const u8, v: toml.Value, want: *[]const u8) FieldErr!bool {
-    if (std.mem.eql(u8, field, "command") or std.mem.eql(u8, field, "url")) {
-        want.* = "a string";
-        if (v != .string) return error.Bad;
-        if (field[0] == 'c') s.command = v.string else s.url = v.string;
-        return true;
-    }
-    inline for (.{ "args", "env", "headers" }) |f| if (std.mem.eql(u8, field, f)) {
-        want.* = "an array of strings";
-        if (v != .string_array) return error.Bad;
-        @field(s, f) = v.string_array;
-        return true;
-    };
-    return false;
-}
-
 fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     var cfg: Config = .{};
     var warnings: std.ArrayList([]const u8) = .empty;
@@ -734,33 +610,8 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
         return error.InvalidConfig;
     }
 
-    // Harness adapters: one per [agents.<name>] table or agents.<name>.<key>
-    // (not the creds/gateway/mcp subtables).
-    var ads: std.ArrayList(AgentAdapter) = .empty;
-    var ad_by: std.StringHashMapUnmanaged(usize) = .empty;
-    for (doc.entries) |e| if (adapterKey(e.path)) |k| {
-        if (!ad_by.contains(k.name)) {
-            try ad_by.put(arena, k.name, ads.items.len);
-            try ads.append(arena, .{ .name = k.name });
-        }
-    };
-    for (doc.tables) |tb| if (std.mem.startsWith(u8, tb.path, "agents.")) {
-        const n = tb.path["agents.".len..];
-        if (std.mem.indexOfScalar(u8, n, '.') == null and !agents_adapter.reserved(n) and !ad_by.contains(n)) {
-            try ad_by.put(arena, n, ads.items.len);
-            try ads.append(arena, .{ .name = n });
-        }
-    };
-    cfg.agent_adapters = ads.items;
-    // d5-mcp: [agents.mcp.<name>] tables (or dotted keys under them).
-    var mcps: std.ArrayList(AgentMcp) = .empty;
-    for (doc.tables) |tb| if (mcpTableName(tb.path)) |n| {
-        if (mcpIndex(mcps.items, n) == null) try mcps.append(arena, .{ .name = n });
-    };
-    for (doc.entries) |e| if (mcpEntry(e.path)) |me| {
-        if (mcpIndex(mcps.items, me.name) == null) try mcps.append(arena, .{ .name = me.name });
-    };
-    cfg.agent_mcp = mcps.items;
+    // `[agents.claude] command` is `agents.claude` in table form.
+    var claude_command: []const u8 = "";
     // dx-secrets: [providers.<name>] and [secrets.<name>].
     var provs: std.ArrayList(ProviderCfg) = .empty;
     var secs: std.ArrayList(SecretCfg) = .empty;
@@ -797,20 +648,12 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
             };
             continue;
         }
-        if (adapterKey(e.path)) |k| {
-            const ai = ad_by.get(k.name).?;
-            if (isBuiltin(k.name) and !std.mem.eql(u8, k.field, "command")) {
-                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: the built-in adapter [agents.{s}] takes only 'command'; define a new [agents.<name>] table for a custom harness", .{ e.path, k.name }), .warnings = warnings.items };
+        if (std.mem.startsWith(u8, e.path, "agents.claude.")) {
+            if (!std.mem.eql(u8, e.path, "agents.claude.command") or e.value != .string) {
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: [agents.claude] takes only 'command', a string", .{e.path}), .warnings = warnings.items };
                 return error.InvalidConfig;
             }
-            const hit = adapterField(&ads.items[ai], k.field, assign) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Bad => {
-                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
-                    return error.InvalidConfig;
-                },
-            };
-            if (!hit) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
+            claude_command = e.value.string;
             continue;
         }
         const named: ?FieldErr!bool = if (namedKey("providers", e.path)) |k|
@@ -832,10 +675,7 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
             if (!hit) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
             continue;
         }
-        const res = if (mcpEntry(e.path)) |me|
-            mcpField(&mcps.items[mcpIndex(mcps.items, me.name).?], me.field, e.value, &want)
-        else
-            withField(&cfg, e.path, assign);
+        const res = withField(&cfg, e.path, assign);
         const found = res catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Bad => {
@@ -851,21 +691,13 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     }
     diag.warnings = warnings.items;
 
-    // [agents.claude] command is the v0.2 `agents.claude` path (and codex).
-    var kept: std.ArrayList(AgentAdapter) = .empty;
-    for (ads.items) |ad| {
-        if (!isBuiltin(ad.name)) {
-            try kept.append(arena, ad);
-            continue;
-        }
-        const legacy = if (std.mem.eql(u8, ad.name, "claude")) &cfg.agents.claude else &cfg.agents.codex;
-        if (legacy.len > 0 and ad.command.len > 0) {
-            diag.msg = try std.fmt.allocPrint(arena, "agents.{s} is set twice: as the path key `agents.{s} = ...` and as [agents.{s}] command; keep one", .{ ad.name, ad.name, ad.name });
+    if (claude_command.len > 0) {
+        if (cfg.agents.claude.len > 0) {
+            diag.msg = "agents.claude is set twice: as the path key `agents.claude = ...` and as [agents.claude] command; keep one";
             return error.InvalidConfig;
         }
-        if (ad.command.len > 0) legacy.* = ad.command;
+        cfg.agents.claude = claude_command;
     }
-    cfg.agent_adapters = kept.items;
 
     return cfg;
 }
@@ -892,58 +724,6 @@ fn sz(arena: std.mem.Allocator, v: u64) error{OutOfMemory}![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     units.formatSize(&aw.writer, v) catch return error.OutOfMemory;
     return aw.written();
-}
-
-fn adapterProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Problem {
-    const AA = agents_adapter;
-    const P = struct {
-        n: []const u8,
-        al: std.mem.Allocator,
-        fn mk(p: @This(), comptime k: []const u8, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!?Problem {
-            return .{ .key = try std.fmt.allocPrint(p.al, "agents.{s}." ++ k, .{p.n}), .msg = try std.fmt.allocPrint(p.al, "[agents.{s}] " ++ fmt, .{p.n} ++ args) };
-        }
-    };
-    for (c.agent_adapters, 0..) |ad, i| {
-        const p: P = .{ .n = ad.name, .al = arena };
-        if (!AA.validName(ad.name))
-            return .{ .key = try std.fmt.allocPrint(arena, "agents.{s}", .{ad.name}), .msg = try std.fmt.allocPrint(arena, "[agents.{s}]: an adapter name is [a-z][a-z0-9-]{{0,31}} (creds, gateway and mcp are reserved)", .{ad.name}) };
-        for (c.agent_adapters[0..i]) |o| if (std.mem.eql(u8, o.name, ad.name))
-            return p.mk("command", "is defined twice", .{});
-        if (ad.command.len == 0) return p.mk("command", "needs command (an absolute path, or a program name looked up in the daemon's PATH)", .{});
-        if (std.mem.indexOfScalar(u8, ad.command, 0) != null or (ad.command[0] != '/' and std.mem.indexOfScalar(u8, ad.command, '/') != null))
-            return p.mk("command", "command must be an absolute path or a bare program name, got '{s}'", .{ad.command});
-        const proto = AA.Protocol.parse(ad.protocol) orelse return p.mk("protocol", "protocol must be \"pelican-jsonl\" or \"text\", got '{s}'", .{ad.protocol});
-        if (proto == .claude_stream_json or proto == .codex_jsonl) return p.mk("protocol", "protocol '{s}' is the built-in claude/codex parser; use [agents.claude] / [agents.codex] command for those CLIs, or \"pelican-jsonl\" / \"text\"", .{ad.protocol});
-        const sess = AA.SessionMode.parse(ad.session) orelse return p.mk("session", "session must be \"per-turn\" or \"persistent\", got '{s}'", .{ad.session});
-        const pm = AA.PromptMode.parse(ad.prompt) orelse return p.mk("prompt", "prompt must be \"argv\", \"stdin\" or \"file\", got '{s}'", .{ad.prompt});
-        _ = AA.SessionIdFrom.parse(ad.session_id) orelse return p.mk("session_id", "session_id must be \"event\", \"none\" or \"file:<path relative to the agent home>\", got '{s}'", .{ad.session_id});
-        if (AA.SessionIdFrom.parse(ad.session_id).? == .file) return p.mk("session_id", "session_id = \"file:...\" is not supported yet; use \"event\" (a pelican-jsonl session line) or \"none\"", .{});
-        const res = AA.ResultFrom.parse(ad.result) orelse return p.mk("result", "result must be \"event\" or \"exit-code\", got '{s}'", .{ad.result});
-        if (proto == .text and res != .exit_code) return p.mk("result", "protocol \"text\" has no result event: set result = \"exit-code\"", .{});
-        if (sess == .persistent and proto != .pelican_jsonl) return p.mk("session", "session = \"persistent\" needs protocol = \"pelican-jsonl\" (turns are stdin lines ending at a result event)", .{});
-        if (sess == .persistent and pm != .stdin) return p.mk("prompt", "session = \"persistent\" sends each turn on stdin: set prompt = \"stdin\"", .{});
-        inline for (.{ "args", "resume_args" }) |k| for (@field(ad, k)) |tok| {
-            if (std.mem.indexOfScalar(u8, tok, 0) != null) return p.mk(k, "{s} holds a NUL byte", .{k});
-            if (AA.badPlaceholder(tok, pm)) |bad| return p.mk(k, "{s}: '{s}' is not a placeholder this adapter can fill (known: {{prompt}} with prompt = \"argv\", {{prompt_file}} with prompt = \"file\", {{session}}, {{model}}, {{workspace}}, {{home}}; write {{{{ for a literal brace)", .{ k, bad });
-        };
-        for (ad.env) |kv| {
-            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse 0;
-            if (eq == 0 or std.mem.indexOfScalar(u8, kv, 0) != null or !envName(kv[0..eq]))
-                return p.mk("env", "env entries are \"NAME=value\" (NAME: letters, digits, '_', not starting with a digit), got '{s}'", .{kv});
-        }
-        if (!std.mem.eql(u8, ad.provider, "none")) {
-            const known = !std.mem.eql(u8, ad.provider, "anthropic") and !std.mem.eql(u8, ad.provider, "openai") and for (c.providers) |pv| {
-                if (std.mem.eql(u8, pv.name, ad.provider)) break true;
-            } else false;
-            if (!known) return p.mk("provider", "provider '{s}' is not configured: add a [providers.{s}] table (the built-in anthropic / openai keys serve the claude / codex adapters only), or use \"none\"", .{ ad.provider, ad.provider });
-            if (ad.key_env.len == 0 or ad.base_url_env.len == 0) return p.mk("key_env", "provider = \"{s}\" needs key_env (gets the placeholder token) and base_url_env (gets the gateway URL)", .{ad.provider});
-        }
-        inline for (.{ "key_env", "base_url_env" }) |k| if (@field(ad, k).len > 0 and !envName(@field(ad, k)))
-            return p.mk(k, k ++ " must be an environment variable name", .{});
-        if (ad.home_template.len > 0) return p.mk("home_template", "home_template is not supported yet; leave it out", .{});
-        if (ad.max_line < 1024 or ad.max_line > 16 << 20) return p.mk("max_line", "max_line must be between 1KiB and 16MiB", .{});
-    }
-    return null;
 }
 
 fn envName(s: []const u8) bool {
@@ -1008,7 +788,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
             return P.mk(arena, "limits.max_turn_timeout", "need 0 < limits.turn_timeout <= limits.max_turn_timeout", .{});
         if (l.proc_ring < 4 * KiB or l.proc_ring > 16 * MiB) return P.mk(arena, "limits.proc_ring", "limits.proc_ring must be 4KiB..16MiB", .{});
     }
-    if (try adapterProblem(arena, c)) |p| return p;
     if (try egress_secrets.problem(arena, c)) |p| return .{ .key = p.key, .msg = p.msg };
     if (c.security.egress_max_connections == 0 or c.security.egress_max_connections > 65536)
         return P.mk(arena, "security.egress_max_connections", "security.egress_max_connections must be in 1..65536, got {d}", .{c.security.egress_max_connections});
@@ -1023,11 +802,11 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "agents.creds.claude_oauth_token_file", "set agents.creds.claude_api_key_file or agents.creds.claude_oauth_token_file, not both", .{});
     // Absolute: the daemon and `pelican doctor` (another cwd) must name
     // the same file.
-    inline for (.{ "creds.claude_api_key_file", "creds.claude_oauth_token_file", "creds.openai_api_key_file", "creds.codex_auth_json_file" }) |k| {
+    inline for (.{ "creds.claude_api_key_file", "creds.claude_oauth_token_file" }) |k| {
         const v = @field(ag, k);
         if (v.len > 0 and v[0] != '/') return P.mk(arena, "agents." ++ k, "agents." ++ k ++ " must be an absolute path, got '{s}'", .{v});
     }
-    inline for (.{ .{ "agents.gateway.anthropic_upstream", ag.@"gateway.anthropic_upstream" }, .{ "agents.gateway.openai_upstream", ag.@"gateway.openai_upstream" } }) |u| {
+    inline for (.{.{ "agents.gateway.anthropic_upstream", ag.@"gateway.anthropic_upstream" }}) |u| {
         if (u[1].len > 0) _ = egress_gateway.parseUpstream(u[1], ag.@"gateway.allow_http_loopback") catch |e| return switch (e) {
             error.PlainHttpRefused => P.mk(arena, u[0], "{s}: http:// is allowed only to a loopback host with agents.gateway.allow_http_loopback = true (tests); use https://", .{u[0]}),
             error.BadUpstream => P.mk(arena, u[0], "{s}: '{s}' is not an https://host[:port][/path] URL", .{ u[0], u[1] }),
@@ -1038,14 +817,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     if (ag.@"gateway.extra_paths".len > 64) return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths has more than 64 entries", .{});
     for (ag.@"gateway.extra_paths") |x| if (!egress_gateway.validExtraPath(x))
         return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths: '{s}' is not \"METHOD /anthropic/<path>\" or \"METHOD /openai/v1/<path>\" (upper-case method, no query, no empty, '.' or '..' segment)", .{x});
-    if (ag.hooks_file.len > 0 and ag.hooks_file[0] != '/')
-        return P.mk(arena, "agents.hooks_file", "agents.hooks_file must be an absolute path, got \"{s}\"", .{ag.hooks_file});
-    if (c.agent_mcp.len > agents_native.max_mcp)
-        return P.mk(arena, "agents.mcp", "at most {d} [agents.mcp.<name>] tables", .{agents_native.max_mcp});
-    for (c.agent_mcp) |mc| {
-        const why = agents_native.checkMcp(.{ .name = mc.name, .command = mc.command, .args = mc.args, .env = mc.env, .url = mc.url, .headers = mc.headers }) orelse continue;
-        return P.mk(arena, try std.fmt.allocPrint(arena, "agents.mcp.{s}.command", .{mc.name}), "[agents.mcp.{s}]: {s}", .{ mc.name, why });
-    }
     return null;
 }
 
@@ -1267,7 +1038,7 @@ pub fn setKeyDiag(arena: std.mem.Allocator, cfg: *Config, key: []const u8, value
 /// The effective config as a TOML document.
 pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
     inline for (std.meta.fields(Config), 0..) |sf, si| {
-        if (comptime std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
@@ -1281,7 +1052,6 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
             }
         }
     }
-    try writeAdapters(cfg, w);
     inline for (.{ .{ "providers", ProviderCfg }, .{ "secrets", SecretCfg }, .{ "projects", ProjectCfg } }) |sp| {
         for (@field(cfg, sp[0])) |item| {
             try w.writeAll("\n[" ++ sp[0] ++ ".");
@@ -1296,34 +1066,6 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
         }
     }
     try net.writeToml(&cfg.net, w);
-    for (cfg.agent_mcp) |s| {
-        try w.writeAll("\n[agents.mcp.");
-        try writeKeySeg(w, s.name);
-        try w.writeAll("]\n");
-        inline for (std.meta.fields(AgentMcp)) |ff| {
-            if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-            const v = @field(s, ff.name);
-            if (v.len > 0) {
-                try w.print("{s} = ", .{ff.name});
-                try writeValue(w, ff.type, .plain, v, true);
-                try w.writeByte('\n');
-            }
-        }
-    }
-}
-
-fn writeAdapters(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    for (cfg.agent_adapters) |ad| {
-        try w.writeAll("\n[agents.");
-        try writeKeySeg(w, ad.name);
-        try w.writeAll("]\n");
-        inline for (std.meta.fields(AgentAdapter)) |ff| {
-            if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-            try w.print("{s} = ", .{comptime keyName(ff.name)});
-            try writeValue(w, ff.type, comptime kindOf(ff.name), @field(ad, ff.name), true);
-            try w.writeByte('\n');
-        }
-    }
 }
 
 fn writeKeySeg(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
@@ -1345,8 +1087,6 @@ pub const Changes = struct {
     agents: bool = false,
     /// Live: read per request (server.zig).
     limits: bool = false,
-    agent_adapters: bool = false,
-    agent_mcp: bool = false,
     providers: bool = false,
     secrets: bool = false,
     /// dx-net: applies at each instance's next launch.
@@ -1472,33 +1212,19 @@ pub const default_template =
     \\#                            # (default: only root and the daemon's own user)
     \\
     \\[agents]
-    \\# Claude Code / Codex as per-turn agents (`pelican spawn <n> --agent claude`, `pelican turn`).
+    \\# Claude Code as a per-turn agent (`pelican spawn <n> --agent claude`, `pelican turn`).
     \\claude = ""                # claude binary; "" = found in the daemon's PATH (symlinks resolved)
-    \\codex = ""                 # native codex binary; "" = PATH (an npm wrapper is resolved)
     \\claude_base_url = ""       # API base URL override (trusted: the API key is sent there)
-    \\codex_base_url = ""
     \\# API keys: files owned by the daemon user, mode 0600, read at each turn.
     \\creds.claude_api_key_file = ""
-    \\creds.openai_api_key_file = ""
     \\creds.claude_oauth_token_file = ""   # instead of the API key (CLAUDE_CODE_OAUTH_TOKEN form)
-    \\creds.codex_auth_json_file = ""      # ChatGPT login: the instance CAN read it (no gateway); off by default
     \\# Credential gateway: the keys above never enter an instance. Each turn's CLI gets a
     \\# per-instance placeholder token and talks to 127.0.0.1:3129 in its own netns; the
     \\# daemon swaps in the real key and forwards over TLS to these upstreams.
     \\gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
-    \\gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
     \\gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
     \\gateway.max_request_body = "8MiB"    # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
     \\max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
-    \\hooks_file = ""                    # Claude Code hooks JSON for every agent instance (codex reads the same schema)
-    \\# MCP servers every agent instance gets (a spawn's --mcp <name>=... wins). Example:
-    \\# [agents.mcp.docs]
-    \\# command = "python3"                # stdio: runs inside the instance, cwd = the workspace
-    \\# args = ["tools/mcp_docs.py"]
-    \\# env = ["DOCS_DIR=/workspace/docs"]
-    \\# [agents.mcp.github]
-    \\# url = "https://api.githubcopilot.com/mcp/"   # remote: needs network = "allow" + egress_allow
-    \\# headers = ["Authorization: Bearer <token>"]
     \\
     \\[limits]
     \\# Protocol limits are operator ceilings: a client asks per connection (hello.limits)
@@ -1519,26 +1245,6 @@ pub const default_template =
     \\proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
     \\max_durable_procs = 32     # durable processes (exec --detach) per instance
     \\auto_wake = false          # true: a turn or exec on a hibernated instance resumes it first
-    \\
-    \\# Harness adapters: any executable as an agent (`pelican spawn <n> --agent <name>`).
-    \\# claude and codex are built in; [agents.claude] command = "..." is the same as
-    \\# agents.claude = "..." above (keep one). Example:
-    \\# [agents.aider]
-    \\# command = "/opt/aider/bin/aider"   # absolute, or a name in the daemon's PATH
-    \\# args = ["--yes-always", "--message-file", "{prompt_file}"]
-    \\# resume_args = []           # turns that resume a session; empty = args
-    \\# env = ["AIDER_ANALYTICS=false"]
-    \\# protocol = "text"          # pelican-jsonl (default) | text (each stdout line is text)
-    \\# session = "per-turn"       # per-turn (persistent needs the process manager, not yet)
-    \\# prompt = "file"            # argv ({prompt}) | stdin | file ({prompt_file})
-    \\# session_id = "none"        # event (a pelican-jsonl session line) | none
-    \\# result = "exit-code"       # event (a pelican-jsonl result line) | exit-code (0 = ok)
-    \\# max_line = "256KiB"        # longest stdout line kept
-    \\# Placeholders: {prompt} {prompt_file} {session} {model} {workspace} {home};
-    \\# a token whose {session} or {model} is unset is dropped. No shell.
-    \\# provider = "openrouter"   # a [providers.*] table: the agent gets a placeholder
-    \\# key_env = "OPENAI_API_KEY" #   token in key_env and http://127.0.0.1:<port>/p/<provider>
-    \\# base_url_env = "OPENAI_API_BASE" # in base_url_env; the real key stays in the daemon
     \\
     \\# Providers and secrets (the credential gateway; values never enter an instance).
     \\# [secrets.or-key]
@@ -1833,7 +1539,7 @@ pub fn setTexts(arena: std.mem.Allocator, text: []const u8, pairs: []const Pair,
         const lit = try literalKey(arena, &cfg, p.key);
         // d5-migrate: `agents.claude` written as [agents.claude] command
         // (the migrated form) is set there, not as a clashing scalar.
-        const at = if ((std.mem.eql(u8, p.key, "agents.claude") or std.mem.eql(u8, p.key, "agents.codex")) and cur.tableKind(p.key) != null)
+        const at = if (std.mem.eql(u8, p.key, "agents.claude") and cur.tableKind(p.key) != null)
             try std.fmt.allocPrint(arena, "{s}.command", .{p.key})
         else
             p.key;

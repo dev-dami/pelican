@@ -283,7 +283,7 @@ fn agentChecks(arena: std.mem.Allocator, l: *std.ArrayList(Check), ag: agents.Ho
     } else {
         try l.append(arena, .{ .name = "agent image", .status = .warn, .detail = try f(arena, "cannot be built: missing {s}", .{missing.items[0 .. missing.items.len - 2]}), .hint = try f(arena, "sudo apt install{s}", .{pkgs.items}) });
     }
-    inline for (.{ .{ "claude", "curl -fsSL https://claude.ai/install.sh | bash" }, .{ "codex", "npm install -g @openai/codex" } }) |k| {
+    inline for (.{.{ "claude", "curl -fsSL https://claude.ai/install.sh | bash" }}) |k| {
         const t: ?agents.Tool = @field(ag, k[0]);
         try l.append(arena, if (t) |x|
             .{ .name = k[0], .status = .ok, .detail = try f(arena, "{s} ({s})", .{ x.version orelse "version unknown", x.real }) }
@@ -343,21 +343,18 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     // default), with the daemon's own refusals (jf2-root2).
     const dd = dataDirVerdict(arena, ctx.io, ctx.env, data_flag, p.data_dir);
     if (!std.mem.eql(u8, dd.dir, p.data_dir)) try probe_mod.setDataDir(arena, &p, dd.dir);
-    // Configured [agents] paths first; as root no HOME search and only
+    // The configured [agents] path first; as root no HOME search and only
     // files owned by root (or SUDO_UID) count.
     var lookup = agents.Lookup.forProcess(ctx.env);
     if (configAgents(arena, ctx)) |ag| {
         lookup.claude_path = ag.claude;
-        lookup.codex_path = ag.codex;
     }
     p.agent = try agents.find(arena, ctx.io, lookup);
     var r = try buildReport(arena, p);
-    // The claude/codex lines say what the daemon will run, not this shell.
+    // The claude line says what the daemon will run, not this shell.
     r.checks = try daemonCliChecks(arena, r.checks, p.agent.?, try daemonView(arena, ctx.io, ctx.env, lookup));
     r.checks = try agentImageCheck(arena, ctx, r.checks, dd.dir);
     r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
-    r.checks = try credsCheck(arena, r.checks, configAgents(arena, ctx));
-    r.checks = try mcpCheck(arena, r.checks, configFull(arena, ctx));
     r.checks = try isolationCheck(arena, r.checks, r.rung);
     r.checks = try keyFileChecks(arena, r.checks, configAgents(arena, ctx), daemonUid(arena, ctx.env) orelse std.os.linux.geteuid());
     r.checks = try withNotices(arena, ctx.io, ctx.env, r.checks);
@@ -369,14 +366,12 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     return if (r.usable) exit.ok else exit.failure;
 }
 
-/// What the daemon will run for each agent CLI (agents.resolveDaemonCli,
+/// What the daemon will run for Claude (agents.resolveDaemonCli,
 /// the resolver the daemon's turns use): the configured `[agents]` path,
 /// else its own PATH, never a HOME dir.
 pub const DaemonView = struct {
     claude: agents.Resolved = .not_found,
-    codex: agents.Resolved = .not_found,
     claude_configured: []const u8 = "",
-    codex_configured: []const u8 = "",
     /// Which PATH was searched, for the message.
     source: []const u8,
     /// Set when the daemon runs but its PATH cannot be known (its
@@ -399,7 +394,7 @@ fn daemonView(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
         path = systemd_service_path;
         source = "systemd's PATH for the service (no daemon is running)";
     }
-    var v: DaemonView = .{ .claude_configured = shell.claude_path, .codex_configured = shell.codex_path, .source = source };
+    var v: DaemonView = .{ .claude_configured = shell.claude_path, .source = source };
     const socks = client.socketCandidates(arena, env) catch &.{};
     for (socks) |sock| {
         const peer = client.daemonPeer(sock) catch |e| switch (e) {
@@ -430,8 +425,7 @@ fn daemonView(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
     }
     // A configured path does not depend on PATH: resolve it even when the
     // daemon's environment is unknown.
-    if (v.unknown == null or shell.claude_path.len > 0) v.claude = try agents.resolveDaemonCli(arena, io, false, shell.claude_path, path, privileged);
-    if (v.unknown == null or shell.codex_path.len > 0) v.codex = try agents.resolveDaemonCli(arena, io, true, shell.codex_path, path, privileged);
+    if (v.unknown == null or shell.claude_path.len > 0) v.claude = try agents.resolveDaemonCli(arena, io, shell.claude_path, path, privileged);
     return v;
 }
 
@@ -452,21 +446,20 @@ test "environPath: PATH from an environ block, null when absent or empty" {
     try std.testing.expect(environPath("HOME=/\x00") == null);
 }
 
-/// Replace the claude/codex lines (found from this shell) with what the
+/// Replace the claude line (found from this shell) with what the
 /// daemon will run; a CLI only this shell finds is a warning with the
 /// `[agents]` line that fixes it.
 pub fn daemonCliChecks(arena: std.mem.Allocator, checks: []const Check, shell: agents.Host, v: DaemonView) ![]const Check {
     const f = std.fmt.allocPrint;
     var l: std.ArrayList(Check) = .empty;
     for (checks) |c| {
-        const is_claude = std.mem.eql(u8, c.name, "claude");
-        if (!is_claude and !std.mem.eql(u8, c.name, "codex")) {
+        if (!std.mem.eql(u8, c.name, "claude")) {
             try l.append(arena, c);
             continue;
         }
-        const d = if (is_claude) v.claude else v.codex;
-        const s = if (is_claude) shell.claude else shell.codex;
-        const conf = if (is_claude) v.claude_configured else v.codex_configured;
+        const d = v.claude;
+        const s = shell.claude;
+        const conf = v.claude_configured;
         const name = c.name;
         if (d == .ok) {
             const t = d.ok;
@@ -481,9 +474,8 @@ pub fn daemonCliChecks(arena: std.mem.Allocator, checks: []const Check, shell: a
         } else if (v.unknown) |why| {
             try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "unknown whether the daemon finds it: {s}", .{why}), .hint = try f(arena, "or set agents.{s} in pelican.toml to pin the binary", .{name}) });
         } else if (s) |t| {
-            // claude: the stable link (not the versioned file an update
-            // replaces); codex: the native binary behind the npm wrapper.
-            const pin = if (is_claude) t.path else t.real;
+            // The stable link, not the versioned file an update replaces.
+            const pin = t.path;
             try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "found at {s} from this shell, but the daemon will not find it on {s}; turns with this agent fail", .{ t.path, v.source }), .hint = try f(arena, "set agents.{s} = \"{s}\" in pelican.toml, then restart the daemon", .{ name, pin }) });
         } else try l.append(arena, c);
     }
@@ -567,68 +559,6 @@ fn configFull(arena: std.mem.Allocator, ctx: *Ctx) ?config.Config {
     return config.loadFile(arena, ctx.io, path, &d) catch null;
 }
 
-/// d5-mcp: a remote `[agents.mcp.<name>]` server (url) that the instance
-/// network policy blocks: network = "deny", or "allow" without its host in
-/// security.egress_allow (an empty list allows any public host).
-fn mcpCheck(arena: std.mem.Allocator, checks: []const Check, cfg: ?config.Config) error{OutOfMemory}![]const Check {
-    const c = cfg orelse return checks;
-    var out: std.ArrayList(Check) = .empty;
-    try out.appendSlice(arena, checks);
-    for (c.agent_mcp) |s| {
-        if (s.url.len == 0) continue;
-        const host = urlHost(s.url);
-        const blocked = switch (c.security.network) {
-            .deny => true,
-            .allow => !allowListed(c.security.egress_allow, host),
-            .host => false,
-        };
-        if (!blocked) continue;
-        try out.append(arena, .{
-            .name = "agent mcp",
-            .status = .warn,
-            .detail = try std.fmt.allocPrint(arena, "[agents.mcp.{s}] {s}: unreachable from instances ({s})", .{ s.name, s.url, if (c.security.network == .deny) "security.network = \"deny\"" else "its host is not in security.egress_allow" }),
-            .hint = try std.fmt.allocPrint(arena, "set security.network = \"allow\" and add \"{s}\" to security.egress_allow", .{host}),
-        });
-    }
-    return out.items;
-}
-
-fn urlHost(url: []const u8) []const u8 {
-    const s = std.mem.indexOf(u8, url, "://") orelse return "";
-    var rest = url[s + 3 ..];
-    if (std.mem.indexOfAny(u8, rest, "/?#")) |e| rest = rest[0..e];
-    if (std.mem.lastIndexOfScalar(u8, rest, '@')) |at| rest = rest[at + 1 ..];
-    if (rest.len > 0 and rest[0] == '[') return if (std.mem.indexOfScalar(u8, rest, ']')) |e| rest[1..e] else "";
-    if (std.mem.lastIndexOfScalar(u8, rest, ':')) |c| rest = rest[0..c];
-    return rest;
-}
-
-/// The egress proxy's host match (egress/policy.zig): exact, "*.suffix", "*", empty = any.
-fn allowListed(list: []const []const u8, host: []const u8) bool {
-    if (list.len == 0) return true;
-    for (list) |e| {
-        if (std.mem.eql(u8, e, "*") or std.ascii.eqlIgnoreCase(e, host)) return true;
-        if (std.mem.startsWith(u8, e, "*.") and host.len > e.len - 1 and std.ascii.endsWithIgnoreCase(host, e[1..])) return true;
-    }
-    return false;
-}
-
-test "mcpCheck: warns for remote MCP servers the network policy blocks" {
-    var ar = std.heap.ArenaAllocator.init(testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const mcp = [_]config.AgentMcp{ .{ .name = "local", .command = "x" }, .{ .name = "gh", .url = "https://api.github.com/mcp" } };
-    const deny = try mcpCheck(a, &.{}, .{ .agent_mcp = &mcp });
-    try testing.expectEqual(@as(usize, 1), deny.len);
-    try testing.expect(std.mem.indexOf(u8, deny[0].detail, "deny") != null);
-    const listed = try mcpCheck(a, &.{}, .{ .agent_mcp = &mcp, .security = .{ .network = .allow, .egress_allow = &.{"*.github.com"} } });
-    try testing.expectEqual(@as(usize, 0), listed.len);
-    const missing = try mcpCheck(a, &.{}, .{ .agent_mcp = &mcp, .security = .{ .network = .allow, .egress_allow = &.{"api.anthropic.com"} } });
-    try testing.expectEqual(@as(usize, 1), missing.len);
-    try testing.expect(std.mem.indexOf(u8, missing[0].hint.?, "api.github.com") != null);
-    try testing.expectEqual(@as(usize, 0), (try mcpCheck(a, &.{}, .{ .agent_mcp = &mcp, .security = .{ .network = .host } })).len);
-}
-
 fn configNetwork(arena: std.mem.Allocator, ctx: *Ctx) ?config.Network {
     const path = config.resolvePath(arena, ctx.env, null) catch return null;
     var d: config.Diag = .{};
@@ -657,23 +587,6 @@ fn networkCheck(arena: std.mem.Allocator, checks: []const Check, net: ?config.Ne
     return out;
 }
 
-/// a2-creds: a ChatGPT login for codex (`agents.creds.codex_auth_json_file`)
-/// cannot go through the credential gateway; it is copied into every codex
-/// instance, which can read it. Warn when it is the codex credential.
-fn credsCheck(arena: std.mem.Allocator, checks: []const Check, ag: ?config.Agents) error{OutOfMemory}![]const Check {
-    const a = ag orelse return checks;
-    if (a.@"creds.codex_auth_json_file".len == 0 or a.@"creds.openai_api_key_file".len > 0) return checks;
-    const out = try arena.alloc(Check, checks.len + 1);
-    @memcpy(out[0..checks.len], checks);
-    out[checks.len] = .{
-        .name = "agent creds",
-        .status = .warn,
-        .detail = "codex creds: auth.json mode (agents.creds.codex_auth_json_file): the ChatGPT login is copied into every codex instance's agent home; the instance (and whoever drives it) can read it, and codex reaches OpenAI past the gateway (no [providers.openai] grants, models or budgets; agents.max_tokens_per_day not enforced for codex)",
-        .hint = "switch to the gateway key mode: agents.creds.openai_api_key_file (API keys stay in the daemon behind the credential gateway)",
-    };
-    return out;
-}
-
 /// The uid of the running daemon (its socket's peer), or null.
 fn daemonUid(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?u32 {
     const socks = client.socketCandidates(arena, env) catch return null;
@@ -696,7 +609,6 @@ pub fn keyFileChecks(arena: std.mem.Allocator, checks: []const Check, ag_opt: ?c
     const Item = struct { agent: []const u8, keys: [2][]const u8, paths: [2][]const u8, base_url: []const u8 };
     const items = [_]Item{
         .{ .agent = "claude", .keys = .{ "claude_api_key_file", "claude_oauth_token_file" }, .paths = .{ ag.@"creds.claude_api_key_file", ag.@"creds.claude_oauth_token_file" }, .base_url = ag.claude_base_url },
-        .{ .agent = "codex", .keys = .{ "openai_api_key_file", "codex_auth_json_file" }, .paths = .{ ag.@"creds.openai_api_key_file", ag.@"creds.codex_auth_json_file" }, .base_url = ag.codex_base_url },
     };
     for (items) |it| {
         const name = try f(arena, "{s} key", .{it.agent});
@@ -755,7 +667,7 @@ test "keyFileChecks: none configured warns; a 0600 file of the daemon user is ok
     const a = ar.allocator();
     const me = std.os.linux.geteuid();
     const none = try keyFileChecks(a, &.{}, .{}, me);
-    try testing.expectEqual(@as(usize, 2), none.len);
+    try testing.expectEqual(@as(usize, 1), none.len);
     try testing.expect(none[0].status == .warn and std.mem.indexOf(u8, none[0].detail, "no API key configured for claude") != null);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -772,20 +684,8 @@ test "keyFileChecks: none configured warns; a 0600 file of the daemon user is ok
     if (me != 0) try testing.expect(std.mem.indexOf(u8, other, "doctor sees only what this user can see") != null);
     _ = std.os.linux.chmod(kz, 0o644);
     try testing.expect(std.mem.indexOf(u8, (try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me))[0].detail, "chmod 600") != null);
-    const gone = try keyFileChecks(a, &.{}, .{ .@"creds.openai_api_key_file" = "/nonexistent/pelican-key" }, me);
-    try testing.expect(gone[1].status == .warn and std.mem.indexOf(u8, gone[1].detail, "NOENT") != null);
-}
-
-test "credsCheck: warns only for a codex ChatGPT login without an API key" {
-    var ar = std.heap.ArenaAllocator.init(testing.allocator);
-    defer ar.deinit();
-    const none = try credsCheck(ar.allocator(), &.{}, null);
-    try testing.expectEqual(@as(usize, 0), none.len);
-    const keyed = try credsCheck(ar.allocator(), &.{}, .{ .@"creds.codex_auth_json_file" = "/x", .@"creds.openai_api_key_file" = "/k" });
-    try testing.expectEqual(@as(usize, 0), keyed.len);
-    const warned = try credsCheck(ar.allocator(), &.{}, .{ .@"creds.codex_auth_json_file" = "/x" });
-    try testing.expectEqual(@as(usize, 1), warned.len);
-    try testing.expect(warned[0].status == .warn);
+    const gone = try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = "/nonexistent/pelican-key" }, me);
+    try testing.expect(gone[0].status == .warn and std.mem.indexOf(u8, gone[0].detail, "NOENT") != null);
 }
 
 /// Append a warning per entry of a running daemon's
@@ -1072,35 +972,32 @@ test "report: root run dir 0755/0750 is usable; a group/other write bit is not; 
     try testing.expect(!(try buildReport(ar, rl)).usable);
 }
 
-test "jf2-agentpath: claude/codex lines say what the daemon will run, not this shell" {
+test "jf2-agentpath: the claude line says what the daemon will run, not this shell" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const shell: agents.Host = .{
         .claude = .{ .path = "/root/.local/bin/claude", .real = "/root/.local/share/claude/versions/2.1.332", .version = "2.1.332" },
-        .codex = .{ .path = "/usr/local/bin/codex", .real = "/usr/local/bin/codex" },
     };
     const checks = [_]Check{
         .{ .name = "claude", .status = .ok, .detail = "shell" },
-        .{ .name = "codex", .status = .ok, .detail = "shell" },
         .{ .name = "other", .status = .ok, .detail = "kept" },
     };
-    // The daemon's PATH (systemd's) has codex but not ~/.local/bin/claude.
-    const v: DaemonView = .{ .codex = .{ .ok = shell.codex.? }, .source = "systemd's PATH for the service (no daemon is running)" };
+    // The daemon's PATH (systemd's) lacks ~/.local/bin/claude.
+    const v: DaemonView = .{ .source = "systemd's PATH for the service (no daemon is running)" };
     const out = try daemonCliChecks(a, &checks, shell, v);
-    try testing.expectEqual(@as(usize, 3), out.len);
+    try testing.expectEqual(@as(usize, 2), out.len);
     try testing.expectEqual(Status.warn, out[0].status);
     try testing.expect(std.mem.indexOf(u8, out[0].detail, "found at /root/.local/bin/claude from this shell, but the daemon will not find it on systemd's PATH") != null);
     try testing.expectEqualStrings("set agents.claude = \"/root/.local/bin/claude\" in pelican.toml, then restart the daemon", out[0].hint.?);
-    try testing.expectEqual(Status.ok, out[1].status);
-    try testing.expect(std.mem.indexOf(u8, out[1].detail, "as the daemon finds it on systemd's PATH") != null);
-    try testing.expectEqualStrings("kept", out[2].detail);
+    try testing.expectEqualStrings("kept", out[1].detail);
+    const found: DaemonView = .{ .claude = .{ .ok = shell.claude.? }, .source = "systemd's PATH" };
+    try testing.expect(std.mem.indexOf(u8, (try daemonCliChecks(a, &checks, shell, found))[0].detail, "as the daemon finds it on systemd's PATH") != null);
     // Configured: that path only, named as such; a wrapper is its own case.
-    const vc: DaemonView = .{ .claude = .{ .ok = shell.claude.? }, .codex = .not_found, .claude_configured = "/root/.local/bin/claude", .codex_configured = "/nope", .source = "x" };
-    const oc = try daemonCliChecks(a, &checks, shell, vc);
-    try testing.expect(std.mem.indexOf(u8, oc[0].detail, "set by agents.claude") != null);
-    try testing.expectEqual(Status.warn, oc[1].status);
-    try testing.expect(std.mem.indexOf(u8, oc[1].detail, "agents.codex = \"/nope\" is not an executable file") != null);
+    const vc: DaemonView = .{ .claude = .{ .ok = shell.claude.? }, .claude_configured = "/root/.local/bin/claude", .source = "x" };
+    try testing.expect(std.mem.indexOf(u8, (try daemonCliChecks(a, &checks, shell, vc))[0].detail, "set by agents.claude") != null);
+    const gone: DaemonView = .{ .claude_configured = "/nope", .source = "x" };
+    try testing.expect(std.mem.indexOf(u8, (try daemonCliChecks(a, &checks, shell, gone))[0].detail, "agents.claude = \"/nope\" is not an executable file") != null);
     const vw: DaemonView = .{ .claude = .wrapper, .source = "x" };
     try testing.expect(std.mem.indexOf(u8, (try daemonCliChecks(a, &checks, shell, vw))[0].detail, "wrapper script") != null);
     // A daemon whose environment cannot be read: say so, never "no daemon".

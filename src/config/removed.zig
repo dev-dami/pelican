@@ -26,14 +26,41 @@ const settings = [_]Setting{
     .{ .path = "governor", .table = true, .advice = "the governor was removed, so no turn is queued or limited in number and nothing is parked; delete the table" },
     .{ .path = "instance.memory_elastic", .advice = "memory is no longer shared out between instances: each has its own hard cap (instance.memory_default, memory_max); delete the line" },
     .{ .path = "gc", .table = true, .advice = "transcript GC was removed, so no transcript is deleted for you and they count against instance.storage_max; delete the table" },
+    .{ .path = "agents.codex", .same = &.{""}, .advice = "Codex was removed and Claude Code is the only agent; delete the line" },
+    .{ .path = "agents.codex_base_url", .same = &.{""}, .advice = "Codex was removed; delete the line" },
+    .{ .path = "agents.creds.openai_api_key_file", .same = &.{""}, .advice = "Codex was removed, so no OpenAI key is used; delete the line" },
+    .{ .path = "agents.creds.codex_auth_json_file", .same = &.{""}, .advice = "Codex was removed, so its login is not used; delete the line" },
+    .{ .path = "agents.gateway.openai_upstream", .same = &.{""}, .advice = "Codex was removed; delete the line" },
+    .{ .path = "agents.hooks_file", .same = &.{""}, .advice = "your own hooks were removed, so nothing runs them; delete the line" },
+    .{ .path = "agents.mcp", .table = true, .advice = "your own MCP servers were removed, so none is started; delete the table" },
     .{ .path = "metrics", .table = true, .advice = "the metrics endpoint was removed, so nothing serves it; delete the table" },
 };
+
+/// `[agents.<name>]`, dotted forms included: an agent adapter of one's own.
+fn customAgent(path: []const u8, is_entry: bool) bool {
+    if (!std.mem.startsWith(u8, path, "agents.")) return false;
+    const rest = path["agents.".len..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.');
+    // An entry `agents.<key>` with no further dot is a plain key, not a table.
+    if (is_entry and dot == null) return false;
+    const name = rest[0 .. dot orelse rest.len];
+    for ([_][]const u8{ "claude", "creds", "gateway" }) |k| if (std.mem.eql(u8, name, k)) return false;
+    return true;
+}
+
+const custom_agent_advice = "custom agents were removed and Claude Code is the only agent; delete the table";
 
 const Param = struct { method: protocol.Method, key: []const u8, advice: []const u8 };
 
 const request_params = [_]Param{
     .{ .method = .spawn, .key = "profile", .advice = "profiles were removed; leave it out and pass memory_max, cpu_weight and network instead" },
     .{ .method = .spawn, .key = "lifecycle", .advice = "lifecycle policies were removed; leave it out" },
+    .{ .method = .spawn, .key = "mcp", .advice = "your own MCP servers were removed; leave it out" },
+    .{ .method = .spawn, .key = "hooks", .advice = "your own hooks were removed; leave it out" },
+    .{ .method = .spawn, .key = "settings", .advice = "your own settings fragment was removed; leave it out" },
+    .{ .method = .session_open, .key = "mcp", .advice = "your own MCP servers were removed; leave it out" },
+    .{ .method = .session_open, .key = "hooks", .advice = "your own hooks were removed; leave it out" },
+    .{ .method = .session_open, .key = "settings", .advice = "your own settings fragment was removed; leave it out" },
 };
 
 pub const Found = struct { path: []const u8, line: u32, col: u32, advice: []const u8 };
@@ -57,6 +84,8 @@ pub fn inDoc(doc: toml.Doc) ?Found {
             if (std.mem.eql(u8, t.path, s.path) or under(t.path, s.path)) return .{ .path = t.path, .line = t.line, .col = 1, .advice = s.advice };
         };
     }
+    for (doc.entries) |e| if (customAgent(e.path, true)) return .{ .path = e.path, .line = e.line, .col = e.col, .advice = custom_agent_advice };
+    for (doc.tables) |t| if (customAgent(t.path, false)) return .{ .path = t.path, .line = t.line, .col = 1, .advice = custom_agent_advice };
     return null;
 }
 
@@ -97,6 +126,17 @@ test "removed settings are refused by name; today's values and other unknown key
         .{ "[governor]\nmax_live_turns = 2\n", "governor.max_live_turns" },
         .{ "[instance]\nmemory_elastic = false\n", "instance.memory_elastic" },
         .{ "[scheduler.reserved.ci]\nmemory = \"1GiB\"\n", "scheduler.reserved.ci.memory" },
+        .{ "[agents]\ncodex = \"/usr/bin/codex\"\n", "agents.codex" },
+        .{ "agents.creds.openai_api_key_file = \"/k\"\n", "agents.creds.openai_api_key_file" },
+        .{ "[agents]\ncreds.codex_auth_json_file = \"/k\"\n", "agents.creds.codex_auth_json_file" },
+        .{ "[agents]\ngateway.openai_upstream = \"https://x\"\n", "agents.gateway.openai_upstream" },
+        .{ "[agents]\nhooks_file = \"/h\"\n", "agents.hooks_file" },
+        .{ "[agents.mcp.docs]\ncommand = \"x\"\n", "agents.mcp.docs.command" },
+        .{ "agents.mcp.docs.url = \"https://x\"\n", "agents.mcp.docs.url" },
+        .{ "[agents.aider]\ncommand = \"/x\"\n", "agents.aider.command" },
+        .{ "[agents.aider]\n", "agents.aider" },
+        .{ "agents.aider.command = \"/x\"\n", "agents.aider.command" },
+        .{ "[agents.codex]\ncommand = \"/x\"\n", "agents.codex.command" },
     };
     for (refused) |c| {
         var d: config.Diag = .{};
@@ -113,6 +153,8 @@ test "removed settings are refused by name; today's values and other unknown key
         "[storage]\noffload_after = \"1h\"\n",
         "[actions.a]\non = \"x\"\n",
         "[instance]\nprofiles_typo = 1\n",
+        "[agents]\ncodex = \"\"\nclaude = \"/c\"\ncreds.claude_api_key_file = \"/k\"\n",
+        "[agents.claude]\ncommand = \"/c\"\n",
     };
     for (accepted) |text| _ = try config.parse(a, text);
 }

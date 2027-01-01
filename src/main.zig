@@ -251,5 +251,4 @@ test "peck card: the peck, client, setup and script routes exist" {
 test {
     // Pull in every module's tests.
     std.testing.refAllDecls(@This());
-    _ = @import("agents_native_test.zig");
 }
