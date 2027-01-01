@@ -287,30 +287,14 @@ check "... until the first scan releases it" test -n "$got" || diag "${out:0:400
 
 for i in d1 d2 d3 d4; do P destroy "$i" >/dev/null 2>&1; done
 
-# --- no cgroup (the cgroup root is not a cgroup): pid record path ---------------
+# --- no cgroup (the cgroup root is not a cgroup): nothing runs uncapped -------
 stop_daemon TERM
 mkdir -p "$work/nocg"; CGROOT="$work/nocg"
 check "daemon starts without an instance cgroup tree" start_daemon || diag "$(tail -20 "$logf")"
 P spawn n1 --agent claude >/dev/null 2>&1
-mockset "/__set?secs=8"; mockset "/__set?always=1"
-P turn n1 "nocg-$$" >"$work/nocg.out" 2>&1 &
-bg=$!
-rec="$PELICAN_RUN_DIR/instance-pid-n1"
-for _ in $(seq 100); do [[ -s $rec ]] && break; sleep 0.1; done
-check "a cgroup-less turn with no egress and no gateway commits its pid record" test -s "$rec" || diag "$(cat "$work/nocg.out"; tail -5 "$logf")"
-cli_pid="$(awk '{print $3}' "$rec" 2>/dev/null)"
-sleep 1.5
-stop_daemon KILL
-wait $bg 2>/dev/null
-check "the cgroup-less CLI outlives the killed daemon (precondition)" kill -0 "${cli_pid:-0}" 2>/dev/null
-mockset "/__set?secs=1"; mockset "/__set?always=0"
-check "daemon restarts without cgroups after a mid-turn SIGKILL" start_daemon || diag "$(tail -20 "$logf")"
-gone=0; for _ in $(seq 30); do kill -0 "${cli_pid:-0}" 2>/dev/null || { gone=1; break; }; sleep 0.1; done
-check "the cgroup-less orphan turn was killed from its pid record" test $gone -eq 1
-check "... and recorded as failed" bash -c "grep -q 'agent instance n1: its interrupted turn is recorded as failed' '$logf'"
-out="$(P turn n1 "nocg-after-$$" 2>&1)"; check "the next cgroup-less turn works" test $? -eq 0 || diag "${out:0:400}"
+out="$(P turn n1 "nocg-$$" 2>&1)"; rc=$?
+check "without cgroups a turn is refused: no memory cap can be enforced" test $rc -ne 0 -a -n "$(grep 'cannot enforce a peck' <<<"$out")" || diag "rc=$rc ${out:0:400}"
 P destroy n1 >/dev/null 2>&1
-[[ -n ${cli_pid:-} ]] && kill -KILL "$cli_pid" 2>/dev/null
 check "no process left in any instance cgroup" test -z "$(find "$cg" -path '*/i-*' -name cgroup.procs -exec cat {} + 2>/dev/null)"
 if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(grep -av '^ ' "$logf" | tail -40)"; fi
 echo "1..$n"
