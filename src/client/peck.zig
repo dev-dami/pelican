@@ -921,7 +921,7 @@ test "peck: the launcher gives the script PELICAN_BIN, the verb and its argv" {
 }
 
 test "peck: client prints the embedded script unchanged" {
-    var ob: [8192]u8 = undefined;
+    var ob: [64 * 1024]u8 = undefined;
     var eb: [256]u8 = undefined;
     var out: std.Io.Writer = .fixed(&ob);
     var err: std.Io.Writer = .fixed(&eb);
@@ -931,10 +931,8 @@ test "peck: client prints the embedded script unchanged" {
     defer ar.deinit();
     var ctx = @import("../ctx.zig").testing(&out, &err, &env);
     ctx.arena = ar.allocator();
-    if (script.len <= ob.len) {
-        try testing.expectEqual(exit.ok, try cmdClient(&ctx, &.{}));
-        try testing.expectEqualStrings(script, out.buffered());
-    }
+    try testing.expectEqual(exit.ok, try cmdClient(&ctx, &.{}));
+    try testing.expectEqualStrings(script, out.buffered());
     out.end = 0;
     try testing.expectEqual(exit.usage, try cmdClient(&ctx, &.{"x"}));
 }
