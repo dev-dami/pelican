@@ -3,8 +3,8 @@
 //! runs through.
 //!
 //! Verbs (`peck open|put|get|list|rm`) are plumbing: they are not in
-//! `pelican --help`. `peck live` and `peck allow` belong to the engine and
-//! are routed there. Git runs inside the peck only; the host hands bytes
+//! `pelican --help`. `peck live` and `peck allow` are handed to the engine
+//! (`live.zig`). Git runs inside the peck only; the host hands bytes
 //! over stdin/stdout and never lets a peck's files run on the host.
 const std = @import("std");
 const linux = std.os.linux;
@@ -276,12 +276,13 @@ fn runVerb(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         return remove(ctx, id);
     };
     if (std.mem.eql(u8, verb, "list")) return list(ctx, rest);
-    // `live` and `allow` are the engine's two-word routes.
+    if (std.mem.eql(u8, verb, "live")) return client_mod.term.live.cmdLive(ctx, rest);
+    if (std.mem.eql(u8, verb, "allow")) return client_mod.term.live.cmdAllow(ctx, rest);
     return usage(ctx);
 }
 
 fn usage(ctx: *Ctx) anyerror!u8 {
-    try ctx.err.writeAll("usage: pelican peck open|put|get|list|rm <id>\n");
+    try ctx.err.writeAll("usage: pelican peck open|put|get|list|rm|live|allow <id>\n");
     return exit.usage;
 }
 
@@ -892,7 +893,9 @@ test "peck: every verb needs a valid id; a bad one is refused before any call" {
     err.end = 0;
     try testing.expectEqual(exit.usage, try cmd(&ctx, &.{"open"}));
     err.end = 0;
-    try testing.expectEqual(exit.usage, try cmd(&ctx, &.{ "live", "web" }));
+    try testing.expectEqual(exit.usage, try cmd(&ctx, &.{"live"}));
+    err.end = 0;
+    try testing.expectEqual(exit.usage, try cmd(&ctx, &.{"allow"}));
     err.end = 0;
     try testing.expectEqual(exit.usage, try cmd(&ctx, &.{ "list", "--bogus" }));
 }

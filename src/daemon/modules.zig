@@ -3514,7 +3514,7 @@ pub const Modules = struct {
         v.session_list = sessionListVt;
         v.session_close = sessionCloseVt;
         v.proc_agent_live = procAgentLiveVt;
-        if (@hasDecl(net_mod, "allowPeck")) v.peck_allow = peckAllowVt;
+        v.peck_allow = peckAllowVt;
         v.gc = gcVt;
         v.limits = limitsVt;
         v.upload_fs = uploadFsVt;
@@ -3599,8 +3599,7 @@ pub const Modules = struct {
     }
 
     fn peckAllowVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, domain: []const u8) be.Outcome(void) {
-        if (@hasDecl(net_mod, "allowPeck")) return net_mod.allowPeck(me(p), a, instance_name, domain);
-        unreachable; // wired only when net.zig has it
+        return net_mod.allowPeck(me(p), a, instance_name, domain);
     }
 
     fn sessionOpenVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, spec: be.SessionOpen) be.Outcome(void) {
