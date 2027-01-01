@@ -214,7 +214,10 @@ out="$(P spawn p1 --image minimal -- /bin/sh -c 'cd /workspace 2>/dev/null; whil
 ws="$PELICAN_DATA_DIR/instances/p1/workspace"
 for _ in $(seq 50); do [[ -d "$ws" ]] && break; sleep 0.1; done
 cp "$HOG" "$ws/hog.tmp" && chmod 755 "$ws/hog.tmp" && mv "$ws/hog.tmp" "$ws/hog"
-[[ $is_root -eq 1 ]] && chown -R "$sb:" "$ws" 2>/dev/null
+# The workspace already belongs to the instance's host uid: sandbox_user, or
+# the instance's own uid where /etc/subuid has a pelican range. Give the
+# helper that owner; never chown the workspace away from the instance.
+[[ $is_root -eq 1 ]] && chown "$(stat -c %u:%g "$ws")" "$ws/hog"
 for _ in $(seq 150); do [[ -f "$ws/ready" ]] && break; sleep 0.1; done
 if [[ -f "$ws/ready" ]]; then ok "192 MiB process filled its memory"; else notok "process ready"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
 
@@ -289,6 +292,21 @@ if wait_state p1 parked 15; then
   sed -i '/^storage_max = /d' "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
 else notok "parked again for the owner test"; fi
 
+# ---- a parked program that dies is parked no more ----
+# Before the launches below: each commits up to 240 MiB of the 256 MiB pool,
+# and the governor rightly evicts the idle, parked p1 to admit them.
+if wait_state p1 parked 15; then
+  g="$(grp p1)"
+  while read -r pid; do kill -KILL "$pid" 2>/dev/null; done <"$g/cgroup.procs"
+  gone=0
+  for _ in $(seq 50); do
+    s="$(state_of p1)"
+    [[ $s != parked && "$(cgread p1 cgroup.freeze)" != 1 ]] && { gone=1; break; }
+    sleep 0.1
+  done
+  if [[ $gone -eq 1 ]] && grep -q 'park: p1: program gone' "$logf"; then ok "killed while parked: not parked, group thawed ($s)"; else notok "parked program killed (state=$s freeze=$(cgread p1 cgroup.freeze))"; diag "$(grep -E 'p1' "$logf" | tail -4)"; fi
+else notok "parked again for the exit test"; fi
+
 # ---- opt-out ----
 P spawn keep-1 --image minimal -- /bin/sh -c 'while :; do sleep 60; done' >/dev/null 2>&1
 sleep 4
@@ -329,19 +347,6 @@ if [[ $is_root -eq 1 ]]; then
 else
   skip "turn check runs as root (fake agent CLI must sit on a root-owned path)"
 fi
-
-# ---- a parked program that dies is parked no more ----
-if wait_state p1 parked 15; then
-  g="$(grp p1)"
-  while read -r pid; do kill -KILL "$pid" 2>/dev/null; done <"$g/cgroup.procs"
-  gone=0
-  for _ in $(seq 50); do
-    s="$(state_of p1)"
-    [[ $s != parked && "$(cgread p1 cgroup.freeze)" != 1 ]] && { gone=1; break; }
-    sleep 0.1
-  done
-  if [[ $gone -eq 1 ]] && grep -q 'park: p1: program gone' "$logf"; then ok "killed while parked: not parked, group thawed ($s)"; else notok "parked program killed (state=$s freeze=$(cgread p1 cgroup.freeze))"; diag "$(grep -E 'p1' "$logf" | tail -4)"; fi
-else notok "parked again for the exit test"; fi
 
 # ---- events in the journal / log ----
 # Governor decisions with their inputs (PSI, watermark): the evidence when a
