@@ -533,8 +533,8 @@ Per instance: `pelican spawn <n> --agent claude|codex --mcp NAME=SPEC
   configured. `hooks_file` must be a regular file (opened without following
   symlinks and non-blocking, so a FIFO is refused at once) owned by root or
   the daemon user, not group/other-writable, at most 16 KiB and a valid
-  hooks object: it is checked at daemon start and at every `config reload`,
-  and a bad one refuses the reload with the reason (old config kept).
+  hooks object: it is checked at daemon start, and a bad one stops the start
+  with the reason.
 - **Workspace configuration never applies.** The workspace is writable by
   the instance, so a turn could otherwise plant settings for the next one.
   Claude runs with `--setting-sources user --strict-mcp-config`: only the
@@ -868,151 +868,20 @@ auto_wake = true                # a turn or exec on a hibernated instance resume
   alias (used while `limits.turn_timeout` is left at "10m").
 - `pelican status --json` shows the ceilings under `limits`.
 
-### Monitoring: `pelican top` and metrics
-
-`pelican top` is a live view over the daemon socket, refreshed every second.
-It needs no curses: raw ANSI, so it works over plain ssh. Keys: `q` quit,
-`s` / `S` next / previous sort key (instance, owner, kind, state, mem, cpu,
-storage, tokens, last), `f` filter (`state=turn`, `owner=1000`,
-`kind=codex`, or just `turn`), `F` clear the filter, space refresh now.
-
-```text
-pelican top - up 3h12m, 1500 instances, restarts 0
-Mem: pool 3.1G/6.0G headroom 2.9G; host avail 3.3G/7.8G  Swap: 1.0G/8.0G
-PSI some avg10: cpu 12.0% mem 0.4% io 1.1%  Storage: 41G/60G
-Turns: live 19/19, queued 212 (wait p50 4.1s p95 38.0s), finished 18211
-Gateway: 31.5 req/s, 410K requests, tokens today 52M
-sort mem, filter none, 1500 shown   q quit  s sort  f filter
-INSTANCE                    OWNER KIND   STATE              MEM   CPU% STORAGE TOK/DAY  TOKENS  LAST
-review-0042                  1000 claude turn             182M   61.0     12M     41K    1.2M    0s
-```
-
-States: `running` (a program runs), `turn` (an agent turn runs now),
-`queued` (waiting for a turn slot or a spawn), `hibernated` (evicted: no
-RAM, session on disk), `evicted` (stopped by storage enforcement where there
-is no cgroup to freeze), `frozen-storage` (frozen over `instance.storage_max`
-or `host.storage`), `idle`, `failed` (the launch failed).
-CPU % is one CPU = 100, from two samples. LAST is the age of the last turn
-(or last activity).
-
-Without a TTY, or with `--once`, it prints one plain snapshot (two samples
-500 ms apart, for CPU % and req/s) and exits; `--json` prints the raw
-`metrics` answer (docs/PROTOCOL.md). Root and the daemon's user see every
-instance; any other socket user sees only their own rows (the header's
-host-wide numbers still count all, and say how many rows are hidden).
-
-Note that those host-wide numbers tell a non-admin socket user about other
-owners' activity in aggregate: instance counts by state, how many rows are
-hidden, turns finished and their results, queue depth and wait histogram,
-gateway token totals, pool memory and PSI. Set
-`[metrics] host_totals_for_owners = false` to hide them: non-admin callers
-of `pelican top` / `pelican metrics` then get only their own instances'
-counts and tokens (`top` says "Host totals hidden"), admins still get
-everything.
-
-`pelican metrics` prints Prometheus text (format 0.0.4). The daemon can also
-serve it, off by default:
-
-```toml
-[metrics]
-listen = "127.0.0.1:9464"   # "" = off; numeric host:port, IPv6 as "[::1]:9464"
-token_file = ""             # absolute path of a 0600 file holding a bearer token
-per_instance = false        # instance/owner labelled series (needs token_file over HTTP)
-host_totals_for_owners = true
-```
-
-`GET /metrics` (or `/`) answers; other paths 404, other methods 405, a
-malformed request (anything but exactly `METHOD SP PATH SP HTTP/1.0|1.1`
-with CRLF line ends) 400.
-
-Who can read what over HTTP: the endpoint cannot tell owners apart, so it
-never serves instance names, owners, states or per-instance usage unless
-`per_instance = true` AND `token_file` is set and the scraper sends
-`Authorization: Bearer <token>` (compared in constant time). `per_instance =
-true` with `listen` and no `token_file` is refused when the config is
-loaded. Without a token the endpoint serves host-wide totals only, to anyone
-who can connect: keep it on loopback (`pelican doctor` warns otherwise) and
-scrape through an ssh tunnel or a local agent. With `token_file` set every
-scrape needs the token (401 without). The token file must be a regular file
-owned by the daemon user, mode 0600 (no group/other bits), one line; if it
-is missing or unsafe the daemon logs why and leaves the endpoint off. Plain
-HTTP: off loopback the token travels in clear. Owners always see their own
-instances over the socket (`pelican metrics --per-instance`, `pelican top`).
+### Changing settings
 
 ```sh
-head -c 32 /dev/urandom | base64 >/etc/pelican/metrics.token
-chmod 600 /etc/pelican/metrics.token        # owned by the daemon user
-# prometheus.yml: authorization: { credentials_file: /etc/pelican/metrics.token }
-```
-
-Load: one collection (status, list, owners, /proc readings) serves every
-`metrics` request and scrape for 1 s, and the rendered scrape is cached as
-long; at most 20 scrapes per second are answered (then 429 with
-`Retry-After: 1`), at most 8 connections at once (an idle one is dropped to
-make room; 503 when all are busy), 2 s to send the request head and 5 s for
-the whole exchange. The `[metrics]` keys are read at daemon start (restart
-to change them). Families: `pelican_turns_total{kind,result}`
-(result `ok`, `failed`, `error`, `timeout`, `cancelled`),
-`pelican_turn_queue_wait_seconds` (histogram), `pelican_turns_live`,
-`pelican_turns_limit`, `pelican_turn_queue_depth`,
-`pelican_instances{state}`, `pelican_memory_bytes{kind}` (budget, used,
-host_total, host_available), `pelican_swap_bytes{kind}`,
-`pelican_pressure_some_avg10{resource}`, `pelican_storage_bytes{kind}` (used,
-limit), `pelican_gateway_tokens_total{kind}`,
-`pelican_gateway_requests_total{kind}`, `pelican_gateway_tokens_today`,
-`pelican_daemon_restarts_total`, `pelican_daemon_uptime_seconds`. With
-`per_instance = true` (or `pelican metrics --per-instance`):
-`pelican_instance_memory_bytes`, `pelican_instance_cpu_seconds_total`,
-`pelican_instance_storage_bytes`, `pelican_instance_tokens_total` and
-`pelican_instance_state`, each labelled `instance` and `owner` (one series
-per instance each: mind the cardinality at 1500 instances). Gateway token
-counters keep the totals of destroyed instances the daemon saw, so they only
-go up while it runs; `pelican_daemon_restarts_total` counts starts on this
-data dir (`<data dir>/daemon.starts`, a 0600 file owned by the daemon user,
-written atomically; a file that is not that, a symlink or not a number is
-reset to 1 with a warning in the log, never blocking the start).
-
-Cost: nothing extra runs per tick (list rows reuse the tick's own cgroup
-`cpu.stat` / `memory.current` sampling of running instances). A collection
-lists every instance once (the same work as `pelican list`), at most once a
-second however many clients ask. At
-1500 instances (bench test in `src/daemon/metrics.zig`, ReleaseFast, this
-4-CPU host) building the snapshot takes about 1.6 ms, encoding its 180 KB
-JSON about 9 ms, and the per-instance Prometheus text (580 KB) about 2 ms,
-on top of the `list` itself.
-
-### Changing settings on a running daemon
-
-```sh
-pelican config set host.cpu=2.5 host.pids_max=20000      # write + reload
+pelican config set host.cpu=2.5 host.pids_max=20000
 pelican config set host.memory=4GiB instance.memory_max=2GiB instance.memory_default=512MiB
-pelican config set --no-reload host.cpu=2                 # write only
-pelican config reload                                     # after editing the file by hand
+sudo systemctl restart pelican      # apply it (rootless: systemctl --user restart pelican)
 ```
 
 `config set` checks the whole resulting config before it writes anything, so
 keys that depend on each other (host.memory, instance.memory_max,
 instance.memory_default) can be changed together in any order. It writes the
-file atomically and then reloads the daemon. A reload prints
-`config reloaded` only when every changed setting is live. Otherwise it lists
-each setting that is not live and why: exit 1 when one failed, exit 3 when
-they are only pending (a memory shrink waiting for usage to drop, running
-instances on the old launch policy, a needed restart). `pelican status` and
-`pelican doctor` keep listing them until they really are live. `config set`
-reloads only when the daemon reads the file it wrote; otherwise it says which
-file the daemon reads and exits 1.
-
-| Setting | On reload |
-| --- | --- |
-| `host.cpu`, `host.pids_max`, `host.swap` | written at once to the tree's `cpu.max`, `pids.max`, `memory.swap.max` |
-| `host.memory`, `runtime.max_active_instances`, `[scheduler]` watermarks and preemption | the governor uses them from its next plan (a parent shrink waits until usage fits) |
-| `instance.pids_max`, `instance.swap_max` | written at once to every running instance, and used for new ones |
-| `instance.storage_max`, `instance.inodes_max`, `host.storage` | at once for every instance: project quota limits rewritten (a refused one fails the reload, exit code not_applied), RLIMIT_FSIZE of running processes updated, every instance re-judged on its next scan (see Storage quotas) |
-| `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they stop counting. An instance's size and weight (`instance.memory_default`/`memory_max`, `cpu_weight`) are those it was spawned with, also after a resume; each launch records what it ran with in `instances/<id>/launch-policy`, which a restarted daemon reads for the instances it re-adopts |
-| `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` network/privileged/egress_allow/egress_max_connections, `host.network_bandwidth` | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
-| `[hibernation]`, `[governor]` park_after and no_park | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
-| `[limits]` | the next request (read per request); requests in flight keep what they started with |
-| `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group`, `[metrics]` | need a daemon restart (the reload says so: pending, exit 3) |
+file atomically. The daemon reads it only when it starts, so restart it to
+apply a change, also one made by hand. `HUP` changes nothing: the daemon logs
+"Config changes need a daemon restart" and keeps running.
 
 ### cgroup delegation
 
@@ -1020,22 +889,13 @@ Host limits are written to the files of the daemon's cgroup tree, and the
 kernel shows `cpu.max` or `pids.max` there only when the parent cgroup enables
 that controller for its children. As root, Pelican never writes a cgroup it
 does not own (the parent of its tree, often `/sys/fs/cgroup` itself): when a
-controller is missing there, the reload names the setting (`host.cpu: cpu
-controller not enabled on <parent>, which Pelican does not own; enable it
-yourself`) and exits 1 on every reload until it is fixed. Enable it in every
-ancestor's `cgroup.subtree_control` (`echo +cpu > <parent>/cgroup.subtree_control`),
-then `pelican config reload`. Rootless, the delegated cgroup is Pelican's, so
-a reload enables a controller there when systemd delegated it; otherwise
-delegate it to the user manager (`systemctl edit user@<uid>.service`,
-`[Service]` `Delegate=cpu cpuset io memory pids`) and restart the user
-manager. Controllers the instances need (pids) are enabled in the tree's own
-base. A daemon with no cgroup tree at all (rootless without delegation)
-enforces no cgroup limit: `status` and `doctor` list them as not enforced, and
-a reload that changes one exits 1.
-
-A host `pids_max` must leave room for what already runs: a cap below the
-tasks in the tree plus 64 (the daemon's own `runtime/` group sits under it)
-is refused and not written.
+controller is missing there, enable it in every ancestor's
+`cgroup.subtree_control` (`echo +cpu > <parent>/cgroup.subtree_control`), then
+restart the daemon. Rootless, delegate it to the user manager
+(`systemctl edit user@<uid>.service`, `[Service]`
+`Delegate=cpu cpuset io memory pids`) and restart the user manager. A daemon
+with no cgroup tree at all (rootless without delegation) enforces no cgroup
+limit; see `degraded` in `pelican status`.
 
 ### Installer options
 
@@ -1085,10 +945,9 @@ another format, or state without a `FORMAT` file, refuses to start.
 **The daemon never rewrites your config file.** One deprecated spelling keeps
 working: `agents.turn_timeout` (now `limits.turn_timeout`). The daemon logs
 `... is deprecated, use limits.turn_timeout (still works)` at start. Edit the file
-by hand, then `pelican config reload`.
+by hand, then restart the daemon.
 
-**Some removed settings stop the daemon** (and fail a reload, which keeps the
-running config), because ignoring them would run instances less restricted
+**Some removed settings stop the daemon**, because ignoring them would run instances less restricted
 than you asked. The error names the key and what to do:
 
 - `isolation.backend`, unless it is `"namespaces"`
@@ -1350,9 +1209,8 @@ To recover (the refusal lists the ways that work for that instance):
   a file there (path relative to `$HOME`; `--home` takes only an empty
   write);
 - deleting under the data dir as root works too;
-- or raise `instance.storage_max` / `instance.inodes_max` and run `pelican
-  config reload`: the verdict follows the new limit at once (from the last
-  measurement), the rescan confirms it.
+- or raise `instance.storage_max` / `instance.inodes_max` and restart the
+  daemon.
 
 The next scan publishes `instance.storage_ok` and
 thaws the instance (also when its stop never completed, e.g. a turn that
@@ -1375,15 +1233,9 @@ the measured total reaches `host.storage`, `resume` once it passes it. At
 runtime, when the total passes `host.storage`, the instances that grew the
 most past what they used when admitted are stopped (as above) until the
 total is back under, with `host.storage_exceeded` / `host.storage_ok`
-(admins only). The journal and images are not counted; user checkpoints
-(`pelican checkpoint`, below) are counted with the instance they belong to,
-both when one is taken and by the runtime scan. After a
+(admins only). The journal and images are not counted. After a
 daemon restart usage is re-measured within a few ticks (unscanned instances
 first); until then they count 0.
-
-A reload applies new limits at once (project quota, RLIMIT_FSIZE of running
-processes, rescan). If the kernel refuses a project quota change, `config
-reload` fails with the instances that keep their old limit.
 
 To get hard quotas on a dedicated data disk: `mkfs.xfs /dev/sdX` (or
 `mkfs.ext4 -O quota,project`, which needs the kernel's `quota_v2` module),
@@ -1413,132 +1265,13 @@ sudo systemctl edit pelican
 default data dir (`/var/lib/pelican`, which also holds the install record);
 a custom `runtime.data_dir` is left alone and the uninstall says so.
 
-## Checkpoints, restore, fork
+## Upgrading data with checkpoints
 
-`pelican checkpoint <name> [<checkpoint>]` copies an instance's writable
-state into `<data dir>/instances/<name>/checkpoints/<checkpoint>/` (default
-names c1, c2, ...): the overlay `upper/`, the `workspace/`, and for an
-agent instance its home (`agent/`, with the Claude Code / Codex session
-files) plus `agent.json` (the session id).
-
-```sh
-pelican checkpoint helper before-refactor
-pelican turn helper "refactor the parser"
-pelican restore helper before-refactor     # files and session as they were
-pelican fork helper helper-b --from before-refactor
-pelican checkpoint list helper
-pelican checkpoint rm helper before-refactor
-pelican checkpoint create list c1           # explicit form: an instance named "list"
-```
-
-- A checkpoint is taken only between turns (`busy` while a turn runs). An
-  instance with a running program is frozen (`cgroup.freeze`) for the copy
-  only (measured before) and thawed after; the result and the daemon log
-  say how long (`frozen_ms`). One without an instance cgroup has to be
-  hibernated first.
-- Files are reflinked (FICLONE: btrfs, XFS with reflink) where the data
-  filesystem shares extents, else copied in the kernel (`copy_file_range`).
-  On ext4 a checkpoint costs the full size. Overlay whiteouts are kept;
-  only `user.*` and `trusted.overlay.*` xattrs are copied (never
-  `security.*` or ACLs); hard links become separate files; device nodes
-  and sockets are skipped (never opened). Credential files in the agent
-  home (`.codex/auth.json`, `.claude/.credentials.json`, `.git-credentials`,
-  `.netrc`, `.config/gh/hosts.yml`) are never copied. The copy runs on the daemon thread: a large workspace on a
-  filesystem without reflink holds the daemon while it copies.
-- Limits: the instance's live usage + its checkpoints + the new one must fit
-  `instance.storage_max`, all instances + all checkpoints must fit
-  `host.storage` (checked before and after the copy), one checkpoint holds
-  at most `instance.inodes_max` entries, and an instance keeps at most 32.
-  The storage scan counts checkpoints in the instance's usage. A checkpoint is
-  committed by renaming it into place after its `manifest.json` is fsynced,
-  so a crash leaves a whole checkpoint or a leftover the next checkpoint
-  removes.
-- `pelican restore <name> <checkpoint>` stops the instance (a running turn
-  is killed), copies the checkpoint into a stage beside the live trees,
-  swaps them in by rename and resumes it if it was running. A failed copy
-  changes nothing; a crash during the swap is finished at the next daemon
-  start. It needs free space for one more copy of the checkpoint while it
-  runs. Credential files of the live instance are kept. The next agent turn resumes the checkpointed session. Gateway
-  usage counters are not rolled back.
-- `pelican fork <name> <new> [--from <checkpoint>]` creates `<new>` (owned
-  by you) from a checkpoint or the current state, with the same image,
-  limits and agent config. As root on the full rung it runs as its own pool
-  uid, and the copied files are handed to it. It gets its own gateway token
-  and its own CLI session: its first turn forks the copied session (`claude
-  --resume <id> --fork-session`, `codex exec fork <id>`), so both instances
-  go on from the same history with different session ids. Setuid/setgid
-  bits are cleared on the copy, and no credential file is copied. Instances with a
-  program are not forked yet (checkpoint and restore work for them).
-- `pelican status <name>` shows `checkpoints: N (bytes)`; `pelican status`
-  the total. `destroy` removes an instance's checkpoints with it. Events:
-  `instance.checkpointed`, `instance.restored`, `instance.forked`.
-
-## Session transcript GC (`[gc]`, `pelican gc`)
-
-A long-running agent instance grows without bound: every session leaves its
-transcript in the agent home (`$HOME` of a turn, `<data dir>/instances/<name>/agent`).
-Claude Code keeps them at `.claude/projects/<cwd>/<session id>.jsonl`, Codex at
-`.codex/sessions/<Y>/<M>/<D>/rollout-<time>-<session id>.jsonl`, and the CLI
-resumes a session from exactly that file. The daemon deletes the ones nothing
-will resume. Per instance, in this order:
-
-1. the transcript of a **closed** session (`pelican session close` notes its
-   id) older than `closed_session_keep_days` (default 7);
-2. a transcript that belongs to **no live session** older than
-   `transcript_keep_days` (default 30);
-3. still above `transcript_max_bytes_per_instance` (default 256MiB, all
-   transcripts counted): the oldest non-live ones, until under it.
-
-```toml
-[gc]
-enabled = true                                   # the periodic run; `pelican gc` works either way
-transcript_keep_days = 30
-transcript_max_bytes_per_instance = "256MiB"     # 0 = no cap
-closed_session_keep_days = 7
-interval = "1h"                                  # at least 1s
-```
-
-All five are operator ceilings, read live (`pelican config reload`). What is
-never touched:
-
-- the transcript of a **live** session (the one `session ls` shows as its
-  harness session, which a resume needs), however old or big; a session
-  whose records cannot all be read makes the instance be skipped;
-- anything modified in the last 5 minutes;
-- the workspace, `sessions/*.json`, credentials, anything that is not a
-  plain `*.jsonl` transcript at the CLI's own path depth;
-- symlinks (never followed, never removed), files owned by another uid than
-  the instance's, files with more than one hard link;
-- an instance with a running turn (skipped; the next run takes it).
-
-Files are deleted whole. There is no compaction: a compressed transcript
-could not be resumed, so the choice is keep or delete. The walk goes by file
-descriptors (`openat` with `O_NOFOLLOW`, `statx` without following), and each
-removal re-checks the file (same size and mtime, still the instance's) just
-before it unlinks it.
-
-The governor tick runs a pass every `interval`, starting the first one
-shortly after the daemon starts, a few instances per tick under an entry
-budget (20000 directory entries a tick), so a host with thousands of
-instances never stalls a tick. A tree above 200000 entries is cut off: its
-age rules apply to what was read, its byte cap does not.
-
-On demand:
-
-```
-pelican gc                    # every instance you own (an admin: all)
-pelican gc helper --dry-run   # what would go, and how many bytes, deleting nothing
-pelican gc helper --json
-```
-
-It prints, per instance, the files removed (or that would be) with the rule
-that picked each, and the bytes freed. A non-owner gets `permission_denied`
-for someone else's instance. `pelican status` has a `gc:` line (when the last
-run was, by whom, files and bytes, and the total freed); `pelican metrics`
-has `pelican_gc_files_removed_total`, `pelican_gc_bytes_freed_total` and
-`pelican_gc_last_run_timestamp_seconds`. After a removal the instance's
-storage is measured again at the next scan, so `status <name>` and the
-storage quota follow within a tick or two.
+User checkpoints, `restore` and `fork` were removed. The daemon refuses to
+start on a data dir that still holds an `instances/<name>/checkpoints/` tree
+with anything in it, and does not touch it. With the previous Pelican version,
+start the daemon once (which finishes an interrupted restore) and remove every
+checkpoint (`pelican checkpoint rm`), then upgrade.
 
 ## Disk full
 

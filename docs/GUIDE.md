@@ -64,7 +64,7 @@ What a new version can refuse:
 |---|---|
 | `protocol version mismatch with the daemon` | `systemctl restart pelican` |
 | `expected format 4` (the service will not start) | The data in `/var/lib/pelican` is from another version. It is not converted. Get your work out with the old version (`pelican apply`), then move the folder away and start again. |
-| `config reload refused`, or the service will not start, naming a setting | That setting was removed. The message says which line and what to do. Edit `/etc/pelican/pelican.toml`. |
+| The service will not start, naming a setting | That setting was removed. The message says which line and what to do. Edit `/etc/pelican/pelican.toml`. |
 
 ## Removing everything
 
@@ -108,7 +108,7 @@ the message says.
 
 **`Claude Code was not found on the server`**
 On the server: install it (step 2), run `pelican setup` again, then
-`pelican config reload`. Then `pelican run`; the repo is already in the peck.
+`sudo systemctl restart pelican`. Then `pelican run`; the repo is already in the peck.
 
 **`nothing was sent from this repo to this server; run `pelican run` first`**
 `diff` and `apply` need a peck made by `run`, from the same folder.
