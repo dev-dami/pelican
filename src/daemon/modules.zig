@@ -2403,8 +2403,12 @@ pub const Modules = struct {
             // off). Checked before the state: an agent-only instance stays
             // `created` (no program ever ran), yet its turn's memory counts.
             const in_turn = meta.state != .evicted and meta.state != .destroyed and self.turns.map.contains(id);
+            // Resume marks an instance `active` though no program runs in it:
+            // like a fresh one it is governed only in a turn. As `idle` its
+            // memory.high fell to its usage, and an exec or a live Claude
+            // in it was throttled, then evicted.
             const st: governor.State = switch (meta.state) {
-                .active, .idle => .idle,
+                .active, .idle => if (in_turn or self.programRunning(id)) .idle else continue,
                 .awaiting => .awaiting,
                 .evicted => .evicted,
                 .created => if (in_turn) .running else continue,
@@ -7387,6 +7391,29 @@ pub fn fakeGroup(a: std.mem.Allocator, root: []const u8, leaf: []const u8, oom_k
 fn findInstance(snap: governor.Snapshot, id: []const u8) ?governor.Instance {
     for (snap.instances) |i| if (std.mem.eql(u8, i.id, id)) return i;
     return null;
+}
+
+test "pecks: a resumed instance without a program is governed only during a turn, like a fresh one" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    try std.testing.expect(b.spawn(a, .{ .name = "ag" }) == .ok);
+    try std.testing.expect(b.lifecycle(a, "ag", .hibernate) == .ok);
+    try std.testing.expect(b.lifecycle(a, "ag", .@"resume") == .ok);
+    try std.testing.expectEqual(instance.State.active, (try m.st.get("ag")).state);
+    // The namespace holder an exec or a live Claude runs under.
+    try m.adopted.put(m.gpa, "ag", null);
+    defer _ = m.adopted.remove("ag");
+    // Governed as idle, memory.high fell to its usage and heavy work was
+    // throttled and then killed.
+    try std.testing.expect(findInstance(try m.snapshot(a, null), "ag") == null);
+    try m.turns.map.put(m.gpa, "ag", @ptrFromInt(@alignOf(turn_mod.Turn)));
+    defer m.turns.map.clearAndFree(m.gpa);
+    const gi = findInstance(try m.snapshot(a, null), "ag") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(governor.State.running, gi.state);
 }
 
 test "i2: hibernate reports evicted only after the cgroup is removed; the old generation keeps its last oom_kill" {
