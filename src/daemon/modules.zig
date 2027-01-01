@@ -1804,7 +1804,7 @@ pub const Modules = struct {
             r.agent_output_tokens = am.usage_output_tokens;
             r.agent_day_tokens = session_mod.instDayTokens(self, a, r.name, turn_mod.utcDay());
             r.agent_max_tokens_per_day = self.cfg.agents.max_tokens_per_day;
-            if (am.refused) |why| r.warning = if (r.warning.len > 0) (std.fmt.allocPrint(a, "{s}; {s}", .{ r.warning, why }) catch why) else why;
+            if (turn_mod.oldPeck(self, a, r.name)) |why| r.warning = if (r.warning.len > 0) (std.fmt.allocPrint(a, "{s}; {s}", .{ r.warning, why }) catch why) else why;
         }
         return r;
     }
@@ -2834,16 +2834,19 @@ pub const Modules = struct {
         return turn_mod.start(me(p), a, caller, req);
     }
 
-    fn turnRefusal(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
+    fn turnRefusal(m: *Modules, a: std.mem.Allocator, name: []const u8, session: ?[]const u8) be.TurnCheck {
         const meta = m.st.get(name) catch |e| return .{ .err = switch (be.lookupError(void, a, name, e)) {
             .fail => |f| f,
             .ok => .{ .code = protocol.code.not_found, .message = "instance not found" },
         } };
         var out: be.TurnCheck = .{};
         const am = turn_mod.readMeta(m, a, name);
+        // The session the turn asks for may be refused while the peck's
+        // first one is fine.
+        const asked = if (session) |s| session_mod.read(m, a, name, s) else null;
         if (am == null)
             out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude", .{name}) catch "not an agent instance" }
-        else if (am.?.refused) |why| {
+        else if (am.?.refused orelse if (asked) |x| x.refused else null) |why| {
             out.err = .{ .code = protocol.code.invalid_state, .message = why };
             out.removed = true;
         } else if (!turn_mod.credsConfigured(m))
@@ -2856,9 +2859,9 @@ pub const Modules = struct {
         return out;
     }
 
-    fn turnCheckVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
+    fn turnCheckVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8, session: ?[]const u8) be.TurnCheck {
         if (me(p).brokenRefusal(a, name)) |e| return .{ .err = e };
-        var out = turnRefusal(me(p), a, name);
+        var out = turnRefusal(me(p), a, name, session);
         // A live Claude: no turn is started or left queued behind it.
         if (interactive.isLive(me(p), name))
             out.err = .{ .code = protocol.code.busy, .message = interactive.busy_msg };
@@ -5521,7 +5524,7 @@ test "jf2-chaos2: a completed spawn has no marker; an interrupted one is rolled 
     try std.testing.expect(std.mem.indexOf(u8, b.write(a, "ok1", "x", "y", .{}).fail.message, msg) != null);
     try std.testing.expect(std.mem.indexOf(u8, b.lifecycle(a, "ok1", .hibernate).fail.message, msg) != null);
     try std.testing.expect(std.mem.indexOf(u8, b.lifecycle(a, "ok1", .@"resume").fail.message, msg) != null);
-    try std.testing.expect(std.mem.indexOf(u8, b.turnCheck(a, "ok1").?.err.?.message, msg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, b.turnCheck(a, "ok1", null).?.err.?.message, msg) != null);
     try std.testing.expect(b.lifecycle(a, "ok1", .destroy) == .ok);
     try std.testing.expect(!m.broken.contains("ok1"));
 }

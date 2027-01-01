@@ -134,6 +134,26 @@ check "its record is unchanged" test "$(cat "$inst/sessions/default.json")" = "$
 check "rm removes it" eval 'P rm a >/dev/null || P destroy a >/dev/null'
 check "and stops the service" eval '! kill -0 "$pid" 2>/dev/null'
 
+# A turn for a removed named session, with a fine default one: refused before
+# the sleeping peck is woken. A clean daemon stop puts it to sleep (no hold).
+inst=$PELICAN_DATA_DIR/instances/n
+saved=$inst/procs/_resume.json
+check "spawn a peck with a service" eval 'P spawn n --agent claude --image minimal >/dev/null && P proc start n web --restart always -- sleep 600 >/dev/null'
+kill "$daemon"
+wait "$daemon" 2>/dev/null
+daemon=
+mkdir -p "$inst/sessions"
+printf '%s' '{"v":2,"session":"review","agent":"claude","hooks":"{}"}' >"$inst/sessions/review.json"
+start_daemon
+before=$(cat "$saved" 2>/dev/null)
+check "it is asleep with its service saved" eval 'has "$(state n)" evicted && [ -s "$saved" ]'
+r=$(P turn n --session review --wake hi)
+rc=$?
+check "a turn for the removed session is refused" eval '[ "$rc" != 0 ] && has "$r" "hooks, which were removed"'
+check "the peck is still asleep" has "$(state n)" evicted
+check "its saved service is unchanged and not started" eval \
+    '[ "$(cat "$saved" 2>/dev/null)" = "$before" ] && [ -z "$(cat "$cg/i-n/p-web/cgroup.procs" 2>/dev/null)" ]'
+
 if [ "$fails" != 0 ]; then
     echo "--- daemon log"
     tail -30 "$work/daemon.log"

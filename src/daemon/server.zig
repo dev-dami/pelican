@@ -1736,9 +1736,9 @@ pub const Server = struct {
                     break :blk t;
                 } else if (c.turn_timeout_ms != 0 and c.turn_timeout_ms != self.limits().turn_timeout_ms) @max(1, c.turn_timeout_ms / 1000) else null;
                 // An old peck is refused before auto-wake touches it.
-                if (self.backend.turnCheck(a, name)) |ck| if (ck.removed) return self.sendFail(c, req.id, ck.err.?);
-                if (!try self.wakeFor(c, a, req.id, name, protocol.getBool(p, "wake"))) return;
                 const session = protocol.getStr(p, "session");
+                if (self.backend.turnCheck(a, name, session)) |ck| if (ck.removed) return self.sendFail(c, req.id, ck.err.?);
+                if (!try self.wakeFor(c, a, req.id, name, protocol.getBool(p, "wake"))) return;
                 if (prompt.len == 0 or prompt.len > l.max_prompt_upload)
                     return self.sendError(c, req.id, protocol.code.bad_params, try std.fmt.allocPrint(a, "prompt must be 1 byte to {d} bytes (limits.max_prompt_upload)", .{l.max_prompt_upload}));
                 if (self.tryTurn(a, .{ .conn_id = if (detach) 0 else c.id, .req_id = req.id, .name = name, .prompt = prompt, .timeout_s = timeout_s, .session = session, .caller = .{ .uid = c.uid, .gid = c.gid } })) |f|
@@ -2496,7 +2496,7 @@ pub const Server = struct {
 
     /// Start one turn now. null = it runs; else why not.
     fn tryTurn(self: *Server, a: std.mem.Allocator, t: TurnStart) ?protocol.ErrorBody {
-        if (self.backend.turnCheck(a, t.name)) |ck| if (ck.err) |f| return f;
+        if (self.backend.turnCheck(a, t.name, t.session)) |ck| if (ck.err) |f| return f;
         switch (self.backend.turn(a, t.caller, .{ .name = t.name, .prompt = t.prompt, .timeout_s = t.timeout_s, .session = t.session })) {
             .fail => |f| return f,
             .ok => |th| {
