@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # jf2-turn: agent instances across daemon restarts, lost sessions, OOM and
 # full-disk messages, against a real daemon, the real claude CLI and the
 # local mock LLM (tests/e2e/a2_agent_mock.js). Root only (cgroup checks).
@@ -58,7 +60,7 @@ cleanup() {
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null; fi
 }
 trap cleanup EXIT
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # c3 isolation, real Linux behaviour. Builds the c3h harness from
 # src/isolation/testbin.zig and checks every rung:
 #   full (root): id, hostname, private / (no host files), pid 1, no network,
@@ -65,7 +67,7 @@ SB_CREATED=0
 cleanup() {
   for p in "$LPID" "$APID" "$BPID" "$WPID" "$A2PID" "$XPID"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
   if [[ $TU_CREATED == 1 && -n "$TU" ]]; then userdel "$TU" 2>/dev/null || true; fi
-  if [[ $SB_CREATED == 1 && -n "$SB" ]]; then pkill -KILL -u "$SB" 2>/dev/null || true; userdel "$SB" 2>/dev/null || true; fi
+  if [[ $SB_CREATED == 1 && -n "$SB" ]]; then kill_uid "$SB"; userdel "$SB" 2>/dev/null || true; fi
   if [[ $CG_CREATED == 1 && -d "$CG" ]]; then
     echo 1 >"$CG/cgroup.kill" 2>/dev/null || true
     for _ in $(seq 50); do rmdir "$CG" 2>/dev/null && break; sleep 0.1; done

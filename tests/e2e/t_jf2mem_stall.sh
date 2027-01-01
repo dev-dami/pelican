@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # jf2-mem (r181): a turn the POOL starves is reported, then failed, and its
 # reservation goes to the next queued turn. Real daemon, real codex CLI, the
 # local mock LLM (tests/e2e/a2_agent_mock.js), root only. Turn 1 runs on claude
@@ -64,7 +66,7 @@ cleanup() {
   [[ -n ${JF2_LOG_COPY:-} ]] && cp "$logf" "$JF2_LOG_COPY" 2>/dev/null
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null; fi
 }
 trap cleanup EXIT
 
@@ -180,9 +182,9 @@ check "turn 1's failure carries the stall reason" grep -aq 'out of memory headro
 diag "instance h1 memory.high during the stall: ${i1v:-?}"
 diag "$(grep -a 'stalled for\|reservation grown' "$logf" | head -3)"
 # Only hogs in this test's own cgroup count: another user's mmap hog on the
-# shared host must not fail it (a pgrep -f over the whole host did).
+# shared host must not fail it (a scan over the whole host did).
 pg=""
-for hp in $(pgrep -f 'mmap.mmap'); do
+for hp in $(mark_pids 'mmap.mmap'); do
   grep -q "pelican-test-jf2mem-stall-$$" "/proc/$hp/cgroup" 2>/dev/null && pg="$pg $hp"
 done
 check "no hog process left in $cg (${pg:-none})" test -z "$pg"

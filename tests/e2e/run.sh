@@ -3,6 +3,7 @@
 # A test passes when it exits 0. Uses $PELICAN, else zig-out/bin/pelican.
 # Usage: tests/e2e/run.sh [name-filter]
 set -u
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 PELICAN="${PELICAN:-$repo/zig-out/bin/pelican}"
@@ -22,7 +23,7 @@ if [[ $(id -u) -eq 0 && -z "${PELICAN_TEST_SANDBOX_USER:-}" ]]; then
   if ! id -u "$sb" >/dev/null 2>&1 && useradd --system --no-create-home --shell /usr/sbin/nologin "$sb"; then
     sb_created="$sb"
     export PELICAN_TEST_SANDBOX_USER="$sb"
-    trap 'pkill -KILL -u "$sb_created" 2>/dev/null; sleep 0.2; userdel "$sb_created" 2>/dev/null || echo "run.sh: could not delete user $sb_created" >&2' EXIT
+    trap 'kill_uid "$sb_created"; sleep 0.2; userdel "$sb_created" 2>/dev/null || echo "run.sh: could not delete user $sb_created" >&2' EXIT
   fi
 fi
 

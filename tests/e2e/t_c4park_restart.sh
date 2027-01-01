@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # c4-park: a daemon restarted in each gap of the park protocol (marker
 # fsynced -> freeze -> ... -> thaw -> unlink) finds the right state.
 #
@@ -52,7 +54,7 @@ cleanup() {
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_c4park_restart: could not delete $sb" >&2; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_c4park_restart: could not delete $sb" >&2; fi
 }
 trap cleanup EXIT
 useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd"; exit 1; }

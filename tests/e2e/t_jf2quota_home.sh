@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # jf2-quota: storage_max counts every instance-writable tree, the agent home
 # ($HOME of a turn) included, on the soft and the hard path; the soft write
 # watch bounds overshoot; an exec running when the instance freezes ends with
@@ -55,7 +57,7 @@ cleanup() {
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   [[ -n $loop_img ]] && rm -f "$loop_img"
   rm -rf "$work"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null; fi
 }
 trap cleanup EXIT
 

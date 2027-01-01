@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # a2-admit: turn admission against a real daemon, real claude/codex CLIs and
 # the local mock LLM (tests/e2e/a2_agent_mock.js holding each turn ~3 s).
 #
@@ -54,7 +56,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       while IFS= read -r d; do rmdir "$d" 2>/dev/null; done < <(find "$rl_cg" -depth -type d)
       [[ -d $rl_cg ]] && echo "t_a2admit: could not remove $rl_cg" >&2
     fi
-    if [[ $rl_created -eq 1 ]]; then pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2; userdel "$rl_user" 2>/dev/null; fi
+    if [[ $rl_created -eq 1 ]]; then kill_uid "$rl_user"; sleep 0.2; userdel "$rl_user" 2>/dev/null; fi
     rm -rf "$rl_work"
   }
   trap rl_cleanup EXIT
@@ -125,7 +127,7 @@ cleanup() {
   [[ -n ${A2A_LOG_COPY:-} ]] && cp "$logf" "$A2A_LOG_COPY" 2>/dev/null
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null; fi
 }
 trap cleanup EXIT
 

@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # f-net: full-rung network = "allow" is isolated: own net namespace, egress
 # only through the daemon's proxy (127.0.0.1:3128 inside the instance).
 #
@@ -62,12 +66,12 @@ cleanup() {
   stop_daemon
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
   [[ $hcg_ours -eq 1 ]] && kill_cgroup_tree "$hcg"
-  pkill -KILL -f "$mark" 2>/dev/null || true
+  kill_mark "$mark"
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
   if [[ $sb_created -eq 1 ]]; then
-    pkill -KILL -u "$sb" 2>/dev/null || true
+    kill_uid "$sb"
     sleep 0.2
     userdel "$sb" 2>/dev/null || echo "t_fnet: could not delete user $sb" >&2
   fi
@@ -249,8 +253,8 @@ for _ in $(seq 60); do rm -f "$ws6/loop.seen"; grep -q EXTOK "$ws6/loop" 2>/dev/
 [[ $got -eq 1 ]] && ok "re-adopt: the running program reaches the allowed target through the restored proxy" || { notok "re-adopt: proxy not working"; diag "$(cat "$ws6/loop" 2>&1)"; }
 grep -q 'restart: n5: pid [0-9]* runs in the host network namespace' "$logf" && ok "re-adopt: n5 (host netns) refused under network = allow" \
   || { notok "re-adopt: n5 not refused"; diag "$(grep -i 'n5' "$logf" | tail -n 5)"; }
-for _ in $(seq 30); do pgrep -f -- "$mark-n5" >/dev/null || break; sleep 0.1; done
-pgrep -f -- "$mark-n5" >/dev/null && notok "n5 still running in the host netns" || ok "n5 stopped (comes back isolated on resume)"
+for _ in $(seq 30); do mark_running "$mark-n5" || break; sleep 0.1; done
+mark_running "$mark-n5" && notok "n5 still running in the host netns" || ok "n5 stopped (comes back isolated on resume)"
 th_a="$(nthr)"
 P destroy n6 >/dev/null 2>&1
 P destroy n5 >/dev/null 2>&1
