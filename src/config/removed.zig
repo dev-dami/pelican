@@ -63,6 +63,7 @@ const Param = struct { method: protocol.Method, key: []const u8, advice: []const
 
 const request_params = [_]Param{
     .{ .method = .spawn, .key = "profile", .advice = "profiles were removed; leave it out and pass memory_max, cpu_weight and network instead" },
+    .{ .method = .spawn, .key = "project", .advice = "credential projects were removed and this Pelican serves Claude only; leave it out" },
     .{ .method = .spawn, .key = "lifecycle", .advice = "lifecycle policies were removed; leave it out" },
     .{ .method = .spawn, .key = "mcp", .advice = "your own MCP servers were removed; leave it out" },
     .{ .method = .spawn, .key = "hooks", .advice = "your own hooks were removed; leave it out" },

@@ -18,7 +18,6 @@ const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
 const removed = @import("removed.zig");
 const egress_gateway = @import("../egress/gateway.zig");
-const egress_secrets = @import("../egress/secrets.zig");
 
 const KiB: u64 = 1024;
 const MiB: u64 = 1024 * KiB;
@@ -212,94 +211,8 @@ pub const Config = struct {
     security: Security = .{},
     agents: Agents = .{},
     limits: Limits = .{},
-    /// dx-secrets: `[providers.<name>]` tables, in file order.
-    providers: []const ProviderCfg = &.{},
-    /// dx-secrets: `[secrets.<name>]` tables, in file order.
-    secrets: []const SecretCfg = &.{},
     /// dx-net: network policies, port forwarding, operator caps (net.zig).
     net: net.Net = .{},
-    /// dx-secrets: `[projects.<name>]` tables (who may spawn into a project).
-    projects: []const ProjectCfg = &.{},
-};
-
-/// One `[projects.<name>]` table (dx-secrets r1): the operator-declared
-/// owners who may `spawn --project <name>`. The project is recorded in the
-/// instance's launch record and `project:<name>` grants match only that
-/// recorded field (never a name prefix).
-pub const ProjectCfg = struct {
-    name: []const u8,
-    /// uids ("1000") or user names ("alice", looked up in /etc/passwd).
-    owners: []const []const u8 = &.{},
-};
-
-/// One `[providers.<name>]` table (card dx-secrets, ADR 0002 §8): an API
-/// the credential gateway serves at `/p/<name>/`. Checked by
-/// `providerProblem`; egress/secrets.zig applies the preset and builds the
-/// gateway route at turn time.
-pub const ProviderCfg = struct {
-    name: []const u8,
-    /// openrouter | gemini | glm | local | "" (defaults for the keys below).
-    preset: []const u8 = "",
-    upstream: []const u8 = "",
-    /// bearer | x-api-key | header:<Name> | query:<param> | none.
-    auth: []const u8 = "",
-    /// The `[secrets.<name>]` holding the key (kind = "api-key").
-    secret: []const u8 = "",
-    /// anthropic | openai | openai-chat | any.
-    calls: []const u8 = "",
-    /// More calls: "METHOD /path" after the upstream root, exact.
-    extra_calls: []const []const u8 = &.{},
-    /// Token usage dialect: tokens (input/output or prompt/completion
-    /// tokens in the response) | none.
-    usage: []const u8 = "",
-    /// The request's top-level output-limit field ("" = the preset's;
-    /// "none" = no cap the gateway may rewrite).
-    output_field: []const u8 = "",
-    /// Insert the output field under a budget when the body has none (the
-    /// provider's default is the model's maximum). "" = the preset's.
-    output_insert: []const u8 = "",
-    /// Allowed top-level "model" values (empty = any).
-    models: []const []const u8 = &.{},
-    /// Non-secret request headers, "Name: value".
-    headers: []const []const u8 = &.{},
-    /// Who may use it: * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only).
-    grant: []const []const u8 = &.{"*"},
-    budget_tokens_per_day: u64 = 0,
-    budget_requests_per_day: u64 = 0,
-    project_tokens_per_day: u64 = 0,
-    project_requests_per_day: u64 = 0,
-    instance_tokens_per_day: u64 = 0,
-    instance_requests_per_day: u64 = 0,
-    /// https upstreams: allow one that resolves to a loopback, private or
-    /// link-local address (operator config; refused by default).
-    allow_private: bool = false,
-};
-
-/// One `[secrets.<name>]` table (card dx-secrets): a value the daemon reads
-/// from a file or its own environment and never places inside an instance
-/// (the gateway injects it).
-pub const SecretCfg = struct {
-    name: []const u8,
-    /// api-key (a provider's key) | git-token (git over HTTPS) | header (an API host).
-    kind: []const u8 = "api-key",
-    /// 0600, owned by the daemon user, one line (the v0.2 key file rules).
-    file: []const u8 = "",
-    /// A variable of the daemon's own environment.
-    from_env: []const u8 = "",
-    /// git-token / header: `host[:port]` the secret is sent to.
-    hosts: []const []const u8 = &.{},
-    /// git-token / header: https, or http to a loopback host with
-    /// agents.gateway.allow_http_loopback (tests).
-    scheme: []const u8 = "https",
-    /// header kind: bearer | x-api-key | header:<Name> (default bearer).
-    auth: []const u8 = "",
-    /// git-token: the Basic auth user name.
-    user: []const u8 = "x-access-token",
-    /// git-token / header over https: allow a host resolving to a
-    /// loopback, private or link-local address (refused by default).
-    allow_private: bool = false,
-    /// Who may use it (required): * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only).
-    grant: []const []const u8 = &.{},
 };
 
 /// UntrustedConfig: as root, the config file or a directory on its path is
@@ -505,7 +418,7 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     const sec = key[0..dot];
     const rest = key[dot + 1 ..];
     inline for (std.meta.fields(Config)) |sf| {
-        if (comptime std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "net")) continue;
         if (std.mem.eql(u8, sec, sf.name)) {
             inline for (std.meta.fields(sf.type)) |ff| {
                 if (std.mem.eql(u8, rest, comptime keyName(ff.name))) {
@@ -570,37 +483,6 @@ pub fn parseDiag(arena: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
     return cfg;
 }
 
-/// `<sec>.<name>.<key>` / `[<sec>.<name>]` for providers and secrets.
-const NamedKey = struct { name: []const u8, field: []const u8 };
-fn namedKey(comptime sec: []const u8, path: []const u8) ?NamedKey {
-    if (!std.mem.startsWith(u8, path, sec ++ ".")) return null;
-    const rest = path[sec.len + 1 ..];
-    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
-    if (d == 0 or std.mem.indexOfScalar(u8, rest[d + 1 ..], '.') != null) return null;
-    return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
-}
-fn namedTable(comptime sec: []const u8, path: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, path, sec ++ ".")) return null;
-    const n = path[sec.len + 1 ..];
-    if (n.len == 0 or std.mem.indexOfScalar(u8, n, '.') != null) return null;
-    return n;
-}
-fn namedField(comptime T: type, item: *T, field: []const u8, v: toml.Value, want: *[]const u8) FieldErr!bool {
-    inline for (std.meta.fields(T)) |ff| {
-        if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-        if (std.mem.eql(u8, field, ff.name)) {
-            want.* = what(ff.type, .plain);
-            @field(item.*, ff.name) = try fromToml(ff.type, .plain, v);
-            return true;
-        }
-    }
-    return false;
-}
-fn namedIndex(comptime T: type, items: []const T, name: []const u8) ?usize {
-    for (items, 0..) |it, i| if (std.mem.eql(u8, it.name, name)) return i;
-    return null;
-}
-
 fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     var cfg: Config = .{};
     var warnings: std.ArrayList([]const u8) = .empty;
@@ -612,23 +494,6 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
 
     // `[agents.claude] command` is `agents.claude` in table form.
     var claude_command: []const u8 = "";
-    // dx-secrets: [providers.<name>] and [secrets.<name>].
-    var provs: std.ArrayList(ProviderCfg) = .empty;
-    var secs: std.ArrayList(SecretCfg) = .empty;
-    var projs: std.ArrayList(ProjectCfg) = .empty;
-    for (doc.tables) |tb| {
-        if (namedTable("projects", tb.path)) |n| if (namedIndex(ProjectCfg, projs.items, n) == null) try projs.append(arena, .{ .name = n });
-        if (namedTable("providers", tb.path)) |n| if (namedIndex(ProviderCfg, provs.items, n) == null) try provs.append(arena, .{ .name = n });
-        if (namedTable("secrets", tb.path)) |n| if (namedIndex(SecretCfg, secs.items, n) == null) try secs.append(arena, .{ .name = n });
-    }
-    for (doc.entries) |e| {
-        if (namedKey("providers", e.path)) |k| if (namedIndex(ProviderCfg, provs.items, k.name) == null) try provs.append(arena, .{ .name = k.name });
-        if (namedKey("secrets", e.path)) |k| if (namedIndex(SecretCfg, secs.items, k.name) == null) try secs.append(arena, .{ .name = k.name });
-        if (namedKey("projects", e.path)) |k| if (namedIndex(ProjectCfg, projs.items, k.name) == null) try projs.append(arena, .{ .name = k.name });
-    }
-    cfg.providers = provs.items;
-    cfg.secrets = secs.items;
-    cfg.projects = projs.items;
     // dx-net: [networks.<name>] and [instance.network] tables.
     try net.collect(arena, &cfg.net, doc);
     for (doc.entries) |e| {
@@ -654,25 +519,6 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
                 return error.InvalidConfig;
             }
             claude_command = e.value.string;
-            continue;
-        }
-        const named: ?FieldErr!bool = if (namedKey("providers", e.path)) |k|
-            namedField(ProviderCfg, &provs.items[namedIndex(ProviderCfg, provs.items, k.name).?], k.field, e.value, &want)
-        else if (namedKey("secrets", e.path)) |k|
-            namedField(SecretCfg, &secs.items[namedIndex(SecretCfg, secs.items, k.name).?], k.field, e.value, &want)
-        else if (namedKey("projects", e.path)) |k|
-            namedField(ProjectCfg, &projs.items[namedIndex(ProjectCfg, projs.items, k.name).?], k.field, e.value, &want)
-        else
-            null;
-        if (named) |res| {
-            const hit = res catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Bad => {
-                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
-                    return error.InvalidConfig;
-                },
-            };
-            if (!hit) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
             continue;
         }
         const res = withField(&cfg, e.path, assign);
@@ -788,7 +634,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
             return P.mk(arena, "limits.max_turn_timeout", "need 0 < limits.turn_timeout <= limits.max_turn_timeout", .{});
         if (l.proc_ring < 4 * KiB or l.proc_ring > 16 * MiB) return P.mk(arena, "limits.proc_ring", "limits.proc_ring must be 4KiB..16MiB", .{});
     }
-    if (try egress_secrets.problem(arena, c)) |p| return .{ .key = p.key, .msg = p.msg };
     if (c.security.egress_max_connections == 0 or c.security.egress_max_connections > 65536)
         return P.mk(arena, "security.egress_max_connections", "security.egress_max_connections must be in 1..65536, got {d}", .{c.security.egress_max_connections});
     var bad: []const u8 = "";
@@ -1038,7 +883,7 @@ pub fn setKeyDiag(arena: std.mem.Allocator, cfg: *Config, key: []const u8, value
 /// The effective config as a TOML document.
 pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
     inline for (std.meta.fields(Config), 0..) |sf, si| {
-        if (comptime std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "net")) continue;
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
@@ -1052,27 +897,7 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
             }
         }
     }
-    inline for (.{ .{ "providers", ProviderCfg }, .{ "secrets", SecretCfg }, .{ "projects", ProjectCfg } }) |sp| {
-        for (@field(cfg, sp[0])) |item| {
-            try w.writeAll("\n[" ++ sp[0] ++ ".");
-            try writeKeySeg(w, item.name);
-            try w.writeAll("]\n");
-            inline for (std.meta.fields(sp[1])) |ff| {
-                if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-                try w.print("{s} = ", .{ff.name});
-                try writeValue(w, ff.type, .plain, @field(item, ff.name), true);
-                try w.writeByte('\n');
-            }
-        }
-    }
     try net.writeToml(&cfg.net, w);
-}
-
-fn writeKeySeg(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-    for (s) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return writeString(w, s);
-    }
-    try w.writeAll(s);
 }
 
 // ------------------------------------------------------------ diff
@@ -1087,11 +912,8 @@ pub const Changes = struct {
     agents: bool = false,
     /// Live: read per request (server.zig).
     limits: bool = false,
-    providers: bool = false,
-    secrets: bool = false,
     /// dx-net: applies at each instance's next launch.
     net: bool = false,
-    projects: bool = false,
 
     pub fn any(c: Changes) bool {
         inline for (std.meta.fields(Changes)) |f| if (@field(c, f.name)) return true;
@@ -1245,31 +1067,6 @@ pub const default_template =
     \\proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
     \\max_durable_procs = 32     # durable processes (exec --detach) per instance
     \\auto_wake = false          # true: a turn or exec on a hibernated instance resumes it first
-    \\
-    \\# Providers and secrets (the credential gateway; values never enter an instance).
-    \\# [secrets.or-key]
-    \\# file = "/etc/pelican/secrets/openrouter"   # 0600, owned by the daemon user; or from_env = "VAR"
-    \\# grant = ["*"]              # * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only)
-    \\# [providers.openrouter]
-    \\# preset = "openrouter"      # openrouter | gemini | glm | local (defaults below)
-    \\# secret = "or-key"
-    \\# upstream = ""              # preset's; local: http://<IP>:<port>/v1 (an IP you write down)
-    \\# auth = ""                  # bearer | x-api-key | header:<Name> | query:<param> | none
-    \\# calls = ""                 # anthropic | openai | openai-chat | any; extra_calls = ["POST /x"]
-    \\# output_field = ""          # the body's output cap ("none" = none); output_insert = "true"
-    \\# models = []                # allowed "model" values (empty = any)
-    \\# headers = []               # non-secret extra headers, "Name: value"
-    \\# grant = ["*"]
-    \\# budget_tokens_per_day = 0  # provider-wide; also budget_requests_per_day,
-    \\#                            # project_/instance_tokens_per_day, project_/instance_requests_per_day
-    \\# allow_private = false      # https upstream on a loopback/private address
-    \\# [projects.web]             # `spawn --project web`: listed owners only; project:web grants match it
-    \\# owners = ["1000", "alice"] # uids or user names
-    \\# [secrets.github]           # git over HTTPS: the instance's git is rewritten to the gateway
-    \\# kind = "git-token"         # api-key (default) | git-token | header
-    \\# file = "/etc/pelican/secrets/github"
-    \\# hosts = ["github.com"]
-    \\# grant = ["project:web"]
     \\
     \\# Networks (dx-net). Named policies for `spawn --network <name>`;
     \\# [instance.network] (same keys) replaces [security] network /

@@ -437,11 +437,11 @@ test "setText: [host.future] alone makes host implicit; set host.cpu adds a [hos
 test "inline tables load through the schema; set edits in place, never adds inside" {
     var f = Fx.init();
     defer f.deinit();
-    const text = "host = { cpu = 2, memory = \"8GiB\" }\nproviders = { fix = { upstream = \"https://x.example\", auth = \"none\" } }\n";
+    const text = "host = { cpu = 2, memory = \"8GiB\" }\nruntime = { data_dir = \"/srv/x\" }\n";
     const cfg = try f.ok(text);
     try t.expectEqual(@as(f64, 2.0), cfg.host.cpu);
     try t.expectEqual(8 * GiB, cfg.host.memory);
-    try t.expectEqualStrings("https://x.example", cfg.providers[0].upstream);
+    try t.expectEqualStrings("/srv/x", cfg.runtime.data_dir);
     const out = try c.setText(f.a(), text, "host.cpu", "3", &f.d);
     try t.expect(std.mem.startsWith(u8, out, "host = { cpu = 3.0, memory"));
     try t.expectError(error.InvalidConfig, c.setText(f.a(), text, "host.swap", "1GiB", &f.d));

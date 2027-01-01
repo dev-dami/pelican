@@ -107,9 +107,8 @@ pub const InstanceRow = struct {
     anchor: bool = false,
     /// A peck (net.isPeck).
     peck: bool = false,
-    /// dx-secrets: its unique id (instance: grants) and recorded project.
+    /// Its unique id.
     iid: []const u8 = "",
-    project: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -128,9 +127,6 @@ pub const SpawnSpec = struct {
     /// dx-net: `[networks.<name>]` for this instance; null = the default
     /// policy.
     network: ?[]const u8 = null,
-    /// dx-secrets: `[projects.<name>]` to join (only a listed owner may);
-    /// recorded in the launch record, matched by `project:` grants.
-    project: ?[]const u8 = null,
 };
 
 /// What `spawn --agent` records for an instance (card a2-turn).

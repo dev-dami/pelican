@@ -1289,7 +1289,6 @@ pub const Server = struct {
                     .cpu_weight = if (cw) |w| @intCast(w) else null,
                     .argv = argv,
                     .network = protocol.getStr(p, "network"),
-                    .project = protocol.getStr(p, "project"),
                     .caller = .{ .uid = c.uid, .gid = c.gid },
                     .agent = if (protocol.getStr(p, "agent")) |k| .{
                         .kind = k,
@@ -3348,7 +3347,6 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     }
     try o.boolean(a, "has_program", r.has_program);
     if (r.iid.len > 0) try o.str(a, "instance_id", r.iid);
-    if (r.project.len > 0) try o.str(a, "project", r.project);
     if (r.park.len > 0) {
         try o.str(a, "park", r.park);
         try o.int(a, "swap_bytes", r.swap_bytes);
