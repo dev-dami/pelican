@@ -1573,6 +1573,16 @@ pub const Turn = struct {
         return t.pushAs(a, out, "result", o, true);
     }
 
+    /// Publish the CLI's failed result that `map` held back, if any.
+    fn pushHeld(t: *Turn, a: std.mem.Allocator, out: *std.ArrayList(be.Event)) error{OutOfMemory}!void {
+        const r = t.result orelse return;
+        if (t.result_pushed) return;
+        var o = protocol.Obj.init(a);
+        try o.boolean(a, "ok", r.ok);
+        try o.str(a, "message", try a.dupe(u8, r.message));
+        try t.pushResult(a, out, o);
+    }
+
     fn pushAs(t: *Turn, a: std.mem.Allocator, out: *std.ArrayList(be.Event), what: []const u8, o: protocol.Obj, durable: bool) error{OutOfMemory}!void {
         var obj = o;
         try obj.str(a, "instance", try a.dupe(u8, t.name));
@@ -1673,8 +1683,10 @@ pub const Turn = struct {
                 try o.boolean(a, "ok", r.ok);
                 try o.str(a, "message", try t.cut(a, r.message));
                 // One journaled result per turn: a second CLI result is
-                // an ordinary event.
-                if (t.result_pushed) try t.push(a, out, "result", o) else try t.pushResult(a, out, o);
+                // an ordinary event. A resumed session's failure waits for
+                // the end: if the session was lost, the turn is retried and
+                // the retry's result is the one.
+                if (t.result_pushed) try t.push(a, out, "result", o) else if (r.ok or t.meta.session == null) try t.pushResult(a, out, o);
             },
             .notice => |s| {
                 try o.str(a, "message", try t.cut(a, s));
@@ -1743,7 +1755,9 @@ pub const Turn = struct {
         } else null;
         const fail = struct {
             fn f(tt: *Turn, aa: std.mem.Allocator, o: *std.ArrayList(be.Event), code: []const u8, msg: []const u8) be.TurnFinish {
-                // Every turn ends with one journaled result.
+                // Every turn ends with one journaled result: the CLI's
+                // own, if it printed one.
+                tt.pushHeld(aa, o) catch {};
                 if (!tt.result_pushed) {
                     var ro = protocol.Obj.init(aa);
                     ro.boolean(aa, "ok", false) catch {};
@@ -1840,7 +1854,7 @@ pub const Turn = struct {
         }
         // The stored session is gone on the CLI's side (it says so): clear
         // it and have the server retry once with a fresh session.
-        const lost = t.meta.session != null and !(t.result != null and t.result.?.ok) and
+        const lost = t.meta.session != null and !t.result_pushed and
             (lostSession(t.tail[0..t.tail_len]) or (if (t.result) |rr| lostSession(rr.message) else false));
         if (lost and !end.cancelled and !end.timed_out) {
             var cm = t.meta;
@@ -1864,6 +1878,8 @@ pub const Turn = struct {
             // turn's. `result` answers only if the retry cannot be queued.
             return .{ .events = out.items, .retry = true, .result = .{ .fail = .{ .code = protocol.code.turn_failed, .message = std.fmt.allocPrint(a, "{s} has no record of the stored session {s}; it was cleared but the retry could not be queued; send the turn again", .{ t.agent, sid }) catch "stored session lost" } } };
         }
+        // Not retried, so a held failure is the turn's result.
+        t.pushHeld(a, &out) catch {};
         const new_session = if (t.session()) |s| resumable and (t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s)) else false;
         const counted = if (gu) |u| u.requests > 0 else false;
         var meta = t.meta;
@@ -2184,4 +2200,63 @@ test "redact" {
     try std.testing.expectEqualStrings("key=[REDACTED] again [REDACTED]", redact(a, "key=sk-secret-1 again sk-secret-1", "sk-secret-1"));
     try std.testing.expectEqualStrings("nothing", redact(a, "nothing", "sk-secret-1"));
     try std.testing.expectEqualStrings("abc", redact(a, "abc", ""));
+}
+
+test "pecks turns: a lost session's first try publishes no agent.result; every other end publishes one" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+    const name = "peck-lost1";
+    try std.testing.expect(m.backend().spawn(a, .{ .name = name }) == .ok);
+    const created = (try m.st.get(name)).created_ms;
+
+    const gone = "No conversation found with session ID: abc";
+    const failed = struct {
+        fn f(aa: std.mem.Allocator, msg: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(aa, "{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"{s}\"]}}\n", .{msg});
+        }
+    }.f;
+    const success = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}\n";
+    const Case = struct {
+        resumed: bool = true,
+        stdout: []const u8,
+        stderr: []const u8 = "",
+        end: be.TurnEnd = .{ .exited = true, .exit_code = 1 },
+        retry: bool = false,
+        results: usize = 1,
+        message: []const u8 = "",
+    };
+    for ([_]Case{
+        .{ .stdout = try failed(a, gone), .retry = true, .results = 0 },
+        .{ .stdout = try failed(a, "error_during_execution"), .stderr = gone, .retry = true, .results = 0 },
+        .{ .stdout = try failed(a, "API Error: 500"), .message = "API Error: 500" },
+        .{ .stdout = try failed(a, gone), .end = .{ .cancelled = true }, .message = gone },
+        .{ .stdout = try failed(a, "API Error: 500"), .end = .{ .timed_out = true }, .message = "API Error: 500" },
+        .{ .resumed = false, .stdout = try failed(a, gone), .message = gone },
+        .{ .stdout = success, .end = .{ .exited = true, .exit_code = 0 }, .message = "done" },
+    }) |case| {
+        const meta: Meta = .{ .kind = agent_name, .session = if (case.resumed) "abc" else null };
+        try session_mod.write(m, a, name, "default", meta);
+        // Any fd will do for the leader's: the kill on it fails harmlessly.
+        const t = try Turn.create(m, name, "default", meta, "", null, null, created, m.data_fd, -1, -1);
+        var results: usize = 0;
+        var message: []const u8 = "";
+        const count = struct {
+            fn f(evs: []const be.Event, n: *usize, msg: *[]const u8) void {
+                for (evs) |ev| if (std.mem.endsWith(u8, ev.topic, ".agent.result")) {
+                    n.* += 1;
+                    msg.* = protocol.getStr(ev.payload.?, "message") orelse "";
+                };
+            }
+        }.f;
+        count(Turn.onStdout(t, a, case.stdout), &results, &message);
+        if (case.stderr.len > 0) Turn.onStderr(t, case.stderr);
+        const fin = Turn.onFinish(t, a, case.end);
+        count(fin.events, &results, &message);
+        try std.testing.expectEqual(case.retry, fin.retry);
+        try std.testing.expectEqual(case.results, results);
+        try std.testing.expectEqualStrings(case.message, message);
+    }
 }

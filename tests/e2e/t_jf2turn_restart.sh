@@ -240,6 +240,42 @@ check "a turn with a lost stored session heals and works" test $rc -eq 0 || diag
 check "... with a notice saying the session could not be resumed" grep -q 'cannot be resumed' <<<"$out"
 check "... and a fresh session is stored" test -n "$(meta_session d3)" -a "$(meta_session d3)" != "$bogus"
 
+# --- a lost session the CLI itself reports: one agent.result per turn --------------
+# The session file is there (so the turn resumes it) but holds nothing claude
+# can resume: claude prints a failed result, and the turn is retried.
+lose_session() {
+  local mf sk=session lost="11111111-dead-beef-0000-000000000000" f
+  mf="$(meta_file d3)"; [[ $mf == */sessions/default.json ]] && sk=harness_session
+  f="$(ls "$PELICAN_DATA_DIR"/instances/d3/agent/.claude/projects/*/*.jsonl | head -1)"
+  : >"${f%/*}/$lost.jsonl"; chown --reference="$f" "${f%/*}/$lost.jsonl"
+  sed -i "s/\"$sk\":\"[^\"]*\"/\"$sk\":\"$lost\"/" "$mf"
+}
+results() { grep -c '"topic":"d3.agent.result"' "$1"; }
+# The refusal of the retry: the API key goes away while the first try runs.
+hide_key_when_running() {
+  for _ in $(seq 200); do [[ -n $(inst_procs d3) ]] && break; sleep 0.02; done
+  mv "$work/etc/claude.key" "$work/etc/claude.key.away"
+}
+journaled() { sleep 5; kill "$aw" 2>/dev/null; wait "$aw" 2>/dev/null; results "$work/d3.ev"; }
+follow() { "$PELICAN" await d3.agent.result --count 0 --timeout 60s --json >"$work/d3.ev" 2>&1 & aw=$!; sleep 0.5; }
+for mode in attached detached; do
+  for retry in works refused; do
+    lose_session; follow
+    if [[ $mode == detached ]]; then P turn d3 "lost-$mode-$retry-$$" --detach >/dev/null 2>&1
+    else P turn d3 "lost-$mode-$retry-$$" --json >"$work/d3.out" 2>&1 & bg=$!; fi
+    [[ $retry == refused ]] && hide_key_when_running
+    [[ $mode == attached ]] && wait "$bg"
+    got="$(journaled)"
+    [[ $retry == refused ]] && mv "$work/etc/claude.key.away" "$work/etc/claude.key"
+    check "lost session, $mode, retry $retry: one agent.result" test "$got" = 1 || diag "got=$got $(cat "$work/d3.ev" | head -c 1500)"
+    if [[ $retry == refused ]]; then
+      check "... and it says the retry was refused" grep -q 'retry with a fresh one was refused' "$work/d3.ev"
+    else
+      check "... and it is the retry's success" grep -q '"ok":true' "$work/d3.ev"
+    fi
+  done
+done
+
 # --- evicted by the daemon vs hibernated by the user ------------------------------
 P hibernate d2 >/dev/null 2>&1
 out="$(P turn d2 "user-hib-$$" 2>&1)"
