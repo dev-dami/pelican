@@ -1389,6 +1389,13 @@ test "a network record that cannot be used means deny, never the operator defaul
     forget(m, "w");
     try std.testing.expectEqual(.deny, policyOf(m, "w").mode);
     try cwd.deleteDir(std.testing.io, path);
+    // It cannot even be opened: a symlink, here to a record that reads well.
+    const other = try std.fs.path.join(a, &.{ m.paths.data_dir, "instances", "w", "elsewhere" });
+    try cwd.writeFile(std.testing.io, .{ .sub_path = other, .data = "default" });
+    try cwd.symLink(std.testing.io, "elsewhere", path, .{});
+    forget(m, "w");
+    try std.testing.expectEqual(.deny, policyOf(m, "w").mode);
+    try cwd.deleteFile(std.testing.io, path);
 
     // No memory for the cache: deny, and nothing stack-backed comes back.
     try cwd.writeFile(std.testing.io, .{ .sub_path = path, .data = "default" });
@@ -1521,4 +1528,55 @@ test "pecks: one answer to 'is a peck', and one network check on every way in" {
     _ = proc.pump(m, a);
     try testing.expectEqual(@as(i64, 0), e.restart_at);
     try testing.expect(e.exited);
+}
+
+// The launch gate keeps a peck from ever getting any of these, so each is put
+// there by hand: they are what refuses a running one if a launch slips past.
+test "pecks: a running peck with a network other than a locked one is refused" {
+    const modules = @import("modules.zig");
+    const turn = @import("turn.zig");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+    try testing.expect(m.backend().spawn(a, .{ .name = "peck-x" }) == .ok);
+    try testing.expect(turn.writeMarker(m, "peck-x", peck_file, "", true));
+    m.cfg.security.network = .deny;
+    m.rung = .full;
+
+    const host = egress.proxy.NsId.ofPath("/proc/self/ns/net").?;
+    var own = host;
+    own.ino +%= 1;
+    // Only `opts.public_only` of a proxy is read.
+    var open: egress.Proxy = undefined;
+    open.opts = .{ .public_only = false };
+
+    {
+        // Its holder: only `egress` and `net_id` are read.
+        const h = (try m.procs.getOrPut(m.gpa, "peck-x")).value_ptr;
+        defer _ = m.procs.remove("peck-x");
+        h.egress = null;
+        h.net_id = own;
+        try testing.expect(peckRefusal(m, "peck-x") == null);
+        h.net_id = host;
+        try testing.expectEqualStrings(peck_host_network, peckRefusal(m, "peck-x") orelse "allowed");
+        h.net_id = null; // Its namespace could not be read at launch.
+        try testing.expectEqualStrings(peck_host_network, peckRefusal(m, "peck-x") orelse "allowed");
+        h.net_id = own;
+        h.egress = &open;
+        try testing.expectEqualStrings(peck_old_network, peckRefusal(m, "peck-x") orelse "allowed");
+    }
+    {
+        try m.adopted.put(m.gpa, "peck-x", &open);
+        defer _ = m.adopted.remove("peck-x");
+        try testing.expectEqualStrings(peck_old_network, peckRefusal(m, "peck-x") orelse "allowed");
+    }
+    {
+        // Only its presence is read.
+        try m.net.runs.put(m.gpa, "peck-x", undefined);
+        defer _ = m.net.runs.remove("peck-x");
+        try testing.expectEqualStrings(peck_old_network, peckRefusal(m, "peck-x") orelse "allowed");
+    }
+    try testing.expect(peckRefusal(m, "peck-x") == null);
 }
