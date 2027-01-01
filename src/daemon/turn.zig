@@ -751,10 +751,22 @@ pub fn deinitPending(m: *Modules) void {
     m.turn_markers.deinit(m.gpa);
 }
 
-pub fn hasMarker(m: *Modules, name: []const u8, file: []const u8) bool {
+/// What a marker lookup found. `unknown`: it could not be looked for (EIO,
+/// ENOMEM, a path that cannot be used), which is not the same as absent.
+pub const MarkerLook = enum { absent, present, unknown };
+
+/// `hasMarker`, keeping "there is none" apart from "it could not be looked
+/// for". A caller that must not read a failed lookup as "not a peck" uses
+/// this one.
+pub fn lookMarker(m: *Modules, name: []const u8, file: []const u8) MarkerLook {
     var b: [192]u8 = undefined;
-    const p = markerPath(&b, name, file) orelse return false;
-    return (fsx.lstatAt(m.data_fd, p.ptr) catch return false) != null;
+    const p = markerPath(&b, name, file) orelse return .unknown;
+    const st = fsx.lstatAt(m.data_fd, p.ptr) catch return .unknown;
+    return if (st != null) .present else .absent;
+}
+
+pub fn hasMarker(m: *Modules, name: []const u8, file: []const u8) bool {
+    return lookMarker(m, name, file) == .present;
 }
 
 pub fn userHibernated(m: *Modules, name: []const u8) bool {

@@ -836,13 +836,20 @@ fn restoreAdopted(m: *Modules, name: []const u8, netns_fd: i32) void {
 /// decision, and a read that worked stays cached until the instance is
 /// destroyed, so all of the launch's decisions come from that one read.
 /// A peck also has no network of its own beyond `peck allow`: what a launch
-/// would get now and what a running one already has must both say so.
+/// would get now and what a running one already has must both say so. Its
+/// marker must read too: a lookup that failed is not "not a peck".
 pub fn peckRefusal(m: *Modules, name: []const u8) ?[]const u8 {
     // A name with no instance is not read, so nothing is cached under it.
     if (m.st.get(name)) |_| {
         if (netName(m, name).ptr == unusable_network.ptr) return unread_record;
     } else |_| {}
-    if (!isPeck(m, name)) return null;
+    // A marker that could not be looked for is not an absent marker: one
+    // failed lookup must not let a peck launch without its peck checks.
+    switch (@import("turn.zig").lookMarker(m, name, peck_file)) {
+        .absent => return null,
+        .unknown => return unread_peck,
+        .present => {},
+    }
     if (policyOf(m, name).mode != .deny) return peck_open_network;
     if (m.rung == .limits_only or m.net_fallback.contains(name)) return peck_host_network;
     // A peck launched under another config keeps that network until it stops.
