@@ -1756,6 +1756,8 @@ pub const Modules = struct {
         _ = self.idents.remove(name);
         _ = self.host_ids.remove(name); // frees its pool slot
         _ = self.net_fallback.remove(name);
+        // A later spawn of this name must read its own network record.
+        net_mod.forget(self, name);
         _ = self.cg_info.remove(name);
         _ = self.limit_fails.remove(name);
         _ = self.dropAdopted(name);
@@ -2509,6 +2511,8 @@ pub const Modules = struct {
     /// Launch the instance's program inside its cgroup with the given limits.
     fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8, ad: ?governor.Admit) !void {
         self.launch_diag_len = 0;
+        // Before the first network decision below, not only in `launchWith`.
+        try self.peckGate(name);
         // Queued launches too: a stopped instance never starts.
         if (self.storageRefusal(a, name, "launch")) |msg| {
             self.setLaunchDiag("{s}", .{msg});
@@ -2876,8 +2880,8 @@ pub const Modules = struct {
 
     // ---- environment (dx-env) ----
 
-    /// The one network check of a peck. Everything that starts a process goes
-    /// through here: a new namespace (`launchWith`), the holder
+    /// The one network check before a launch (`peckRefusal`). Everything that
+    /// starts a process goes through here: a new namespace (`launchWith`), the holder
     /// (`ensureHolder`, before any listener goes into it) and a join of it
     /// (`joinHolder`). So no request, queued turn, restart or resume can skip it.
     pub fn peckGate(self: *Modules, name: []const u8) error{PeckRefused}!void {
@@ -3983,7 +3987,6 @@ pub const Modules = struct {
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: the instance cgroup could not be emptied and removed; processes may remain. The instance is kept; retry destroy", .{name}) catch "destroy: cgroup not removed; retry");
                 self.st.destroy(name, .{ .processes_stopped = true }) catch |e| return be.fromError(S, a, "store", "destroy", e);
                 self.forget(name);
-                net_mod.forget(self, name);
                 return .{ .ok = "destroyed" };
             },
         }
