@@ -228,6 +228,14 @@ dargs=(daemon --foreground); [[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg"
 daemon_pid=$!
 up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
 if [[ $up -eq 1 ]]; then ok "daemon up"; else notok "daemon up"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
+# The config is read at start: a change takes a restart.
+restart_daemon() {
+  kill "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
+  (umask 022; exec "$PELICAN" "${dargs[@]}") >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  for _ in $(seq 100); do P status >/dev/null 2>&1 && return 0; sleep 0.1; done
+  notok "daemon restart"; diag "$(tail -20 "$logf")"
+}
 
 # 1. Custom provider through a custom adapter.
 P spawn web-1 --agent chat-acme >/dev/null 2>&1 || notok "spawn web-1"
@@ -263,7 +271,7 @@ P spawn solo --agent chat-or >/dev/null 2>&1 || notok "spawn solo"
 sid="$(P status solo 2>/dev/null | sed -n 's/^id: *//p')"
 OR_EXTRA=", \"instance:$sid\""
 write_config ""
-out="$(P config reload 2>&1)" || diag "$out"
+restart_daemon
 out="$(P turn solo some/model 2>&1)"
 check "instance: grant by id: solo ($sid) uses or-key" grep -q "chat-ok keyed" <<<"$out" || diag "$out"
 P destroy solo >/dev/null 2>&1

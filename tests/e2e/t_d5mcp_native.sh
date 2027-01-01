@@ -335,18 +335,6 @@ out="$(P read d5x hook-fired.txt 2>&1)"
 check "codex r1: pelican's own hooks file still fired" test "$(grep -c "^cfg-hook:d5x$" <<<"$out")" -ge 2 || diag "read: $out"
 mockset "/__set?always=0"
 
-# --- r1: agents.hooks_file is checked at reload -------------------------------
-cp "$work/etc/hooks.json" "$work/etc/hooks.json.good"
-rm -f "$work/etc/hooks.json"; mkfifo -m 644 "$work/etc/hooks.json"
-out="$(timeout 20 "$PELICAN" config reload 2>&1)"; rc=$?
-check "r1: a reload with agents.hooks_file a FIFO is refused at once with the reason" test $rc -ne 0 -a $rc -ne 124 -a -n "$(grep -F "agents.hooks_file" <<<"$out")" || diag "rc=$rc $out"
-rm -f "$work/etc/hooks.json"; echo '{"Stop":[{"hooks":[{"type":"command"}]}]}' >"$work/etc/hooks.json"; chmod 644 "$work/etc/hooks.json"
-out="$(timeout 20 "$PELICAN" config reload 2>&1)"; rc=$?
-check "r1: a reload with a malformed hook handler is refused with the reason" test $rc -ne 0 -a -n "$(grep -F "non-empty command" <<<"$out")" || diag "rc=$rc $out"
-cp "$work/etc/hooks.json.good" "$work/etc/hooks.json"; chmod 644 "$work/etc/hooks.json"
-out="$(timeout 20 "$PELICAN" config reload 2>&1)"; rc=$?
-check "r1: the good hooks file reloads again" test $rc -eq 0 || diag "rc=$rc $out"
-
 # --- refusals -------------------------------------------------------------------
 echo '{"permissions":{"defaultMode":"bypassPermissions"}}' >"$work/in/bad1.json"
 out="$(P spawn bad1 --agent claude --settings "$work/in/bad1.json" 2>&1)"; rc=$?

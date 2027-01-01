@@ -20,7 +20,6 @@ cfg="$tmp/etc/pelican.toml"
 [[ "$("$P" config get --config "$cfg" hibernation.idle_timeout)" == "5m" ]] || fail "default idle_timeout"
 [[ "$("$P" config get --config "$cfg" instance.pids_max)" == "4096" ]] || fail "default pids_max"
 [[ "$("$P" config get --config "$cfg" instance.swap_max)" == "0B" ]] || fail "default swap_max"
-[[ "$("$P" config get --config "$cfg" scheduler.cross_owner_preemption)" == "false" ]] || fail "default cross_owner_preemption"
 "$P" config get --config "$cfg" | grep -q '^\[security\]$' || fail "dump has [security]"
 "$P" config get --config "$cfg" | grep -q '^network_bandwidth = "100Mbps"$' || fail "dump has rate"
 
@@ -76,8 +75,8 @@ cat >"$cfg" <<'EOF'
 memory = "6GiB"   # budget for pelican
 cpu = 3.0
 
-[governor]
-park_after = "0s"   # idle parking
+[hibernation]
+idle_timeout = "5m"   # idle time
 EOF
 # A hard link pins the original inode, so its number cannot be reused by a
 # later file (ext4 reuses freed inode numbers). If set rewrote in place, the
@@ -89,15 +88,13 @@ orig_sum="$(sha256sum <"$orig")"
 "$P" config set --config "$cfg" host.swap 512M
 "$P" config set --config "$cfg" host.cpu 2
 "$P" config set --config "$cfg" runtime.max_instances 500
-"$P" config set --config "$cfg" governor.park_after 30s
-"$P" config set --config "$cfg" governor.no_park '["web-*"]'
+"$P" config set --config "$cfg" hibernation.idle_timeout 30s
 grep -q '^# operator notes: keep this comment$' "$cfg" || fail "comment lost"
 grep -q '^memory = "5GiB"   # budget for pelican$' "$cfg" || fail "inline comment lost or value wrong"
 [[ "$("$P" config get --config "$cfg" host.swap)" == "512MiB" ]] || fail "512M swap"
 grep -q '^cpu = 2.0$' "$cfg" || fail "cpu"
 grep -q '^\[runtime\]$' "$cfg" || fail "runtime table appended"
-[[ "$("$P" config get --config "$cfg" governor.park_after)" == "30s" ]] || fail "governor.park_after"
-[[ "$("$P" config get --config "$cfg" governor.no_park)" == '["web-*"]' ]] || fail "governor.no_park"
+[[ "$("$P" config get --config "$cfg" hibernation.idle_timeout)" == "30s" ]] || fail "hibernation.idle_timeout"
 [[ "$(sha256sum <"$orig")" == "$orig_sum" ]] || fail "not replaced by rename (original inode was edited in place)"
 [[ "$(stat -c %h "$orig")" -eq 1 && "$(stat -c %i "$cfg")" != "$(stat -c %i "$orig")" ]] || fail "not replaced by rename (config still linked to the original inode)"
 rm -f "$orig"
@@ -114,7 +111,7 @@ mp="$tmp/multi.toml"; cp "$cfg" "$mp"
 before="$(sha256sum "$cfg")"
 if "$P" config set --config "$cfg" instance.memory_max 9GiB 2>"$tmp/err"; then fail "accepted memory_max > host.memory"; fi
 grep -q 'exceeds the host budget' "$tmp/err" || fail "budget message: $(cat "$tmp/err")"
-if "$P" config set --config "$cfg" scheduler.memory_low_watermark 0.95 2>"$tmp/err"; then fail "accepted low >= high"; fi
+if "$P" config set --config "$cfg" instance.pids_max 0 2>"$tmp/err"; then fail "accepted pids_max 0"; fi
 if "$P" config set --config "$cfg" host.memory lots 2>"$tmp/err"; then fail "accepted bad size"; fi
 grep -q 'expected a size' "$tmp/err" || fail "size message"
 if "$P" config set --config "$cfg" host.colour red 2>"$tmp/err"; then fail "accepted unknown key"; fi
