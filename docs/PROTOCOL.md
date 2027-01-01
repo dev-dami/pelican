@@ -161,6 +161,102 @@ peck the kernel OOM killer ended reports `This peck reached its memory limit
 of N MiB and stopped. Its files are safe. Run pelican run to start it
 again.`
 
+## Message kinds
+
+A message's kind depends on which key it has:
+
+| Kind | Direction | Key | Shape |
+| --- | --- | --- | --- |
+| request | client to daemon | `method` | `{"v":1,"id":7,"method":"spawn","params":{...}}` |
+| response (ok) | daemon to client | `result` | `{"v":1,"id":7,"result":{...}}` |
+| response (error) | daemon to client | `error` | `{"v":1,"id":7,"error":{"code":"not_found","message":"..."}}` |
+| event | daemon to client | `event` | `{"v":1,"id":7,"event":{"topic":"t","source":"","seq":3,"payload":...}}` |
+| chunk | daemon to client | `chunk` | `{"v":1,"id":7,"chunk":{"stream":"stdout","data":"aGkK"}}` |
+
+`params` is optional and, when present, must be an object. Each request gets
+exactly one final response. Events and chunks for that request come before it.
+
+## Handshake
+
+`hello` must be the first request on a connection. Any other request before it
+gets `handshake_required`.
+
+```
+> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.1.1"}}
+< {"v":1,"id":1,"result":{"server":"pelican 0.1.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
+```
+
+A v0.3 daemon adds `features` to the reply: the names of the optional
+method families it implements (ADR 0002 "protocol negotiation"). Card dx-env
+adds `proc` (named processes) and `sessions` (agent sessions). A client checks
+`features` before sending a new method or field; a v0.2 daemon has no
+`features` and ignores fields it does not read. v0.2 clients ignore the field.
+
+There are two kinds of version mismatch, and in both the daemon answers and
+then closes the connection:
+
+```
+> {"v":2,"id":1,"method":"hello"}
+< {"v":1,"id":1,"error":{"code":"version_mismatch","message":"peer speaks protocol v2, this side speaks v1; upgrade the older side"}}
+> {"v":1,"id":1,"method":"hello","params":{"version":2}}
+< {"v":1,"id":1,"error":{"code":"version_mismatch","message":"client speaks protocol v2, daemon speaks v1; use matching pelican client and daemon versions"}}
+```
+
+## Errors
+
+`error.code` is stable and machine-readable. `error.message` is for people.
+An error for a line whose id could not be read uses `id: 0`.
+
+| Code | Meaning |
+| --- | --- |
+| `bad_request` | Not JSON, not an object, missing `v`, or a malformed field |
+| `bad_params` | Missing or invalid params (name, path, topic, size...) |
+| `unknown_method` | No such method |
+| `version_mismatch` | Different protocol version (connection closed) |
+| `handshake_required` | Request sent before `hello` |
+| `line_too_long` | Line over `max_line` (connection closed) |
+| `not_found` | No such instance or file |
+| `exists` | Instance name already taken |
+| `not_implemented` | The module that serves this is not built yet. The message names the module, e.g. `instance: register is not implemented yet in this build` |
+| `invalid_state` | Lifecycle move not allowed now (e.g. exec on an evicted instance) |
+| `limit_reached` | The server is full, or a budget, instance count or upload limit was hit |
+| `too_large` | Payload over a limit |
+| `permission_denied` | Peer not allowed (id 0, connection closed), admin-only method, an instance owned by another uid, a reserved or lifecycle topic, or the module was refused access. See [Authorization](#authorization) |
+| `peer_rejected` | The daemon refused this process itself: it runs inside the pelican cgroup tree or another pid/user namespace, or its identity could not be verified (id 0, connection closed) |
+| `busy` | Too many connections |
+| `unsupported` | Not possible on this host or build (e.g. `exec` while the isolation rung is unknown) |
+| `timeout` | Handshake, idle or unfinished-request deadline passed (connection closed) |
+| `shutting_down` | Daemon is stopping. Pending awaits and execs end with this |
+| `internal` | Anything else, e.g. out of memory |
+
+The CLI prints `pelican <cmd>: <message> (<code>)`. It exits with 2 for
+`not_implemented` and 1 for any other error.
+
+## Methods
+
+Wire names match the CLI words.
+Sizes are in bytes and durations in milliseconds.
+
+### ping
+
+```
+> {"v":1,"id":2,"method":"ping"}
+< {"v":1,"id":2,"result":{"pong":true,"uptime_ms":5021}}
+```
+
+### status
+
+```
+> {"v":1,"id":3,"method":"status"}
+< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.1.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
+   "mode":"root","rung":"full","budget":6442450944,"used":73400320,"active":1,"total":3,"data_dir":"/var/lib/pelican",
+   "degraded":["store: journal unavailable (not implemented); events are not durable"],
+   "launch":{"ok":true}}}
+```
+
+`degraded` lists modules that are stubs or failed at startup. The daemon keeps
+running without them.
+
 `launch` (jf2-quota): `{"ok":true}` when full instance launches work, else
 `{"ok":false,"reason":"..."}`: an unusable uid range (`uid range: ...`) or a
 failed startup launch probe. Installers and monitors decide on this field,
