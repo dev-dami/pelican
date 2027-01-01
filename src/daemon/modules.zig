@@ -3485,8 +3485,8 @@ pub const Modules = struct {
         }
     }
 
-    /// "out of memory: killed by the kernel OOM killer (signal 9) at its
-    /// memory_max 64 MiB", in `a`.
+    /// "This peck reached its memory limit of 64 MiB and stopped. ...", in
+    /// `a`.
     fn oomMessage(a: std.mem.Allocator, e: OomEnd) []const u8 {
         if (e.memory_max == 0) return "This peck ran out of memory and stopped. Its files are safe. Run pelican run to start it again.";
         return std.fmt.allocPrint(a, "This peck reached its memory limit of {d} MiB and stopped. Its files are safe. Run pelican run to start it again.", .{e.memory_max >> 20}) catch "this peck ran out of memory";
@@ -5173,10 +5173,6 @@ fn instanceSwapMax(c: config.Config) u64 {
     return c.instance.swap_max;
 }
 
-fn crossOwnerPreemption(c: config.Config) bool {
-    return c.scheduler.cross_owner_preemption;
-}
-
 pub fn hasPidNs(c: isolation.Child) bool {
     return c.ns_flags & linux.CLONE.NEWPID != 0;
 }
@@ -6029,7 +6025,7 @@ test "b3-proc: an OOM-killed instance's row says out of memory, also after a res
     const r = rowNamed(b.list(a).ok, "om2").?;
     try std.testing.expectEqualStrings("oom", r.last_exit);
     try std.testing.expect(r.last_exit_ms > 0);
-    try std.testing.expectEqualStrings("out of memory: killed by the kernel OOM killer (signal 9) at its memory_max 64 MiB", r.last_exit_message);
+    try std.testing.expectEqualStrings("This peck reached its memory limit of 64 MiB and stopped. Its files are safe. Run pelican run to start it again.", r.last_exit_message);
     // A restarted daemon reads it back from the instance dir.
     m.last_oom.clearRetainingCapacity();
     m.loadOomEnds();

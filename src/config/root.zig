@@ -55,7 +55,6 @@ pub const Instance = struct {
     memory_default: u64 = 1 * GiB,
     memory_min: u64 = 32 * MiB,
     memory_max: u64 = 4 * GiB,
-    memory_elastic: bool = true,
     cpu_weight: u32 = 100,
     storage_max: u64 = 5 * GiB,
     /// Files, dirs and links per instance (workspace + upper): the project
@@ -69,59 +68,6 @@ pub const Instance = struct {
     swap_max: u64 = 0,
 };
 
-/// How the governor sets each instance's memory.max (hard cap).
-pub const HardLimitMode = enum {
-    /// sum(memory.max) may exceed the pool; memory.oom.group makes any OOM
-    /// kill exactly one whole instance, which the governor accounts.
-    overcommit,
-    /// sum(memory.max) <= pool minus a reserve, always: the parent cannot
-    /// OOM, at the cost of idle headroom other agents cannot use.
-    strict,
-};
-
-/// Defaults suit one VPS running about 20 active agents (the default host
-/// share is 6 GiB, 3 CPUs). Agents are bursty, mostly idle or waiting on a
-/// model, and a turn runs from seconds to a few minutes.
-pub const Scheduler = struct {
-    memory_high_watermark: f64 = 0.85,
-    memory_low_watermark: f64 = 0.65,
-    /// Off: a preempted agent loses a turn in progress (work and model
-    /// tokens). With ~20 agents, hibernating idle ones frees room instead.
-    preemption: bool = false,
-    /// Off: preemption (when on) only evicts instances of the requester's
-    /// own uid, so one user cannot stop another user's running work.
-    cross_owner_preemption: bool = false,
-    /// overcommit: 20 agents rarely peak together, so letting one use idle
-    /// headroom beats reserving every cap; a rare OOM kills one instance.
-    hard_limit_mode: HardLimitMode = .overcommit,
-    /// Per instance: no limit decrease within this long of its last change,
-    /// and no pressure/slot eviction within this long of admission (TOML
-    /// "cooldown"). 10 s spans a few governor ticks, damping flapping.
-    cooldown_ms: u64 = 10_000,
-    /// Fraction of the pool the elastic split leaves unallocated (0 <= x
-    /// < 1): 10% of 6 GiB keeps ~600 MiB so an arriving or resuming agent
-    /// fits without forcing other limits down inside their cooldown.
-    lend_reserve: f64 = 0.10,
-    /// While the head request is blocked, smaller later ones may pass it
-    /// until it has waited this long; then capacity is reserved for it
-    /// (TOML "backfill_window"). 60 s is about one short agent turn, so
-    /// small work keeps flowing but the head is not starved.
-    backfill_window_ms: u64 = 60_000,
-    /// A blocked head that has waited this long may preempt (preemption on)
-    /// or is rejected; 0 = never (TOML "head_timeout"). 3 min covers a long
-    /// agent turn finishing and freeing room, before giving up on it.
-    /// Must be 0 or at least backfill_window.
-    head_timeout_ms: u64 = 180_000,
-    /// An instance evicted for pressure may not resume within this long,
-    /// doubling per repeated cycle (TOML "resume_backoff"). 30 s lets the
-    /// pressure ease without parking an agent for long; it stops thrash.
-    resume_backoff_ms: u64 = 30_000,
-    /// Consecutive calm samples after an eviction (pressure and usage back
-    /// under the low marks) that waive the resume backoff. 3 rides out one
-    /// noisy reading without flapping.
-    calm_ticks: u32 = 3,
-};
-
 pub const Compression = enum { none, lz4 };
 
 pub const Hibernation = struct {
@@ -132,9 +78,6 @@ pub const Hibernation = struct {
     hibernate_on_await: bool = true,
     compression: Compression = .lz4,
     lazy_restore: bool = true,
-    /// Freeze (cgroup freezer) idle instances in memory as a cheap first
-    /// step before a full hibernate. Off until the governor uses it.
-    suspend_enabled: bool = false,
 };
 
 /// deny: no network (own net namespace, loopback only).
@@ -240,35 +183,6 @@ pub const AgentMcp = struct {
     headers: []const []const u8 = &.{},
 };
 
-/// `[governor]`: turn admission (card a2-admit, ADR 0001). Only K agent
-/// turns run at once; the rest wait in a fair, bounded queue.
-pub const Governor = struct {
-    /// Turns running at once; 0 = auto: min(pool / m_live, CPUs x T_turn /
-    /// c_turn), learned from finished turns.
-    max_live_turns: u32 = 0,
-    /// Live memory one turn needs (the learner's prior); 0 = per agent
-    /// (claude 128 MiB, codex 40 MiB, from the density spike).
-    turn_memory_estimate: u64 = 0,
-    /// PSI some avg10 (%) of the Pelican cgroup at or above which queued
-    /// turns wait (resume under 3/4 of it); 0 = gate off.
-    cpu_pressure_max: f64 = 40,
-    memory_pressure_max: f64 = 20,
-    /// Turns waiting at once; past it `turn` is refused (limit_reached).
-    max_queued_turns: u32 = 10_000,
-    /// A turn queued this long fails with `timeout` (0 = never).
-    queue_timeout_ms: u64 = 600_000,
-
-    // Park ladder (card c4-park, ADR 0001) for instances with a live
-    // program (a dev server, an interactive session). Per-turn agents have
-    // no process between turns and are never parked mid-turn.
-    /// No CPU or IO activity this long -> parked (cgroup.freeze; thaw in
-    /// ms). 0 = parking off. Must be shorter than hibernation.idle_timeout
-    /// (when hibernation is on), which a parked instance is then exempt from.
-    park_after_ms: u64 = 0,
-    /// Instances never parked: exact names, or a prefix ending in '*'.
-    no_park: []const []const u8 = &.{},
-};
-
 /// One `[agents.<name>]` table (card dx-harness, ADR 0002 §2): a harness
 /// adapter. Strings are checked by `problem` (agents/adapter.zig parses
 /// them at turn time). On `claude` / `codex` only `command` is allowed
@@ -349,11 +263,9 @@ pub const Config = struct {
     host: Host = .{},
     runtime: Runtime = .{},
     instance: Instance = .{},
-    scheduler: Scheduler = .{},
     hibernation: Hibernation = .{},
     security: Security = .{},
     agents: Agents = .{},
-    governor: Governor = .{},
     limits: Limits = .{},
     /// `[agents.<name>]` tables (dx-harness), in file order.
     agent_adapters: []const AgentAdapter = &.{},
@@ -970,30 +882,6 @@ fn validateAt(arena: std.mem.Allocator, cfg: *const Config, doc: ?toml.Doc, diag
     return error.InvalidConfig;
 }
 
-/// Check cross-field rules. On failure `diag.msg` says what and why.
-/// [governor] no_park entry: an instance name, or a prefix of one with a
-/// single trailing '*'. Nothing else of glob syntax is supported.
-pub fn validNoPark(e: []const u8) bool {
-    if (e.len == 0 or e.len > 64) return false;
-    const body = if (e[e.len - 1] == '*') e[0 .. e.len - 1] else e;
-    for (body) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
-    return body.len > 0 or e.len == 1;
-}
-
-test "no_park syntax: names and one trailing star only" {
-    try std.testing.expect(validNoPark("db"));
-    try std.testing.expect(validNoPark("web-*"));
-    try std.testing.expect(validNoPark("*"));
-    try std.testing.expect(!validNoPark(""));
-    try std.testing.expect(!validNoPark("**"));
-    try std.testing.expect(!validNoPark("*-web"));
-    try std.testing.expect(!validNoPark("we*b"));
-    try std.testing.expect(!validNoPark("web?"));
-    try std.testing.expect(!validNoPark("web[12]"));
-    try std.testing.expect(!validNoPark("Web"));
-    try std.testing.expect(!validNoPark("a" ** 65));
-}
-
 pub fn validate(arena: std.mem.Allocator, cfg: *const Config, diag: *Diag) Error!void {
     return validateAt(arena, cfg, null, diag);
 }
@@ -1074,7 +962,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     const h = c.host;
     const r = c.runtime;
     const i = c.instance;
-    const s = c.scheduler;
     if (h.memory == 0) return P.mk(arena, "host.memory", "host.memory must be greater than 0", .{});
     if (!std.math.isFinite(h.cpu) or h.cpu <= 0 or h.cpu > 4096)
         return P.mk(arena, "host.cpu", "host.cpu must be a CPU count in (0, 4096], got {d}", .{h.cpu});
@@ -1098,15 +985,6 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     const floor = @as(u128, i.memory_min) * r.max_active_instances;
     if (floor > h.memory)
         return P.mk(arena, "runtime.max_active_instances", "budget: runtime.max_active_instances ({d}) x instance.memory_min ({s}) exceeds host.memory ({s}); lower one of them or raise host.memory", .{ r.max_active_instances, try sz(arena, i.memory_min), try sz(arena, h.memory) });
-    const lo = s.memory_low_watermark;
-    const hi = s.memory_high_watermark;
-    if (!(lo > 0 and lo < hi and hi < 1))
-        return P.mk(arena, "scheduler.memory_low_watermark", "watermarks must satisfy 0 < scheduler.memory_low_watermark ({d}) < scheduler.memory_high_watermark ({d}) < 1", .{ lo, hi });
-    if (!std.math.isFinite(s.lend_reserve) or s.lend_reserve < 0 or s.lend_reserve >= 1)
-        return P.mk(arena, "scheduler.lend_reserve", "scheduler.lend_reserve must be in [0, 1), got {d}", .{s.lend_reserve});
-    if (s.head_timeout_ms != 0 and s.head_timeout_ms < s.backfill_window_ms)
-        return P.mk(arena, "scheduler.head_timeout", "scheduler.head_timeout ({d} ms) must be 0 (never) or at least scheduler.backfill_window ({d} ms)", .{ s.head_timeout_ms, s.backfill_window_ms });
-    if (s.calm_ticks == 0) return P.mk(arena, "scheduler.calm_ticks", "scheduler.calm_ticks must be at least 1", .{});
     if (!accountName(c.security.sandbox_user))
         return P.mk(arena, "security.sandbox_user", "security.sandbox_user must be a user name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"", .{c.security.sandbox_user});
     if (c.security.uid_range.len > 0) _ = parseIdRange(c.security.uid_range) orelse
@@ -1130,24 +1008,8 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
             return P.mk(arena, "limits.max_turn_timeout", "need 0 < limits.turn_timeout <= limits.max_turn_timeout", .{});
         if (l.proc_ring < 4 * KiB or l.proc_ring > 16 * MiB) return P.mk(arena, "limits.proc_ring", "limits.proc_ring must be 4KiB..16MiB", .{});
     }
-    const gv = c.governor;
-    if (gv.park_after_ms > 0 and c.hibernation.enabled and gv.park_after_ms >= c.hibernation.idle_timeout_ms)
-        return P.mk(arena, "governor.park_after", "governor.park_after ({d} ms) must be shorter than hibernation.idle_timeout ({d} ms): an idle instance would be hibernated before it is parked", .{ gv.park_after_ms, c.hibernation.idle_timeout_ms });
-    if (gv.no_park.len > 1024) return P.mk(arena, "governor.no_park", "governor.no_park has more than 1024 entries", .{});
-    for (gv.no_park) |e| if (!validNoPark(e))
-        return P.mk(arena, "governor.no_park", "governor.no_park: entries are an instance name (a-z, 0-9, '-'; 1-64 chars) or a name prefix followed by one trailing '*' (\"web-*\"; \"*\" = every instance); no other glob syntax (?, [ ], a '*' elsewhere), got \"{s}\"", .{e});
     if (try adapterProblem(arena, c)) |p| return p;
     if (try egress_secrets.problem(arena, c)) |p| return .{ .key = p.key, .msg = p.msg };
-    const g = c.governor;
-    if (g.max_live_turns > 4096) return P.mk(arena, "governor.max_live_turns", "governor.max_live_turns must be 0 (auto) or 1..4096, got {d}", .{g.max_live_turns});
-    if (g.turn_memory_estimate != 0 and (g.turn_memory_estimate < 4 << 20 or g.turn_memory_estimate > h.memory))
-        return P.mk(arena, "governor.turn_memory_estimate", "governor.turn_memory_estimate must be 0 (per agent) or between 4MiB and host.memory ({s}), got {s}", .{ try sz(arena, h.memory), try sz(arena, g.turn_memory_estimate) });
-    inline for (.{ "cpu_pressure_max", "memory_pressure_max" }) |k| {
-        const v = @field(g, k);
-        if (!std.math.isFinite(v) or v < 0 or v > 100) return P.mk(arena, "governor." ++ k, "governor." ++ k ++ " must be a percentage in [0, 100] (0 = off), got {d}", .{v});
-    }
-    if (g.max_queued_turns == 0 or g.max_queued_turns > 1_000_000)
-        return P.mk(arena, "governor.max_queued_turns", "governor.max_queued_turns must be in 1..1000000, got {d}", .{g.max_queued_turns});
     if (c.security.egress_max_connections == 0 or c.security.egress_max_connections > 65536)
         return P.mk(arena, "security.egress_max_connections", "security.egress_max_connections must be in 1..65536, got {d}", .{c.security.egress_max_connections});
     var bad: []const u8 = "";
@@ -1478,11 +1340,9 @@ pub const Changes = struct {
     host: bool = false,
     runtime: bool = false,
     instance: bool = false,
-    scheduler: bool = false,
     hibernation: bool = false,
     security: bool = false,
     agents: bool = false,
-    governor: bool = false,
     /// Live: read per request (server.zig).
     limits: bool = false,
     agent_adapters: bool = false,
@@ -1584,26 +1444,11 @@ pub const default_template =
     \\memory_default = "1GiB"
     \\memory_min = "32MiB"
     \\memory_max = "4GiB"
-    \\memory_elastic = true
     \\cpu_weight = 100           # cgroup cpu.weight, 1..10000
     \\storage_max = "5GiB"        # workspace+upper per instance: prjquota if the data fs has it, else scan + freeze
     \\inodes_max = 1000000       # files+dirs per instance under the same quota; 0 = no limit
     \\pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
     \\swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
-    \\
-    \\[scheduler]
-    \\memory_high_watermark = 0.85   # need 0 < low < high < 1
-    \\memory_low_watermark = 0.65
-    \\# Defaults below suit one VPS with about 20 active agents.
-    \\preemption = false         # true lets a starved request stop running work
-    \\cross_owner_preemption = false   # true lets preemption stop another user's instance
-    \\hard_limit_mode = "overcommit"  # or "strict": sum of hard caps always fits the host
-    \\cooldown = "10s"           # no limit cut / eviction this soon after a change
-    \\lend_reserve = 0.1         # share of memory never lent out, 0 <= x < 1
-    \\backfill_window = "1m"     # small requests may pass a blocked one this long
-    \\head_timeout = "3m"        # then a blocked request preempts or fails; "0s" = never
-    \\resume_backoff = "30s"     # an evicted instance waits this long to resume (doubles)
-    \\calm_ticks = 3             # calm samples that waive the resume backoff
     \\
     \\[hibernation]
     \\enabled = true
@@ -1611,7 +1456,6 @@ pub const default_template =
     \\hibernate_on_await = true
     \\compression = "lz4"        # "lz4" or "none"
     \\lazy_restore = true
-    \\suspend_enabled = false    # freeze idle instances in memory before hibernating
     \\
     \\[security]
     \\network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
@@ -1656,18 +1500,6 @@ pub const default_template =
     \\# url = "https://api.githubcopilot.com/mcp/"   # remote: needs network = "allow" + egress_allow
     \\# headers = ["Authorization: Bearer <token>"]
     \\
-    \\[governor]
-    \\# Agent turn admission: only K turns run at once, the rest queue (fair across instances).
-    \\max_live_turns = 0         # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn), learned
-    \\turn_memory_estimate = "0"  # per-turn memory; "0" = per agent (claude 160MiB, codex 72MiB)
-    \\cpu_pressure_max = 40.0    # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
-    \\memory_pressure_max = 20.0 # memory.pressure full avg10 (%) that holds the queue; 0 = off
-    \\max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
-    \\queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
-    \\# Park ladder for instances with a live program (dev server, interactive session).
-    \\park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
-    \\no_park = []               # instances never parked: names, or "prefix*"
-    \\
     \\[limits]
     \\# Protocol limits are operator ceilings: a client asks per connection (hello.limits)
     \\# and gets min(asked, ceiling). The defaults are the v0.2 values.
@@ -1676,7 +1508,7 @@ pub const default_template =
     \\idle_connection = "1m"     # a silent connection with nothing streaming is closed
     \\max_prompt = "124KiB"       # inline turn prompt (one argv element); larger ones by upload
     \\max_prompt_upload = "8MiB"  # a prompt sent by upload (given to the agent on stdin)
-    \\max_queued_prompts = "64MiB"   # prompt bytes held for queued turns and prompt uploads
+    \\max_queued_prompts = "64MiB"   # prompt bytes held by prompt uploads
     \\max_raw_write = "16MiB"     # one-shot `write`; larger files by streaming upload
     \\max_upload = "4GiB"         # one streamed upload (upload.begin size)
     \\max_uploads = 8            # uploads open at once per connection

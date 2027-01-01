@@ -328,7 +328,7 @@ const T = struct {
             std.testing.allocator.destroy(ar);
         }
         const a = ar.allocator();
-        const m = try modules.testModules(a, "[governor]\npark_after = \"2s\"\n", .{ .probe_rung = false, .use_cgroup = false });
+        const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
         errdefer modules.dropTestModules(m);
         try std.testing.expect(m.backend().spawn(a, .{ .name = "w" }) == .ok);
         const root = std.fs.path.dirname(m.paths.data_dir).?;

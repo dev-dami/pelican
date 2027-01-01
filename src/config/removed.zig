@@ -22,8 +22,9 @@ const settings = [_]Setting{
     .{ .path = "profiles", .table = true, .advice = "profiles were removed; delete the table and set its limits under [instance] and its network under [security] or [instance.network]" },
     .{ .path = "instance.lifecycle", .same = &.{ "", "persistent" }, .advice = "lifecycle policies were removed; delete the line (idle time is [hibernation] idle_timeout)" },
     .{ .path = "lifecycle", .table = true, .advice = "lifecycle policies were removed; delete the table (idle time is [hibernation] idle_timeout)" },
-    .{ .path = "scheduler.policy", .same = &.{"fair-share"}, .advice = "fair-share is the only scheduling policy left; delete the line" },
-    .{ .path = "scheduler.reserved", .table = true, .advice = "reservations were removed, so no memory is guaranteed to anyone; delete the table" },
+    .{ .path = "scheduler", .table = true, .advice = "the scheduler was removed: every peck holds a hard memory cap and a full server refuses the next one; delete the table" },
+    .{ .path = "governor", .table = true, .advice = "the governor was removed, so no turn is queued or limited in number and nothing is parked; delete the table" },
+    .{ .path = "instance.memory_elastic", .advice = "memory is no longer shared out between instances: each has its own hard cap (instance.memory_default, memory_max); delete the line" },
     .{ .path = "gc", .table = true, .advice = "transcript GC was removed, so no transcript is deleted for you and they count against instance.storage_max; delete the table" },
     .{ .path = "metrics", .table = true, .advice = "the metrics endpoint was removed, so nothing serves it; delete the table" },
 };
@@ -92,6 +93,9 @@ test "removed settings are refused by name; today's values and other unknown key
         .{ "[lifecycle.manual]\nauto_resume = false\n", "lifecycle.manual.auto_resume" },
         .{ "lifecycle.job.max_lifetime = \"1h\"\n", "lifecycle.job.max_lifetime" },
         .{ "[scheduler]\npolicy = \"reserved\"\n", "scheduler.policy" },
+        .{ "[scheduler]\ncooldown = \"1s\"\n", "scheduler.cooldown" },
+        .{ "[governor]\nmax_live_turns = 2\n", "governor.max_live_turns" },
+        .{ "[instance]\nmemory_elastic = false\n", "instance.memory_elastic" },
         .{ "[scheduler.reserved.ci]\nmemory = \"1GiB\"\n", "scheduler.reserved.ci.memory" },
     };
     for (refused) |c| {
@@ -104,7 +108,6 @@ test "removed settings are refused by name; today's values and other unknown key
     const accepted = [_][]const u8{
         "[isolation]\nbackend = \"namespaces\"\n",
         "[instance]\nprofile = \"\"\nlifecycle = \"persistent\"\n",
-        "[scheduler]\npolicy = \"fair-share\"\n",
         // Removed, but they restricted nothing that still runs.
         "[api]\nlisten = \"127.0.0.1:7070\"\n",
         "[storage]\noffload_after = \"1h\"\n",

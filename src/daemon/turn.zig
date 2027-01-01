@@ -2363,9 +2363,9 @@ test "stopMessage names the recorded cause, then an OOM, then the generic stop" 
     const oom = stopMessage(a, "instance killed for running out of memory (memory_max 64 MiB)", .{});
     try std.testing.expectEqualStrings(protocol.code.turn_failed, oom.code);
     try std.testing.expect(std.mem.startsWith(u8, oom.msg, "turn stopped: instance killed for running out of memory (memory_max 64 MiB)"));
-    const ev = stopMessage(a, "evicted by the governor: pressure (host memory pressure)", .{});
+    const ev = stopMessage(a, "stopped by the daemon: host memory pressure", .{});
     try std.testing.expectEqualStrings(protocol.code.invalid_state, ev.code);
-    try std.testing.expect(std.mem.indexOf(u8, ev.msg, "evicted by the governor: pressure") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ev.msg, "stopped by the daemon: host") != null);
     const seen = stopMessage(a, "", .{ .oom = true, .memory_max = 128 << 20 });
     try std.testing.expect(std.mem.indexOf(u8, seen.msg, "out of memory (memory_max 128 MiB)") != null);
     try std.testing.expect(std.mem.indexOf(u8, stopMessage(a, "", .{}).msg, "hibernated, destroyed or evicted") != null);

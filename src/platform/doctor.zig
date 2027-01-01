@@ -79,7 +79,7 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
     try l.append(arena, if (p.psi)
         .{ .name = "PSI", .status = .ok, .detail = "/proc/pressure available" }
     else
-        .{ .name = "PSI", .status = .warn, .detail = "no pressure stall info; governor uses usage only", .hint = "boot with psi=1" });
+        .{ .name = "PSI", .status = .warn, .detail = "no pressure stall info", .hint = "boot with psi=1" });
 
     // namespaces
     // The probe child's own steps. A step that never ran is "skipped", a
