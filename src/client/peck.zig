@@ -80,9 +80,20 @@ pub fn publicRow(a: std.mem.Allocator, row: std.json.Value) error{OutOfMemory}!s
     return .{ .object = copy };
 }
 
-/// One compact line: `{"id":"<id>","new":true,"state":"<state>"}`.
-pub fn writeOpened(w: *std.Io.Writer, id: []const u8, new: bool, state: []const u8) !void {
-    try w.print("{{\"id\":\"{s}\",\"new\":{s},\"state\":\"{s}\"}}\n", .{ id, if (new) "true" else "false", state });
+/// One compact line: `{"id":"<id>","new":true,"state":"<state>","base":""}`.
+/// `base` is the commit a peck with work was given, as the peck tells it.
+pub fn writeOpened(w: *std.Io.Writer, id: []const u8, new: bool, state: []const u8, base: []const u8) !void {
+    try w.print("{{\"id\":\"{s}\",\"new\":{s},\"state\":\"{s}\",\"base\":\"{s}\"}}\n", .{ id, if (new) "true" else "false", state, base });
+}
+
+/// The peck wrote this, so only a whole object id is passed on.
+fn objectId(text: []const u8) []const u8 {
+    if (text.len != 40 and text.len != 64) return "";
+    for (text) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return "",
+    };
+    return text;
 }
 
 /// `peck list --json`: `[{"id":"<id>","state":"<state>"}]`, `[]` when empty.
@@ -247,7 +258,11 @@ fn requireFull(ctx: *Ctx, st: Status) Failure!void {
 
 /// What is in the peck's /workspace: nothing worth keeping (new, or a first
 /// copy that did not finish), or work.
-const Workspace = enum { empty, work };
+const Workspace = union(enum) {
+    empty,
+    /// The commit the peck was given, or "" when the peck cannot say.
+    work: []const u8,
+};
 
 /// Look at the workspace. This is also the first thing run in a peck, so a
 /// peck whose network the daemon refuses stops here with the daemon's reason.
@@ -257,7 +272,14 @@ fn inspect(ctx: *Ctx, c: *Client, name: []const u8) anyerror!Workspace {
         try printPeck(ctx, r.output);
         return die(ctx, "cannot look at the peck's workspace", .{});
     }
-    return if (std.mem.startsWith(u8, r.output, "empty")) .empty else .work;
+    return workspace(r.output);
+}
+
+/// What `inspect_script` printed.
+fn workspace(output: []const u8) Workspace {
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    if (std.mem.eql(u8, lines.first(), "empty")) return .empty;
+    return .{ .work = objectId(lines.next() orelse "") };
 }
 
 /// Text that came out of a peck, with control characters spelled out so it
@@ -397,7 +419,7 @@ pub fn openPeck(ctx: *Ctx, id: []const u8) anyerror!u8 {
         return e;
     };
     const state = protocol.getStr(spawned.result, "state") orelse "created";
-    try writeOpened(ctx.out, id, true, state);
+    try writeOpened(ctx.out, id, true, state, "");
     return exit.ok;
 }
 
@@ -405,7 +427,10 @@ fn reopen(ctx: *Ctx, c: *Client, id: []const u8, name: []const u8, row: std.json
     try checkPeckRow(ctx, row, name);
     const state = try wake(ctx, c, name, protocol.getStr(row, "state") orelse "?");
     const look = try inspect(ctx, c, name);
-    try writeOpened(ctx.out, id, look == .empty, state);
+    try writeOpened(ctx.out, id, look == .empty, state, switch (look) {
+        .empty => "",
+        .work => |base| base,
+    });
     return exit.ok;
 }
 
@@ -731,13 +756,16 @@ pub fn termCode(term: std.process.Child.Term) u8 {
 // workspace nobody has worked in; `get` works on a private copy of the git
 // metadata, so the peck's own config never runs and nothing of Claude's moves.
 
-/// One line: whether the workspace holds work.
+/// One line: whether the workspace holds work. Work is followed by the commit
+/// `put` recorded, if the peck still has it.
 const inspect_script =
     \\set -u
     \\if [ -e /workspace/.git/peck-partial ] || [ -z "$(find /workspace -mindepth 1 ! -path /workspace/.git 2>/dev/null | head -n 1)" ]; then
     \\  echo empty
     \\else
     \\  echo work
+    \\  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+    \\    --git-dir=/workspace/.git rev-parse -q --verify refs/peck/base 2>/dev/null || true
     \\fi
     \\
 ;
@@ -894,11 +922,11 @@ test "peck: daemon names carry the prefix, public ids drop it" {
 test "peck: the open line is one compact JSON line with a real boolean" {
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writeOpened(&w, "web", true, "created");
-    try testing.expectEqualStrings("{\"id\":\"web\",\"new\":true,\"state\":\"created\"}\n", w.buffered());
+    try writeOpened(&w, "web", true, "created", "");
+    try testing.expectEqualStrings("{\"id\":\"web\",\"new\":true,\"state\":\"created\",\"base\":\"\"}\n", w.buffered());
     var w2: std.Io.Writer = .fixed(&buf);
-    try writeOpened(&w2, "web", false, "active");
-    try testing.expectEqualStrings("{\"id\":\"web\",\"new\":false,\"state\":\"active\"}\n", w2.buffered());
+    try writeOpened(&w2, "web", false, "active", "0123456789012345678901234567890123456789");
+    try testing.expectEqualStrings("{\"id\":\"web\",\"new\":false,\"state\":\"active\",\"base\":\"0123456789012345678901234567890123456789\"}\n", w2.buffered());
 }
 
 test "peck: list --json shows pecks only, and [] when there are none" {
@@ -948,6 +976,19 @@ test "peck: the human table shows every instance, and only pecks by public id" {
     var w2: std.Io.Writer = .fixed(&buf);
     try writeList(a, &w2, v.array.items, true, 0);
     try testing.expectEqualStrings("[{\"id\":\"web\",\"state\":\"active\"}]\n", w2.buffered());
+}
+
+test "peck: only a whole object id from a peck is passed on" {
+    const sha1 = "0123456789abcdef0123456789abcdef01234567";
+    const sha256 = sha1 ++ "0123456789abcdef01234567";
+    try testing.expectEqualStrings(sha1, workspace("work\n" ++ sha1 ++ "\n").work);
+    try testing.expectEqualStrings(sha256, workspace("work\n" ++ sha256 ++ "\n").work);
+    for ([_][]const u8{ "", "abc", sha1[1..], sha1 ++ "0", "A" ++ sha1[1..], "\"" ++ sha1[1..], "g" ++ sha1[1..] }) |bad| {
+        var buf: [128]u8 = undefined;
+        try testing.expectEqualStrings("", workspace(try std.fmt.bufPrint(&buf, "work\n{s}\n", .{bad})).work);
+    }
+    try testing.expectEqualStrings("", workspace("work\n").work);
+    try testing.expect(workspace("empty\n") == .empty);
 }
 
 test "peck: a bundle may advertise nothing but refs/heads/pelican" {

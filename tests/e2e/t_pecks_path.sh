@@ -208,6 +208,31 @@ if [ "\$1" = peck ] && { [ "\$2" = live ] || [ "\$2" = allow ]; }; then
   [ "\$verb" = live ] && exit 0
   exec "$PELICAN" peck allow "\$@"
 fi
+# The first of two first runs waits with its copy until the test lets it go.
+if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/hold-put" ]; then
+  rm -f "$standin/hold-put"
+  : >"$standin/held"
+  i=0
+  while [ ! -f "$standin/go" ] && [ \$i -lt 1200 ]; do sleep 0.1; i=\$((i+1)); done
+fi
+# The connection drops as the copy finishes: the answer and the next look are lost.
+if [ "\$1 \$2" = "peck open" ] && [ -f "$standin/no-open" ]; then
+  rm -f "$standin/no-open"
+  exit 1
+fi
+if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/lose-all" ]; then
+  rm -f "$standin/lose-all"
+  "$PELICAN" "\$@"
+  : >"$standin/no-open"
+  exit 1
+fi
+# The daemon dies as soon as the copy is finished, before anyone hears of it.
+if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/kill-after-put" ]; then
+  rm -f "$standin/kill-after-put"
+  "$PELICAN" "\$@"
+  kill -KILL "\$(cat "$standin/daemon.pid")"
+  exit 1
+fi
 # A dropped upload (half the bundle arrives), and a lost answer (it all arrives).
 if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/cut-put" ]; then
   rm -f "$standin/cut-put"
@@ -398,7 +423,7 @@ journey() {
 
   if [[ $mode == ssh ]]; then
     out="$("$laptopbin/ssh" -T pecks-test "pelican 'peck' 'open' '$id'" 2>"$work/open.err"; echo x)"
-    [[ $out =~ ^\{\"id\":\"$id\",\"new\":false,\"state\":\"[a-z_]+\"\}$'\n'x$ ]] && ok "ssh: peck open answers one clean line" || notok "ssh: peck open stdout is not clean: $out"
+    [[ $out =~ ^\{\"id\":\"$id\",\"new\":false,\"state\":\"[a-z_]+\",\"base\":\"[0-9a-f]{40}\"\}$'\n'x$ ]] && ok "ssh: peck open answers one clean line" || notok "ssh: peck open stdout is not clean: $out"
     "$laptopbin/ssh" -T pecks-test "pelican 'peck' 'get' '$id'" >"$work/get.bundle" 2>"$work/get.err"
     [[ "$(head -n 1 "$work/get.bundle")" == "# v"[23]" git bundle" ]] && ok "ssh: peck get stdout starts with the bundle and nothing else" || notok "ssh: peck get stdout is not clean"
   fi
@@ -661,6 +686,134 @@ first_copy() {
   cd "$work" || exit 1
 }
 
+# ---------------------------------------------------------------- receipts
+# The peck says which copy it holds, and the laptop believes only a copy it sent.
+restart_daemon() {
+  ( umask 022; exec "$PELICAN" daemon --foreground --cgroup-root "$cg" ) >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  for _ in $(seq 150); do "$PELICAN" status >/dev/null 2>&1 && return 0; sleep 0.1; done
+  return 1
+}
+# The laptop's record of peck $id: base, trees or pending.
+rec() { echo "$(state_of)/pecks/local-$id.$1"; }
+recorded() { cat "$(rec "$1")" 2>/dev/null || echo none; }
+sent_commit() { P 'git -C /workspace rev-parse refs/peck/base' 2>&1; }
+settled() { # label
+  local sent tree
+  sent="$(sent_commit)"
+  tree="$(P "git -C /workspace rev-parse '$sent^{tree}'" 2>&1)"
+  same "$1: the record is the copy the peck holds" "$sent|$tree|none" "$(recorded base)|$(recorded trees)|$(recorded pending)"
+}
+older() { # label, then yes or no: does a run call the peck's copy older?
+  local got=no
+  C run >/dev/null 2>"$work/older.err" </dev/null || got="run failed"
+  [[ $got == no ]] && grep -q 'older copy' "$work/older.err" && got=yes
+  same "$1" "$2" "$got"
+}
+whole_check='cd /workspace && test -f zzz-last.txt && test ! -e .git/peck-partial && test -z "$(git status --porcelain)" && echo whole || echo half'
+receipts() {
+  mode=local
+  local id rc1 rc2 p1 out sent marker live0 ws
+
+  # Two first runs at once with different files. The second to start wins, and
+  # the answer to its copy is lost.
+  new_repo "$work/race"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  claude_idle
+  printf 'loser\n' >a.txt
+  rm -f "$standin/held" "$standin/go"; : >"$standin/hold-put"
+  C run >"$work/r1.out" 2>"$work/r1.err" </dev/null & p1=$!
+  for _ in $(seq 600); do [[ -f $standin/held ]] && break; sleep 0.1; done
+  printf 'winner\n' >a.txt
+  : >"$standin/lose-answer"
+  C run >"$work/r2.out" 2>"$work/r2.err" </dev/null; rc2=$?
+  : >"$standin/go"
+  wait "$p1"; rc1=$?
+  id="$(id_of .)"
+  [[ $rc1 -eq 0 && $rc2 -eq 0 ]] && ok "racing first runs both succeed" || { notok "racing first runs (got $rc1, $rc2)"; diag "$(cat "$work/r1.err" "$work/r2.err")"; }
+  same "the peck holds the winner's files" winner "$(P 'cat /workspace/a.txt' 2>&1)"
+  older "the winning files are not called older" no
+  printf 'loser\n' >a.txt
+  older "the losing files are called older" yes
+  settled "after a race"
+  C rm >/dev/null 2>&1
+
+  # The copy arrives, and neither the answer nor the next look does.
+  new_repo "$work/late"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  : >"$standin/lose-all"
+  C run >/dev/null 2>"$work/late.err" </dev/null; rc1=$?
+  id="$(id_of .)"
+  [[ $rc1 -eq 1 && -s $(rec pending) && ! -e $(rec base) ]] && ok "a lost connection leaves the copy pending" || { notok "lost connection (got $rc1)"; diag "$(cat "$work/late.err")"; }
+  sent="$(sent_commit)"
+  out="$("$PELICAN" peck open "$id" 2>&1)"
+  [[ $out == *'"new":false,'*'"base":"'"$sent"'"}' ]] && ok "open names the copy a peck with work holds" || { notok "open names the copy"; diag "$out"; }
+  run_ok "the next run after a lost answer"
+  settled "the next run"
+
+  # Claude can change the ref: a value the laptop never sent is not believed,
+  # and one that is not an object id is not passed on.
+  P 'cd /workspace && echo junk >.git/refs/peck/base'
+  out="$("$PELICAN" peck open "$id" 2>&1)"
+  [[ $out == *'"new":false,'*'"base":""}' ]] && ok "open passes on no damaged base" || { notok "open with a damaged base"; diag "$out"; }
+  run_ok "run with a damaged base in the peck"
+  C rm >/dev/null 2>&1
+  new_repo "$work/forged"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  : >"$standin/lose-all"
+  C run >/dev/null 2>&1 </dev/null
+  id="$(id_of .)"
+  P 'cd /workspace && c=$(git commit-tree "HEAD^{tree}" -p HEAD -m forged) && git update-ref refs/peck/base "$c"'
+  run_ok "run with a base the laptop never sent"
+  [[ -s $(rec pending) && ! -e $(rec base) ]] && ok "a base the laptop never sent settles nothing" || notok "a forged base was believed"
+  C rm >/dev/null 2>&1
+
+  # The daemon dies right after the copy finished.
+  new_repo "$work/after"; printf 'one\n' >zzz-last.txt; "$git_bin" add -A; "$git_bin" commit -qm one
+  echo "$daemon_pid" >"$standin/daemon.pid"
+  : >"$standin/kill-after-put"
+  live0="$(calls live)"
+  C run >/dev/null 2>"$work/after.err" </dev/null; rc1=$?
+  wait "$daemon_pid" 2>/dev/null
+  id="$(id_of .)"
+  [[ $rc1 -eq 1 && "$(calls live)" == "$live0" ]] && ok "a daemon killed after the copy: Claude is not started" || { notok "daemon killed after the copy (got $rc1)"; diag "$(cat "$work/after.err")"; }
+  restart_daemon && ok "the daemon starts again" || { notok "the daemon starts again"; diag "$(tail -20 "$logf")"; }
+  claude_does "$whole_check"
+  out="$(C run 2>"$work/after.err" </dev/null)"; claude_idle
+  same "the next run starts Claude on the whole copy" whole "$out"
+  settled "after the daemon died"
+  C rm >/dev/null 2>&1
+
+  # The daemon dies while the peck is checking the files out.
+  new_repo "$work/during"
+  head -c 60000000 /dev/urandom >big.bin
+  mkdir many; for i in $(seq 4000); do echo "$i" >"many/$i"; done
+  printf 'last\n' >zzz-last.txt
+  "$git_bin" add -A; "$git_bin" commit -qm one
+  id="$(id_of .)"
+  ws="$PELICAN_DATA_DIR/instances/peck-$id/workspace"
+  live0="$(calls live)"
+  C run >/dev/null 2>"$work/during.err" </dev/null & p1=$!
+  marker=no
+  for _ in $(seq 6000); do
+    if [[ -e $ws/.git/peck-partial && -d $ws/many ]]; then
+      kill -KILL "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
+      [[ -e $ws/.git/peck-partial ]] && marker=yes
+      break
+    fi
+    kill -0 "$p1" 2>/dev/null || break
+    sleep 0.01
+  done
+  wait "$p1"; rc1=$?
+  same "the daemon was killed in the middle of the checkout" yes "$marker"
+  [[ $rc1 -eq 1 && "$(calls live)" == "$live0" ]] && ok "a daemon killed during the checkout: Claude is not started" || { notok "daemon killed during the checkout (got $rc1)"; diag "$(cat "$work/during.err")"; }
+  restart_daemon && ok "the daemon starts again after that" || { notok "the daemon starts again after that"; diag "$(tail -20 "$logf")"; }
+  claude_does "$whole_check"
+  out="$(C run 2>"$work/during.err" </dev/null)"; claude_idle
+  same "the next run never starts Claude on half a copy" whole "$out"
+  same "every file is there" 4000 "$(P 'ls /workspace/many | wc -l' 2>&1)"
+  settled "after a cut checkout"
+  C rm >/dev/null 2>&1
+  cd "$work" || exit 1
+}
+
 # ---------------------------------------------------------------- get
 # Everything Claude could see, to compare before and after a download.
 peck_view='cd /workspace && { cat .git/HEAD; sha256sum .git/index .git/config; GIT_OPTIONAL_LOCKS=0 git status --porcelain -uall; git for-each-ref; git stash list; git count-objects -v; ls -A .git | sort; find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 sha256sum; }'
@@ -820,6 +973,7 @@ else
   echo "# stage E: what is copied, what comes back, and the guards"
   copies
   first_copy
+  receipts
   work_of_claude
   guards
   wakes
