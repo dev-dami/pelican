@@ -4340,7 +4340,7 @@ pub const Modules = struct {
 
     // ---- storage quota (storage.zig) ----
 
-    /// The per-instance limits in force (live; a reload changes them).
+    /// The per-instance limits in force.
     fn storageLimit(self: *Modules) u64 {
         return self.cfg.instance.storage_max;
     }
@@ -5123,7 +5123,7 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
     // start; the daemon never rewrites the operator's file.
     if (log_to) |lm| for (d.warnings) |w| if (std.mem.indexOf(u8, w, "is deprecated") != null)
         lm.say("config: {s}:{s}", .{ file, w });
-    // d5-mcp r1: the hooks file is part of the config: a reload (or start)
+    // d5-mcp r1: the hooks file is part of the config: a start
     // with one that a turn could not use is refused with the reason.
     if (turn_mod.checkHooksFile(why_a, cfg.agents.hooks_file)) |msg| {
         why.* = msg;
@@ -5783,7 +5783,7 @@ fn fmtMax(buf: []u8, v: u64) []const u8 {
 
 /// RLIMIT_FSIZE for instance processes (a backstop between scans, not the
 /// enforcement itself). Root: soft = hard = storage_max, so the instance
-/// cannot raise it (the daemon raises it on reload with prlimit as root).
+/// cannot raise it.
 /// Rootless: soft only, hard stays the daemon's, since raising a hard limit
 /// needs CAP_SYS_RESOURCE.
 fn fsizeRlimit(a: std.mem.Allocator, limit: u64) ![]const isolation.Rlimit {
@@ -5804,19 +5804,6 @@ fn fsizeValues(limit: u64) linux.rlimit {
 fn reasonText(a: std.mem.Allocator, i: *const storage.Inst) []const u8 {
     if (i.reason == .scan_failed) return std.fmt.allocPrint(a, "scan failed: {s}", .{i.last_error}) catch "scan failed";
     return i.reason.text();
-}
-
-/// RLIMIT_FSIZE soft = `limit` (0 = unlimited) for every process in the cgroup
-/// `cg_fd` (best effort: a process may exit or refuse meanwhile).
-fn setFsizeAll(cg_fd: i32, limit: u64) void {
-    const Each = struct {
-        lim: linux.rlimit,
-        fn each(c: @This(), line: []const u8) void {
-            const pid = std.fmt.parseInt(linux.pid_t, line, 10) catch return;
-            _ = linux.prlimit(pid, .FSIZE, &c.lim, null);
-        }
-    };
-    cgroup.eachProcTree(cg_fd, Each{ .lim = fsizeValues(limit) }, Each.each);
 }
 
 /// The handle of a child just launched. Its descriptors move to the handle

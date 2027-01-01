@@ -445,7 +445,7 @@ pub fn explainNoDaemon(ctx: anytype, a: std.mem.Allocator, own: []const u8, deni
         const ge = groupEntry(a, ctx.io, gid, user);
         const gname = if (ge.name.len > 0) ge.name else std.fmt.allocPrint(a, "{d}", .{gid}) catch "?";
         switch (groupStanding(gid, linux.getegid(), groups, ge.listed)) {
-            .in_session => try ctx.err.print(" You are in group '{s}', so the socket's mode refuses the group: set security.socket_group = \"{s}\" and restart the daemon (a reload does not change the socket).\n", .{ gname, gname }),
+            .in_session => try ctx.err.print(" You are in group '{s}', so the socket's mode refuses the group: set security.socket_group = \"{s}\" and restart the daemon.\n", .{ gname, gname }),
             .listed_not_in_session => try ctx.err.print(" You were added to group '{s}' after this login: log out and back in (or run `newgrp {s}`).\n", .{ gname, gname }),
             .not_member => try ctx.err.print(" You are not in group '{s}': run as root, or have an admin run `usermod -aG {s} {s}` and log in again.\n", .{ gname, gname, if (user.len > 0) user else "<user>" }),
         }

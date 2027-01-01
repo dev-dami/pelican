@@ -59,8 +59,8 @@ pub fn readCreds(m: *Modules, a: std.mem.Allocator, kind: agents.Kind, why: *Cre
 /// (an operator proxy that may hold the key itself) is allowed.
 pub fn noCredsMessage(kind: agents.Kind) []const u8 {
     return switch (kind) {
-        .claude => "no API key configured for claude: set [agents.creds] claude_api_key_file (or claude_oauth_token_file) in pelican.toml to a 0600 file owned by the daemon user, then run pelican config reload",
-        .codex => "no API key configured for codex: set [agents.creds] openai_api_key_file (or codex_auth_json_file) in pelican.toml to a 0600 file owned by the daemon user, then run pelican config reload",
+        .claude => "no API key configured for claude: set [agents.creds] claude_api_key_file (or claude_oauth_token_file) in pelican.toml to a 0600 file owned by the daemon user, then restart the daemon",
+        .codex => "no API key configured for codex: set [agents.creds] openai_api_key_file (or codex_auth_json_file) in pelican.toml to a 0600 file owned by the daemon user, then restart the daemon",
     };
 }
 
@@ -249,7 +249,7 @@ pub fn checkAgent(m: *Modules, a: std.mem.Allocator, name: []const u8) ?[]const 
         names.appendSlice(a, ", ") catch break;
         names.appendSlice(a, c.name) catch break;
     }
-    return std.fmt.allocPrint(a, "unknown agent '{s}': the adapters configured are {s} (add an [agents.<name>] table to pelican.toml and run pelican config reload)", .{ name, names.items }) catch "unknown agent";
+    return std.fmt.allocPrint(a, "unknown agent '{s}': the adapters configured are {s} (add an [agents.<name>] table to pelican.toml and restart the daemon)", .{ name, names.items }) catch "unknown agent";
 }
 
 /// The binary a turn of `ad` runs (host path, symlinks resolved).

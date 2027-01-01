@@ -147,18 +147,10 @@ probe() { # prints "<http status> <key the model saw>"
 new_key() { printf '%s\n' "$1" >"$PELICAN_CONFIG_DIR/claude.key.new"; chmod 600 "$PELICAN_CONFIG_DIR/claude.key.new"; mv "$PELICAN_CONFIG_DIR/claude.key.new" "$PELICAN_CONFIG_DIR/claude.key"; }
 old_key="sk-ant-fake-pecksorder-$$"
 got="$(probe)"; [[ $got == "200 $old_key" ]] && ok "Claude's gateway uses the key" || notok "before a new key: $got"
-new_key "sk-ant-fake-second-$$"; bounce
-got="$(probe)"; [[ $got == "200 sk-ant-fake-second-$$" ]] && ok "a new key and a reload: the live gateway uses it" || notok "after a new key and reload: $got"
 new_key "sk-ant-fake-third-$$"
 for _ in $(seq 15); do sleep 1; got="$(probe)"; [[ $got == "200 sk-ant-fake-third-$$" ]] && break; done
 [[ $got == "200 sk-ant-fake-third-$$" ]] && ok "a new key file with no reload is used within seconds" || notok "after a new key, no reload: $got"
 [[ -n $pid0 && "$(claude_pid)" == "$pid0" ]] && ok "the same Claude stayed open through it" || notok "Claude pid '$pid0' then '$(claude_pid)'"
-printf '\n[providers.anthropic]\ngrant = ["instance:0000000000000000"]\n' >>"$PELICAN_CONFIG_DIR/pelican.toml"; bounce
-sleep 1
-[[ -n $pid0 ]] && ! kill -0 "$pid0" 2>/dev/null && ok "a revoked grant ends the live Claude" || notok "Claude (pid $pid0) still runs after the grant was revoked"
-grep -q "claude ended: provider 'anthropic' is not granted" "$logf" && ok "and the log says why" || { notok "no reason in the log"; diag "$(grep -a 'peck live' "$logf" | tail -5)"; }
-cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; new_key "$old_key"; bounce
-run_ok "Claude starts again once granted"
 
 out="$(P hibernate "$inst" 2>&1)" && ok "hibernate" || { notok "hibernate"; diag "$out"; }
 run_ok "after hibernate"

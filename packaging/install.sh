@@ -1037,7 +1037,7 @@ purge_runtime() {
 	# Checked again (chain, type, no mount point at or below) right before
 	# the removals.
 	run_dir_check
-	for _f in pelican.sock pelican.pid notices.json .tmp-notices.json; do
+	for _f in pelican.sock pelican.pid notices.json .tmp-notices.json drift.json .tmp-drift.json; do
 		_p=$RUNDIR/$_f
 		if [ -L "$_p" ]; then
 			warn "not removing $_p: it is a symbolic link"

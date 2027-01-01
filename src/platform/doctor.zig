@@ -705,7 +705,7 @@ pub fn keyFileChecks(arena: std.mem.Allocator, checks: []const Check, ag_opt: ?c
         const i = idx orelse {
             if (it.base_url.len > 0) {
                 try l.append(arena, .{ .name = name, .status = .ok, .detail = try f(arena, "no key file; agents.{s}_base_url is set (the endpoint there must hold the key)", .{it.agent}) });
-            } else try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "no API key configured for {s}: its turns are refused", .{it.agent}), .hint = try f(arena, "set [agents.creds] {s} = \"/path/to/key\" (mode 0600, owned by the daemon user) in pelican.toml, then pelican config reload", .{it.keys[0]}) });
+            } else try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "no API key configured for {s}: its turns are refused", .{it.agent}), .hint = try f(arena, "set [agents.creds] {s} = \"/path/to/key\" (mode 0600, owned by the daemon user) in pelican.toml, then restart the daemon", .{it.keys[0]}) });
             continue;
         };
         const key = it.keys[i];

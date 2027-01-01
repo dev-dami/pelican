@@ -295,8 +295,7 @@ pub const AgentAdapter = struct {
 /// `[limits]` (card dx-limits, ADR 0002 §7): protocol limits as operator
 /// ceilings. Each v0.2 constant is the default of a key here, so the
 /// defaults reproduce v0.2; a client asks per connection in `hello.limits`
-/// and gets `min(asked, ceiling)`. Read live on every request (a reload
-/// applies to new requests; requests in flight keep what they started with).
+/// and gets `min(asked, ceiling)`. Read on every request.
 pub const Limits = struct {
     /// Daemon connections open at once.
     max_connections: u32 = 4096,

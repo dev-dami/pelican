@@ -399,8 +399,7 @@ pub const Status = struct {
     active: u32,
     total: u32,
     data_dir: []const u8 = "",
-    /// The config file this daemon loads on reload (`config set` reloads
-    /// only when it wrote this file).
+    /// The config file this daemon loaded.
     config_path: []const u8 = "",
     /// Modules that are still stubs or failed to start ("cgroup: ...").
     degraded: []const []const u8 = &.{},
@@ -563,7 +562,7 @@ pub const Backend = struct {
         /// `peck.allow`: let `instance` reach one more domain.
         peck_allow: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, domain: []const u8) Outcome([]const []const u8) = null,
         /// dx-limits: the live `[limits]` and the effective default turn
-        /// timeout (read per request, so a reload applies to new requests).
+        /// timeout (read per request).
         /// null = built-in defaults.
         limits: ?*const fn (ptr: *anyopaque) LiveLimits = null,
         /// dx-limits: finish a streamed upload's temp file in the workspace
