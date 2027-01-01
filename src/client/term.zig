@@ -12,12 +12,14 @@ const Ctx = @import("../ctx.zig").Ctx;
 const protocol = @import("../protocol/root.zig");
 const root = @import("root.zig");
 const Client = root.Client;
+/// `pelican peck live` / `allow` (shares the helpers below).
+pub const live = @import("live.zig");
 
 const usage = "pelican term <name> [<proc>] [-- <command> [args...]]";
 /// Ctrl-]: detach.
 const detach_key: u8 = 0x1d;
 
-fn connect(ctx: *Ctx, a: std.mem.Allocator) !?Client {
+pub fn connect(ctx: *Ctx, a: std.mem.Allocator) !?Client {
     const socks = try root.socketCandidates(a, ctx.env);
     var denied: ?[]const u8 = null;
     var rej: Client.Rejection = .{};
@@ -42,15 +44,17 @@ fn connect(ctx: *Ctx, a: std.mem.Allocator) !?Client {
     return null;
 }
 
-fn winSize(fd: i32) ?struct { rows: u16, cols: u16 } {
+pub const Size = struct { rows: u16, cols: u16 };
+
+pub fn winSize(fd: i32) ?Size {
     var ws: std.posix.winsize = undefined;
     if (linux.errno(linux.ioctl(fd, linux.T.IOCGWINSZ, @intFromPtr(&ws))) != .SUCCESS or ws.row == 0 or ws.col == 0) return null;
     return .{ .rows = @min(ws.row, 1000), .cols = @min(ws.col, 1000) };
 }
 
-const Raw = struct {
+pub const Raw = struct {
     saved: linux.termios,
-    fn enter() ?Raw {
+    pub fn enter() ?Raw {
         var t: linux.termios = undefined;
         if (linux.errno(linux.tcgetattr(0, &t)) != .SUCCESS) return null;
         const saved = t;
@@ -76,12 +80,12 @@ const Raw = struct {
         if (linux.errno(linux.tcsetattr(0, .NOW, &t)) != .SUCCESS) return null;
         return .{ .saved = saved };
     }
-    fn leave(r: *const Raw) void {
+    pub fn leave(r: *const Raw) void {
         _ = linux.tcsetattr(0, .NOW, &r.saved);
     }
 };
 
-const Input = struct {
+pub const Input = struct {
     c: *Client,
     gpa: std.mem.Allocator,
     inst: []const u8,
@@ -90,6 +94,21 @@ const Input = struct {
     attach_fd: i32,
     tty: bool,
     detached: std.atomic.Value(bool) = .init(false),
+    /// The local end going away (EOF, HUP, a lost daemon) only detaches:
+    /// the process gets no end of input and runs on (`pelican peck live`).
+    detach_only: bool = false,
+    /// With `detach_only`: the daemon connection was lost.
+    lost: std.atomic.Value(bool) = .init(false),
+    /// With `detach_only`: the window size already sent.
+    sent_size: ?Size = null,
+    /// Set by the owner to end the thread before joining it.
+    stop: std.atomic.Value(bool) = .init(false),
+    in_fd: i32 = 0,
+
+    fn detach(in: *Input) void {
+        in.detached.store(true, .release);
+        _ = linux.shutdown(in.attach_fd, linux.SHUT.RDWR);
+    }
 
     fn send(in: *Input, a: std.mem.Allocator, data: []const u8, eof: bool) bool {
         var o = protocol.Obj.init(a);
@@ -103,7 +122,7 @@ const Input = struct {
         return r.@"error" == null;
     }
 
-    fn resize(in: *Input, a: std.mem.Allocator, rows: u16, cols: u16) void {
+    pub fn resize(in: *Input, a: std.mem.Allocator, rows: u16, cols: u16) void {
         var o = protocol.Obj.init(a);
         o.str(a, "instance", in.inst) catch return;
         o.str(a, "proc", in.proc) catch return;
@@ -119,7 +138,8 @@ const Input = struct {
         return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
     }
 
-    fn run(in: *Input) void {
+    pub fn run(in: *Input) void {
+        if (in.detach_only) return in.runDetachOnly();
         var last = if (in.tty) winSize(0) else null;
         var buf: [4096]u8 = undefined;
         // The input connection carries nothing while nobody types: ping it
@@ -162,12 +182,82 @@ const Input = struct {
             if (!in.send(a, data, false)) return;
         }
     }
+
+    /// One `proc.input`: how many bytes of `data` the pty took now.
+    /// error.Refused: the daemon said no (the process has ended).
+    fn sendSome(in: *Input, a: std.mem.Allocator, data: []const u8) !usize {
+        var o = protocol.Obj.init(a);
+        try o.str(a, "instance", in.inst);
+        try o.str(a, "proc", in.proc);
+        const enc = std.base64.standard.Encoder;
+        try o.str(a, "data", enc.encode(try a.alloc(u8, enc.calcSize(data.len)), data));
+        const r = try in.c.call(a, .proc_input, o.value());
+        if (r.@"error" != null) return error.Refused;
+        const written = protocol.getU64(r.result orelse return data.len, "written") orelse return data.len;
+        return @intCast(@min(written, data.len));
+    }
+
+    /// `run` for `detach_only`. Bytes the pty has no room for yet wait here, so
+    /// Ctrl-] is still read while the process is not reading.
+    fn runDetachOnly(in: *Input) void {
+        var last = in.sent_size;
+        var buf: [16 * 1024]u8 = undefined;
+        var len: usize = 0;
+        var refused = false;
+        var last_call = nowMs();
+        while (!in.stop.load(.acquire)) {
+            var ar = std.heap.ArenaAllocator.init(in.gpa);
+            defer ar.deinit();
+            const a = ar.allocator();
+            if (in.tty) if (winSize(in.in_fd)) |ws| if (last == null or ws.rows != last.?.rows or ws.cols != last.?.cols) {
+                last = ws;
+                in.resize(a, ws.rows, ws.cols);
+            };
+            var stalled = false;
+            if (len > 0) {
+                const n = in.sendSome(a, buf[0..len]) catch |e| switch (e) {
+                    // The attach stream reports how it ended.
+                    error.Refused => blk: {
+                        refused = true;
+                        break :blk len;
+                    },
+                    else => return in.loseDaemon(),
+                };
+                std.mem.copyForwards(u8, buf[0 .. len - n], buf[n..len]);
+                len -= n;
+                stalled = len > 0;
+                last_call = nowMs();
+            } else if (nowMs() - last_call >= keepalive_ms) {
+                _ = in.c.call(a, .ping, protocol.Obj.init(a).value()) catch return in.loseDaemon();
+                last_call = nowMs();
+            }
+            var pfd = [1]linux.pollfd{.{ .fd = in.in_fd, .events = if (len < buf.len) linux.POLL.IN else 0, .revents = 0 }};
+            const pr = linux.poll(&pfd, 1, if (stalled) 20 else 250);
+            if (linux.errno(pr) != .SUCCESS or pr == 0) continue;
+            if (pfd[0].revents & linux.POLL.IN == 0) return in.detach();
+            const n = linux.read(in.in_fd, buf[len..].ptr, buf.len - len);
+            if (linux.errno(n) == .INTR or linux.errno(n) == .AGAIN) continue;
+            if (linux.errno(n) != .SUCCESS or n == 0) return in.detach();
+            if (in.tty) if (std.mem.indexOfScalar(u8, buf[len..][0..n], detach_key)) |k| {
+                if (len + k > 0 and !refused) _ = in.sendSome(a, buf[0 .. len + k]) catch {};
+                return in.detach();
+            };
+            if (!refused) len += n;
+        }
+    }
+
+    fn loseDaemon(in: *Input) void {
+        // `stop` means the owner shut this connection down on purpose.
+        if (in.stop.load(.acquire)) return;
+        in.lost.store(true, .release);
+        in.detach();
+    }
 };
 
 /// Below every idle_connection_ms a deployment would plausibly set (default 60 s).
 const keepalive_ms: i64 = 15_000;
 
-fn onChunk(_: ?*anyopaque, m: protocol.Message) void {
+pub fn onChunk(_: ?*anyopaque, m: protocol.Message) void {
     switch (m) {
         .chunk => |c| {
             var off: usize = 0;
@@ -266,4 +356,8 @@ pub fn cmdTerm(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const res = r.result orelse return 0;
     const code = protocol.getU64(res, "exit_code") orelse 0;
     return @intCast(@min(code, 255));
+}
+
+test {
+    _ = live;
 }

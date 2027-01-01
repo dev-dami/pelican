@@ -34,6 +34,7 @@ const admission = @import("admission.zig");
 const storage = @import("storage.zig");
 const harness = @import("harness.zig");
 const session_mod = @import("session.zig");
+const interactive = @import("interactive.zig");
 const store = @import("../store/root.zig");
 const Modules = modules.Modules;
 
@@ -66,9 +67,11 @@ pub fn gatewayToken(m: *Modules, name: []const u8) !gateway.Token {
     return t;
 }
 
-/// Revoke the instance's token (and its running turn's gateway, if any).
+/// Revoke the instance's token (and the gateway of its running turn or
+/// live Claude, if any).
 pub fn revokeToken(m: *Modules, name: []const u8) void {
     if (m.turns.map.get(name)) |t| if (t.gw) |g| g.revoke();
+    interactive.revoke(m, name);
     if (m.turns.tokens.fetchRemove(name)) |kv| {
         var v = kv.value;
         std.crypto.secureZero(u8, &v);
@@ -992,7 +995,7 @@ test "jf2-root2: ENOSPC / EDQUOT name the instance limit only from live usage vs
 
 /// `instances/<n>/agent`, created if missing, pinned (no symlinks) and
 /// handed to the instance uid. Caller closes the fd.
-fn openHome(m: *Modules, name: []const u8, uid: u32, gid: u32) !i32 {
+pub fn openHome(m: *Modules, name: []const u8, uid: u32, gid: u32) !i32 {
     var b: [160]u8 = undefined;
     const rel = std.fmt.bufPrintZ(&b, "instances/{s}/agent", .{name}) catch return error.BadPath;
     const mk = linux.mkdirat(m.data_fd, rel, 0o700);
@@ -1010,7 +1013,7 @@ fn openHome(m: *Modules, name: []const u8, uid: u32, gid: u32) !i32 {
 
 /// Remove `path` beneath the home fd if it is there (no symlink followed,
 /// nothing outside the home touched).
-fn unlinkHomeFile(home_fd: i32, path: []const u8) !void {
+pub fn unlinkHomeFile(home_fd: i32, path: []const u8) !void {
     const dir_part = std.fs.path.dirname(path) orelse "";
     const base = std.fs.path.basename(path);
     var nb: [256]u8 = undefined;
@@ -1037,7 +1040,7 @@ fn unlinkHomeFile(home_fd: i32, path: []const u8) !void {
 /// every step stays beneath it and follows no symlink (openat2), the file
 /// is written to a fresh temp name and renamed over (never through) what
 /// is there, and new entries go to the instance uid. Secret files are 0600.
-fn writeHomeFile(home_fd: i32, f: agents.File, uid: u32, gid: u32) !void {
+pub fn writeHomeFile(home_fd: i32, f: agents.File, uid: u32, gid: u32) !void {
     const root_daemon = linux.geteuid() == 0;
     var dir = home_fd;
     defer if (dir != home_fd) fsx.closeFd(dir);
@@ -1124,6 +1127,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         ad.prompt;
     if (delivery == .argv and req.prompt.len > max_prompt)
         return failMsg(a, protocol.code.too_large, "prompt is {d} bytes; agent '{s}' takes its prompt on argv, at most {d} bytes (one command-line argument); set prompt = \"stdin\" or \"file\" in [agents.{s}] for larger prompts", .{ req.prompt.len, ad.name, max_prompt, ad.name });
+    // One agent per instance: a live Claude holds it.
+    if (interactive.isLive(m, name)) return be.fail(H, protocol.code.busy, interactive.busy_msg);
     // Notices for the turn's client, sent before the CLI's first event.
     var notices: std.ArrayList([]const u8) = .empty;
     if (meta.state == .evicted) {
@@ -2380,6 +2385,7 @@ pub const usage_save_ms: i64 = 5000;
 /// end never counts twice). Called from the daemon tick: a daemon crash
 /// mid-turn loses at most usage_save_ms of spend from the daily budget.
 pub fn persistUsage(m: *Modules, a: std.mem.Allocator, now_ms: i64) void {
+    interactive.persistUsage(m, now_ms);
     var it = m.turns.map.valueIterator();
     while (it.next()) |tp| {
         const t = tp.*;

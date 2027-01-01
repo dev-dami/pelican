@@ -435,6 +435,7 @@ pub fn onStart(m: *Modules, name: []const u8, pid: linux.pid_t) void {
     const p = policyOf(m, name);
     if (p.mode != .isolated) {
         onStop(m, name); // a stale run of an earlier launch
+        if (p.mode == .deny) restorePeck(m, name);
         return;
     }
     const ns = openNetns(pid) orelse {
@@ -464,6 +465,7 @@ pub fn onStart(m: *Modules, name: []const u8, pid: linux.pid_t) void {
 /// a daemon restart): `netns_fd` is taken over.
 pub fn onStartFd(m: *Modules, name: []const u8, netns_fd: i32) void {
     const p = policyOf(m, name);
+    if (p.mode == .deny) restoreAdopted(m, name, netns_fd);
     if (p.mode != .isolated or m.net.runs.contains(name)) {
         fsx.closeFd(netns_fd);
         return;
@@ -635,6 +637,236 @@ pub fn deinit(m: *Modules) void {
     var pi = m.net.peer_ix.keyIterator();
     while (pi.next()) |k| m.gpa.free(k.*);
     m.net.peer_ix.deinit(m.gpa);
+}
+
+// ---------------------------------------------------------------- peck grants
+//
+// `pelican peck allow`: a Claude peck whose network is the default "deny"
+// gets a CONNECT proxy of its own (public_only) in its net namespace that
+// reaches exactly the granted domains. The list is daemon-owned, in
+// `instances/<n>/peck-allow`, one domain per line.
+
+pub const grants_file = "peck-allow";
+pub const max_grants = 64;
+const max_grants_bytes = max_grants * (egress.policy.max_host + 1);
+
+/// `raw` as one lowercase DNS name without a trailing dot; null = not one
+/// (wildcard, IP literal, URL, port, single label, localhost, bad labels).
+pub fn peckDomain(a: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]const u8 {
+    const h = if (std.mem.endsWith(u8, raw, ".")) raw[0 .. raw.len - 1] else raw;
+    if (std.mem.endsWith(u8, h, ".") or !egress.policy.validHostName(h)) return null;
+    const dot = std.mem.lastIndexOfScalar(u8, h, '.') orelse return null;
+    // A top-level domain starts with a letter: no IPv4 spelling does.
+    const tld = h[dot + 1 ..];
+    if (!std.ascii.isAlphabetic(tld[0]) or std.ascii.eqlIgnoreCase(tld, "localhost")) return null;
+    return try std.ascii.allocLowerString(a, h);
+}
+
+fn isDefaultName(n: []const u8) bool {
+    return n.len == 0 or std.mem.eql(u8, n, config.net.default_name);
+}
+
+/// CONNECT ports of the dedicated proxy of an instance on network `n`; null =
+/// it takes none: only the default policy in mode deny is widened by grants,
+/// never a network the config names or restricts to other owners.
+fn grantPorts(cfg: *const config.Config, n: []const u8, owner: u32) ?[]const u16 {
+    if (!isDefaultName(n)) return null;
+    const p = defaultPolicy(cfg);
+    if (p.mode != .deny or !ownerMay(p, owner)) return null;
+    const ports = p.ports orelse return &config.net.default_ports;
+    return if (ports.len == 0) null else ports;
+}
+
+/// Whether the configured network already lets the instance reach `domain`.
+fn alreadyReaches(cfg: *const config.Config, n: []const u8, owner: u32, domain: []const u8) bool {
+    const p = effectivePolicy(cfg, n, owner);
+    if (p.mode == .host) return true;
+    if (p.mode != .isolated or p.outbound == .none or !egress.policy.portAllowed(p.ports, 443)) return false;
+    return p.outbound == .public or (egress.policy.Policy{ .allow = p.allow }).match(domain) != .none;
+}
+
+fn containsDomain(list: []const []const u8, d: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, d)) return true;
+    return false;
+}
+
+/// The saved grants of `name` (none when there is no file). A file that is
+/// not exactly what `writeGrants` writes is refused whole: error.BadGrants.
+pub fn readGrants(data_fd: i32, a: std.mem.Allocator, name: []const u8) error{ OutOfMemory, BadGrants }![]const []const u8 {
+    var pb: [160]u8 = undefined;
+    const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/" ++ grants_file, .{name}) catch return error.BadGrants;
+    const r = fsx.openat2(data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    if (linux.errno(r) == .NOENT) return &.{};
+    if (linux.errno(r) != .SUCCESS) return error.BadGrants;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    const st = fsx.fstat(fd) catch return error.BadGrants;
+    if (st.mode & linux.S.IFMT != linux.S.IFREG or st.size > max_grants_bytes) return error.BadGrants;
+    const buf = try a.alloc(u8, max_grants_bytes + 1);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const k = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(k) == .INTR) continue;
+        if (linux.errno(k) != .SUCCESS) return error.BadGrants;
+        if (k == 0) break;
+        n += k;
+    }
+    if (n == 0) return &.{};
+    if (n > max_grants_bytes or buf[n - 1] != '\n') return error.BadGrants;
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, buf[0 .. n - 1], '\n');
+    while (lines.next()) |line| {
+        const d = (try peckDomain(a, line)) orelse return error.BadGrants;
+        if (!std.mem.eql(u8, d, line) or containsDomain(out.items, d) or out.items.len == max_grants) return error.BadGrants;
+        try out.append(a, d);
+    }
+    return out.items;
+}
+
+fn writeGrants(m: *Modules, a: std.mem.Allocator, name: []const u8, list: []const []const u8) !void {
+    var pb: [160]u8 = undefined;
+    var tb: [170]u8 = undefined;
+    const fin = try std.fmt.bufPrintZ(&pb, "instances/{s}/" ++ grants_file, .{name});
+    const tmp = try std.fmt.bufPrintZ(&tb, "instances/{s}/" ++ grants_file ++ ".tmp", .{name});
+    var out: std.ArrayList(u8) = .empty;
+    for (list) |d| try out.print(a, "{s}\n", .{d});
+    try @import("turn.zig").writeFileAtomic(m, tmp, fin, out.items);
+}
+
+fn isClaudePeck(m: *Modules, a: std.mem.Allocator, name: []const u8) bool {
+    const s = @import("session.zig").read(m, a, name, @import("session.zig").default_name) orelse return false;
+    return std.mem.eql(u8, s.kind, "claude");
+}
+
+/// Never `allow` without `public_only`: an empty list would be "any host".
+fn grantOptions(m: *Modules, list: []const []const u8, ports: []const u16) egress.proxy.Options {
+    return .{
+        .allow = list,
+        .public_only = true,
+        .ports = ports,
+        .rate_bps = m.cfg.host.network_bandwidth,
+        .global_max = m.cfg.security.egress_max_connections,
+    };
+}
+
+/// The dedicated proxy in the holder's own net namespace (the one it was
+/// launched with, never the host's).
+fn startGrantProxy(m: *Modules, name: []const u8, pid: linux.pid_t, net_id: ?egress.proxy.NsId, list: []const []const u8, ports: []const u16) !*egress.Proxy {
+    const ns = net_id orelse return error.NoOwnNetns;
+    const host = egress.proxy.NsId.ofPath("/proc/self/ns/net") orelse return error.NoOwnNetns;
+    if (ns.eql(host)) return error.NoOwnNetns;
+    const lfd = try m.listenInChildNs(name, pid, ns, egress.default_port);
+    return egress.Proxy.startOn(m.gpa, lfd, grantOptions(m, list, ports));
+}
+
+/// A new holder of a Claude peck (onStart): bring its grants back.
+fn restorePeck(m: *Modules, name: []const u8) void {
+    const holder = m.procs.getPtr(name) orelse return;
+    if (holder.egress != null) return;
+    const ports = grantPorts(&m.cfg, netName(m, name), m.owners.get(name) orelse linux.geteuid()) orelse return;
+    var ar = std.heap.ArenaAllocator.init(m.gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const list = readGrants(m.data_fd, a, name) catch |e| {
+        m.say("net: {s}: its allowed domains were not restored ({s}); it reaches none", .{ name, @errorName(e) });
+        return;
+    };
+    if (list.len == 0 or !isClaudePeck(m, a, name)) return;
+    holder.egress = startGrantProxy(m, name, holder.child.pid, holder.net_id, list, ports) catch |e| {
+        m.say("net: {s}: proxy for its allowed domains not started ({s}); it reaches none", .{ name, @errorName(e) });
+        return;
+    };
+}
+
+/// A Claude peck re-adopted after a daemon restart (`netns_fd` verified by
+/// the caller, which keeps it). Its proxy starts even with nothing granted:
+/// this is the only time its namespace is at hand, and a later allow needs it.
+fn restoreAdopted(m: *Modules, name: []const u8, netns_fd: i32) void {
+    const slot = m.adopted.getPtr(name) orelse return;
+    if (slot.* != null) return;
+    const ports = grantPorts(&m.cfg, netName(m, name), m.owners.get(name) orelse linux.geteuid()) orelse return;
+    var ar = std.heap.ArenaAllocator.init(m.gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    if (!isClaudePeck(m, a, name)) return;
+    const list: []const []const u8 = readGrants(m.data_fd, a, name) catch |e| blk: {
+        m.say("net: {s}: its allowed domains were not restored ({s}); it reaches none", .{ name, @errorName(e) });
+        break :blk &.{};
+    };
+    const host = egress.proxy.NsId.ofPath("/proc/self/ns/net") orelse return;
+    const got = egress.proxy.NsId.ofFd(netns_fd) orelse return;
+    if (got.eql(host)) return;
+    var userns: i32 = -1;
+    defer fsx.closeFd(userns);
+    if (linux.geteuid() != 0) {
+        const urc = linux.ioctl(netns_fd, ns_get_userns, 0);
+        if (linux.errno(urc) != .SUCCESS) return;
+        userns = @intCast(urc);
+    }
+    const lfd = egress.proxy.listenInNetns(netns_fd, userns, egress.default_port, got) catch |e| {
+        m.say("net: {s}: proxy for its allowed domains not restored ({s})", .{ name, @errorName(e) });
+        return;
+    };
+    slot.* = egress.Proxy.startOn(m.gpa, lfd, grantOptions(m, list, ports)) catch null;
+}
+
+/// `peck.allow` (the server checked ownership): add one domain to what the
+/// Claude peck `name` may reach, live and for its later launches. Nothing is
+/// restarted.
+pub fn allowPeck(m: *Modules, a: std.mem.Allocator, name: []const u8, domain: []const u8) be.Outcome(void) {
+    const R = void;
+    const oom = be.fail(R, protocol.code.internal, "out of memory");
+    const d = (peckDomain(a, domain) catch return oom) orelse return be.fail(R, protocol.code.bad_params, "expected one DNS domain");
+    _ = m.st.get(name) catch return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "no instance '{s}'", .{name}) catch "no such instance");
+    if (!isClaudePeck(m, a, name)) return be.fail(R, protocol.code.invalid_state, std.fmt.allocPrint(a, "'{s}' is not a Claude peck", .{name}) catch "not a Claude peck");
+    const owner = m.owners.get(name) orelse linux.geteuid();
+    const n = netName(m, name);
+    const ports = grantPorts(&m.cfg, n, owner) orelse {
+        if (alreadyReaches(&m.cfg, n, owner, d)) return .{ .ok = {} };
+        return be.fail(R, protocol.code.permission_denied, "the server's network config decides what this peck reaches; it does not take added domains");
+    };
+    const no_netns = "this host gave the peck no network of its own, so no domain can be allowed";
+    if (m.net_fallback.contains(name)) return be.fail(R, protocol.code.unsupported, no_netns);
+    const have = readGrants(m.data_fd, a, name) catch |e| switch (e) {
+        error.OutOfMemory => return oom,
+        error.BadGrants => return be.fail(R, protocol.code.internal, "the peck's saved domain list is damaged; nothing was changed"),
+    };
+    var list = have;
+    if (!containsDomain(have, d)) {
+        if (have.len >= max_grants) return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "a peck can allow at most {d} domains", .{max_grants}) catch "too many domains");
+        list = std.mem.concat(a, []const u8, &.{ have, &.{d} }) catch return oom;
+    }
+
+    // The running peck, if any. Everything that can fail happens before the
+    // running proxy changes; a proxy started here is stopped if saving fails.
+    const holder = m.procs.getPtr(name);
+    const running: ?*egress.Proxy = if (holder) |h| h.egress else if (m.adopted.get(name)) |px|
+        px orelse return be.fail(R, protocol.code.invalid_state, "cannot reach the running peck's network after the daemon restart; hibernate and resume it, then allow again")
+    else
+        null;
+    // A proxy the config gave it is left alone.
+    const ours: ?*egress.Proxy = if (running) |px| (if (px.opts.public_only) px else null) else null;
+    var next: ?egress.proxy.AllowList = if (ours != null) (egress.proxy.AllowList.init(m.gpa, list) catch return oom) else null;
+    defer if (next) |*x| x.arena.deinit();
+    var fresh: ?*egress.Proxy = null;
+    defer if (fresh) |px| px.stop();
+    if (holder) |h| if (h.egress == null) {
+        fresh = startGrantProxy(m, name, h.child.pid, h.net_id, list, ports) catch |e| switch (e) {
+            error.NoOwnNetns => return be.fail(R, protocol.code.unsupported, no_netns),
+            else => return be.fail(R, protocol.code.internal, std.fmt.allocPrint(a, "cannot start the peck's proxy ({s}); nothing was changed", .{@errorName(e)}) catch "cannot start the peck's proxy"),
+        };
+    };
+    writeGrants(m, a, name, list) catch |e|
+        return be.fail(R, protocol.code.internal, std.fmt.allocPrint(a, "cannot save the peck's domain list ({s}); nothing was changed", .{@errorName(e)}) catch "cannot save the domain list");
+    if (ours) |px| {
+        px.swapAllow(next.?);
+        next = null;
+    }
+    if (fresh) |px| {
+        holder.?.egress = px;
+        fresh = null;
+    }
+    return .{ .ok = {} };
 }
 
 // ---------------------------------------------------------------- port forwards
@@ -1098,4 +1330,63 @@ test "p6-fix: port forwards round-trip through the ports file text" {
     try std.testing.expect(parseFwdLine("22 token short 127.0.0.1 1 1", &nm) == null);
     try std.testing.expect(parseFwdLine("22 private - ::1 1 1", &nm) == null);
     try std.testing.expect(parseFwdLine("22 private - 127.0.0.1 1 1 extra", &nm) == null);
+}
+
+test "pecks live: allow takes one DNS domain, lowercased" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try std.testing.expectEqualStrings("example.com", (try peckDomain(a, "Example.COM.")).?);
+    try std.testing.expectEqualStrings("a-1.b.co", (try peckDomain(a, "a-1.b.co")).?);
+    for ([_][]const u8{
+        "",          "example.com..",   "com",          "localhost",    "a.localhost",
+        "*.a.com",   "*",               "127.0.0.1",    "127.1",        "127.0.0.0x1",
+        "::1",       "[::1]",           "http://a.com", "a.com/x",      "a.com:443",
+        "u@a.com",   "a b.com",         " a.com",       "-a.com",       "a..com",
+        "a.com\n",   "a.com\nb.com",
+    }) |bad| try std.testing.expect((try peckDomain(a, bad)) == null);
+}
+
+test "pecks live: grants persist; a damaged list grants nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.createDirPath(std.testing.io, "instances/peck-x");
+    // writeFileAtomic only reads data_fd.
+    const m = try a.create(Modules);
+    m.data_fd = tmp.dir.handle;
+
+    try std.testing.expectEqual(@as(usize, 0), (try readGrants(m.data_fd, a, "peck-x")).len);
+    try writeGrants(m, a, "peck-x", &.{ "example.com", "github.com" });
+    const got = try readGrants(m.data_fd, a, "peck-x");
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("example.com", got[0]);
+    try std.testing.expectEqualStrings("github.com", got[1]);
+
+    for ([_][]const u8{ "*\n", "example.com\nExample.org\n", "a.com\na.com\n", "a.com", "a.com\n\n", "10.0.0.1\n" }) |bad| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "instances/peck-x/" ++ grants_file, .data = bad });
+        try std.testing.expectError(error.BadGrants, readGrants(m.data_fd, a, "peck-x"));
+    }
+    try tmp.dir.deleteFile(std.testing.io, "instances/peck-x/" ++ grants_file);
+    try tmp.dir.symLink(std.testing.io, "/etc/hostname", "instances/peck-x/" ++ grants_file, .{});
+    try std.testing.expectError(error.BadGrants, readGrants(m.data_fd, a, "peck-x"));
+}
+
+test "pecks live: only the default deny network takes grants" {
+    // The dispatch that calls allowPeck may not be wired yet: analyze it here.
+    _ = &allowPeck;
+    var cfg: config.Config = .{};
+    cfg.security.network = .deny;
+    try std.testing.expectEqualSlices(u16, &.{443}, grantPorts(&cfg, "", 1000).?);
+    try std.testing.expectEqualSlices(u16, &.{443}, grantPorts(&cfg, "default", 1000).?);
+    try std.testing.expect(grantPorts(&cfg, "other", 1000) == null);
+    try std.testing.expect(!alreadyReaches(&cfg, "", 1000, "example.com"));
+    cfg.security.network = .allow;
+    try std.testing.expect(grantPorts(&cfg, "", 1000) == null);
+    try std.testing.expect(alreadyReaches(&cfg, "", 1000, "example.com"));
+    cfg.security.egress_allow = &.{"github.com"};
+    try std.testing.expect(alreadyReaches(&cfg, "", 1000, "github.com"));
+    try std.testing.expect(!alreadyReaches(&cfg, "", 1000, "example.com"));
 }
