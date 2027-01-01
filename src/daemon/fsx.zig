@@ -1123,8 +1123,16 @@ test "workspace opens from the data dir fd; a symlinked instance dir is refused"
     try testing.expectError(error.NotFound, openWorkspace(data, "missing", false));
 }
 
-/// Every entry under `path` with its mode and contents, in name order.
-fn testSnapshot(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+fn testMtime(a: std.mem.Allocator, dirfd: i32, name: []const u8) ![]const u8 {
+    var x: linux.Statx = undefined;
+    const r = linux.statx(dirfd, try a.dupeZ(u8, name), linux.AT.SYMLINK_NOFOLLOW, .{ .MTIME = true }, &x);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    return std.fmt.allocPrint(a, "{d}.{d:0>9}", .{ x.mtime.sec, x.mtime.nsec });
+}
+
+/// Every entry under `path`, and `path` itself, with mode, inode, mtime and
+/// contents, in name order.
+pub fn testSnapshot(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
     var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
     var lines: std.ArrayList([]const u8) = .empty;
@@ -1134,7 +1142,7 @@ fn testSnapshot(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 
         var b: [1024]u8 = undefined;
         const st = (try lstatAt(dir.handle, try toZ(&b, e.path))).?;
         const data = if (linux.S.ISREG(st.mode)) try dir.readFileAlloc(io, e.path, a, .limited(1 << 16)) else "";
-        try lines.append(a, try std.fmt.allocPrint(a, "{s} {o} {d} {s}", .{ e.path, st.mode, st.ino, data }));
+        try lines.append(a, try std.fmt.allocPrint(a, "{s} {o} {d} {s} {s}", .{ e.path, st.mode, st.ino, try testMtime(a, dir.handle, e.path), data }));
     }
     std.mem.sort([]const u8, lines.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
@@ -1142,7 +1150,7 @@ fn testSnapshot(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 
         }
     }.lt);
     const self = (try lstatAt(linux.AT.FDCWD, try toZ(try a.alloc(u8, path.len + 1), path))).?;
-    try lines.append(a, try std.fmt.allocPrint(a, ". {o}", .{self.mode}));
+    try lines.append(a, try std.fmt.allocPrint(a, ". {o} {d} {s}", .{ self.mode, self.ino, try testMtime(a, linux.AT.FDCWD, path) }));
     return std.mem.join(a, "\n", lines.items);
 }
 
@@ -1285,4 +1293,41 @@ test "FORMAT: a data dir another process holds is error.Locked" {
     }
     try testing.expectError(error.Locked, openDataDir(a, io, t.path, &why));
     try testing.expect(std.mem.indexOf(u8, why, "locked") != null);
+}
+
+test "finding 4: instances with profile or lifecycle records are refused by name, unchanged; without them it opens" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const root = try tmpDir(a, "fmt-records");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const t = try TestData.make(a, root, "data");
+    try t.file("FORMAT", "format = 4\n");
+    try t.file("instances/small/meta.json", "{}");
+    try t.file("instances/small/profile", "profile=restricted\npids_max=64\n");
+    try t.file("instances/hand/lifecycle", "name=manual\nmode=manual\n");
+    try t.file("instances/plain/meta.json", "{}");
+    // Half-made or half-destroyed dirs are never adopted.
+    try t.file("instances/.trash-x/profile", "p");
+    try t.refused(error.UnsupportedRecords, "instances with profile or lifecycle records, which this version does not apply (they would get other limits and resume rules): 'hand' (lifecycle), 'small' (profile). Start the old version again and finish with them there, or destroy them there (`pelican destroy <name>`), then start this version");
+    try t.dir.deleteTree(io, "instances/small");
+    try t.dir.deleteTree(io, "instances/hand");
+    try t.opened();
+}
+
+test "finding 6: a start that loses the lock changes nothing, and one that fails the check under the lock does not chmod or rewrite the lock file" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const root = try tmpDir(a, "fmt-contend");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const t = try TestData.make(a, root, "data");
+    try t.file("FORMAT", "format = 4\n");
+    try t.file("store.lock", "12345\n");
+    const held = try t.dir.openFile(io, "store.lock", .{ .mode = .read_write });
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.flock(held.handle, LOCK_EX | LOCK_NB)));
+    try t.refused(error.Locked, "store is locked by another process (advisory pid 12345); is another pelican daemon running on this data dir?");
+    held.close(io);
 }
