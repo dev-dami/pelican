@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+# pecks-edges: what a first user trips on, on a real daemon with the real
+# claude against the local mock model.
+#
+#   PELICAN=/path/to/pelican bash tests/e2e/t_pecks_edges.sh      # as root
+#
+# setup finds a claude that is not on the service's PATH, status and config
+# set are quiet, run says how to leave, a later run says the peck's copy is
+# old, apply works twice, allow and rm answer, errors use public names, and
+# ssh's "Shared connection ... closed." never reaches the user.
+#
+# Creates: a mktemp dir under /tmp, cgroup
+# /sys/fs/cgroup/pelican-test-pecksedges-<pid> and a throwaway sshd. Removes
+# exactly those and kills only PIDs it recorded. A fake key only.
+set -uo pipefail
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PELICAN="${PELICAN:-$repo/zig-out/bin/pelican}"
+skip() { echo "SKIP: pecks-edges: $*"; exit 0; }
+[[ -x $PELICAN ]] || { echo "t_pecks_edges: no binary at $PELICAN" >&2; exit 2; }
+PELICAN="$(readlink -f "$PELICAN")"
+[[ $(id -u) -eq 0 ]] || skip "the full rung needs root"
+for c in node git curl timeout claude python3 sshd ssh-keygen ssh; do command -v "$c" >/dev/null || skip "needs $c"; done
+CL="$(readlink -f "$(command -v claude)")"
+sys_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+work="$(mktemp -d /tmp/pelican-pecksedges-XXXXXX)"; chmod 755 "$work"
+unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE SUDO_USER SUDO_UID XDG_CONFIG_HOME XDG_STATE_HOME
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE SSH_AUTH_SOCK
+export GIT_CONFIG_NOSYSTEM=1 HOME="$work/home"
+export PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_DIR="$work/run"
+mkdir -p "$HOME/.local/bin" "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"; chmod 700 "$HOME" "$PELICAN_RUN_DIR"
+# Where Claude's installer puts it: not on the service's PATH.
+ln -s "$CL" "$HOME/.local/bin/claude"
+logf="$work/daemon.log"; cg="/sys/fs/cgroup/pelican-test-pecksedges-$$"; cg_ours=0
+[[ -e $cg ]] || cg_ours=1
+daemon_pid="" mock_pid="" sshd_pid=""
+
+stop() { # pid
+  [[ -n $1 ]] && kill -0 "$1" 2>/dev/null || return 0
+  kill -TERM "$1" 2>/dev/null
+  for _ in $(seq 100); do kill -0 "$1" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL "$1" 2>/dev/null
+  wait "$1" 2>/dev/null
+}
+cleanup() {
+  local d m s
+  for s in "$work"/ctl/*; do
+    [[ -S $s ]] && ssh -F /dev/null -o ControlPath="$s" -O exit x >/dev/null 2>&1
+  done
+  stop "$sshd_pid"; stop "$daemon_pid"; stop "$mock_pid"
+  if [[ $cg_ours -eq 1 && -d $cg ]]; then
+    while IFS= read -r d; do echo 1 >"$d/cgroup.kill" 2>/dev/null; done < <(find "$cg" -depth -type d)
+    sleep 0.3
+    while IFS= read -r d; do rmdir "$d" 2>/dev/null; done < <(find "$cg" -depth -type d)
+  fi
+  while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done \
+    < <(grep -F " $work/" /proc/self/mountinfo | awk '{print $5}' | sort -r)
+  rm -rf "${work:?}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+n=0 failed=0
+ok()    { n=$((n+1)); echo "ok $n - $*"; }
+notok() { n=$((n+1)); failed=$((failed+1)); echo "not ok $n - $*"; }
+diag()  { sed 's/^/# /' <<<"$*"; }
+check() { local what=$1; shift; if "$@"; then ok "$what"; else notok "$what"; diag "$out"; fi; }
+has()   { [[ $out == *"$1"* ]]; }
+hasno() { [[ $out != *"$1"* ]]; }
+P()     { timeout 120 "$PELICAN" "$@"; }
+# The client script where the server's own user sits.
+C()     { PELICAN_BIN="$PELICAN" timeout 120 sh "$repo/src/client/pecks.sh" "$@"; }
+
+# Runs a command on a terminal, leaves Claude's screen with Ctrl-] once it has
+# been quiet for 3 s, and writes everything the terminal got to $1.
+cat >"$work/on_terminal.py" <<'EOF'
+import fcntl, os, pty, select, signal, struct, sys, termios, time
+out, argv = sys.argv[1], sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(argv[0], argv)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+buf, sent, last, end = b"", False, time.time(), time.time() + 90
+while time.time() < end:
+    if select.select([fd], [], [], 0.2)[0]:
+        try:
+            got = os.read(fd, 65536)
+        except OSError:
+            break
+        if not got:
+            break
+        buf, last = buf + got, time.time()
+    elif not sent and len(buf) > 600 and time.time() - last > 3:
+        os.write(fd, b"\x1d")
+        sent = True
+else:
+    os.kill(pid, signal.SIGKILL)
+open(out, "wb").write(buf)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+EOF
+
+PORT=$((20000 + ($$ * 7919) % 20000))
+REQLOG="$work/requests.jsonl" PORT="$PORT" node "$repo/tests/e2e/a2_agent_mock.js" >"$work/mock.log" 2>&1 </dev/null &
+mock_pid=$!
+
+# ---------------------------------------------------------------- setup, daemon
+cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
+[security]
+network = "deny"
+uid_range = "$((1700000000 + ($$ % 100000) * 64)):64"
+
+[agents]
+claude_base_url = "http://127.0.0.1:$PORT"
+
+[agents.gateway]
+allow_http_loopback = true
+EOF
+printf 'sk-ant-fake-pecksedges-%s\n' "$$" >"$work/key.in"; chmod 600 "$work/key.in"
+
+out="$(PATH=$sys_path P setup --key-file "$work/key.in" 2>&1)"; rc=$?
+check "1: setup exits 0" test $rc -eq 0
+out="$(P config get agents.claude 2>&1)"
+check "1: setup points the daemon at the installer's claude" has "$HOME/.local/bin/claude"
+has "$HOME/.local/bin/claude" || P config set agents.claude "$CL" >/dev/null 2>&1
+
+(umask 022; PATH=$sys_path exec "$PELICAN" daemon --foreground --cgroup-root "$cg") >>"$logf" 2>&1 </dev/null &
+daemon_pid=$!
+for _ in $(seq 200); do P status >/dev/null 2>&1 && break; sleep 0.1; done
+out="$(P status 2>&1)"
+has "rung:" || { notok "daemon starts"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; }
+[[ "$(sed -n 's/^rung: *//p' <<<"$out" | head -1)" == full* ]] || skip "this host is not full rung"
+check "8: status on a new server asks for no image" hasno "image create"
+out="$(P config set agents.claude "$HOME/.local/bin/claude" 2>&1)"; rc=$?
+check "8: config set agents.claude succeeds" test $rc -eq 0
+check "8: config set agents.claude warns of nothing" hasno deprecated
+out="$(P --help 2>&1)"
+check "8: --help lists login" grep -q '^  login ' <<<"$out"
+
+# ---------------------------------------------------------------- first run
+mkdir -p "$work/repo"; cd "$work/repo" || exit 1
+git init -q -b main . && git config user.email t@example.invalid && git config user.name t
+printf 'hello\n' >notes.txt; git add notes.txt; git commit -qm one
+
+out="$(C allow pypi.org 2>&1)"; rc=$?
+check "6: allow before run fails" test $rc -eq 1
+check "6: ...says to run first" has 'pelican run'
+check "6: ...with no internal name or code" eval 'hasno peck- && hasno not_found && hasno instance'
+
+python3 "$work/on_terminal.py" "$work/run.raw" env PELICAN_BIN="$PELICAN" TERM=xterm-256color sh "$repo/src/client/pecks.sh" run; rc=$?
+out="$(tr -d '\r' <"$work/run.raw" | LC_ALL=C tr -d '\000-\010\013-\037')"
+check "1: run opens Claude and detaches" eval '[[ $rc -eq 0 ]] && has "Detached from Claude."'
+check "4: Ctrl-] is named before the screen opens" has 'Ctrl-]'
+tail_text="${out##*Detached from Claude.}"
+out="$tail_text"
+check "4: after detaching it says how to come back" has 'pelican run'
+inst="$(P peck list --json | sed -n 's/.*"id":"\([^"]*\)".*/peck-\1/p' | head -1)"
+id="${inst#peck-}"
+peck() { P exec "$inst" -- sh -c "$1"; }
+out="$(peck 'ls -A /root /root/.local 2>&1')"
+check "1: /root stays hidden from the peck" eval 'hasno share && hasno claude && hasno .local/'
+
+# ---------------------------------------------------------------- allow
+out="$(C allow 2>&1)"; rc=$?
+check "5: allow with no site on a new peck exits 0" test $rc -eq 0
+check "5: ...says it reaches none" has 'no site'
+out="$(C allow PyPI.org. 2>&1)"; rc=$?
+check "5: allow says what happened" eval '[[ $rc -eq 0 ]] && has pypi.org && has "$id"'
+C allow example.com >/dev/null 2>&1
+out="$(C allow 2>&1)"
+check "5: allow with no site lists them" eval 'has pypi.org && has example.com'
+out="$(C allow https://pypi.org/x 2>&1)"; rc=$?
+check "6: a bad site is refused" test $rc -eq 1
+check "6: ...in plain words" eval 'has pypi.org && hasno bad_params && hasno peck- && hasno "peck allow"'
+
+# ---------------------------------------------------------------- an older copy
+dry_run() { C run </dev/null 2>&1; }
+out="$(dry_run)"
+check "2: nothing changed, nothing said" hasno 'older copy'
+printf 'mine\n' >>notes.txt
+out="$(dry_run)"
+check "2: a changed tracked file is reported" has 'older copy'
+check "2: ...on one line, with how to get a fresh one" eval '[[ $(grep -c "older copy" <<<"$out") -eq 1 ]] && has "pelican rm"'
+git checkout -q notes.txt; printf 'new\n' >new.txt
+out="$(dry_run)"
+check "2: a new untracked file is reported" has 'older copy'
+rm new.txt
+out="$(dry_run)"
+check "2: back to what was sent, nothing said" hasno 'older copy'
+
+# ---------------------------------------------------------------- apply twice
+branch="pelican/$id"
+peck 'echo first >>/workspace/notes.txt'
+out="$(C apply 2>&1)"; rc=$?
+check "3: first apply" test $rc -eq 0
+git merge -q "$branch" >/dev/null 2>&1
+out="$(dry_run)"
+check "2: after the user merged the peck's work, nothing is said" hasno 'older copy'
+# The peck moves on; a diff fetches it; the laptop still holds what was applied.
+peck 'echo second >>/workspace/notes.txt'
+C diff >/dev/null 2>&1
+out="$(dry_run)"
+check "2: after apply, merge and a newer diff, nothing is said" hasno 'older copy'
+out="$(C apply 2>&1)"; rc=$?
+check "3: a second apply with new work succeeds" test $rc -eq 0
+out="$(git show "$branch:notes.txt" 2>&1)"
+check "3: ...and moved the branch forward" has second
+
+# The user's own commit on the branch is never lost.
+git switch -q "$branch"; printf 'own\n' >own.txt; git add own.txt; git commit -qm own; git switch -q main
+own="$(git rev-parse "$branch")"
+peck 'echo third >>/workspace/notes.txt'
+out="$(C apply 2>&1)"; rc=$?
+check "3: a branch with the user's commit is refused" eval '[[ $rc -eq 1 && $(git rev-parse "$branch") == "$own" ]]'
+git branch -q -f "$branch" "$own^"
+git worktree add -q "$work/wt" "$branch"
+held="$(git rev-parse "$branch")"
+out="$(C apply 2>&1)"; rc=$?
+check "3: a branch checked out in a worktree is not moved" eval '[[ $rc -eq 1 && $(git rev-parse "$branch") == "$held" ]] && has "checked out"'
+git worktree remove --force "$work/wt"
+# An older point of the peck's own work is an ancestor of the new: move it.
+git branch -q -f "$branch" "$held^"
+out="$(C apply 2>&1)"; rc=$?
+check "3: an ancestor of the new work moves forward" eval '[[ $rc -eq 0 && $(git show "$branch:notes.txt") == *third* ]]'
+
+# ---------------------------------------------------------------- over ssh
+d="$work/ssh" laptop="$work/laptop" sport=$((20000 + RANDOM % 20000))
+mkdir -p "$d" "$work/ctl" "$work/bin" "$laptop"; chmod 700 "$d" "$work/ctl" "$laptop"
+ssh-keygen -q -t ed25519 -N '' -f "$d/host_key"; ssh-keygen -q -t ed25519 -N '' -f "$d/user_key"
+cp "$d/user_key.pub" "$d/authorized_keys"
+printf '[127.0.0.1]:%s %s\n' "$sport" "$(cut -d' ' -f1,2 "$d/host_key.pub")" >"$d/known_hosts"
+cat >"$d/force.sh" <<EOF
+export HOME="$HOME" PATH="$(dirname "$PELICAN"):/usr/bin:/bin"
+export PELICAN_CONFIG_DIR="$PELICAN_CONFIG_DIR" PELICAN_DATA_DIR="$PELICAN_DATA_DIR" PELICAN_RUN_DIR="$PELICAN_RUN_DIR"
+exec /bin/sh -c "\$SSH_ORIGINAL_COMMAND"
+EOF
+cat >"$d/sshd_config" <<EOF
+Port $sport
+ListenAddress 127.0.0.1
+HostKey $d/host_key
+PidFile $d/sshd.pid
+AuthorizedKeysFile $d/authorized_keys
+StrictModes no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+UsePAM yes
+PermitUserRC no
+ForceCommand /bin/sh $d/force.sh
+EOF
+cat >"$d/config" <<EOF
+Host pecks-test
+  HostName 127.0.0.1
+  Port $sport
+  User $(id -un)
+  IdentityFile $d/user_key
+  IdentitiesOnly yes
+  IdentityAgent none
+  UserKnownHostsFile $d/known_hosts
+  GlobalKnownHostsFile /dev/null
+  StrictHostKeyChecking yes
+  BatchMode yes
+EOF
+printf '#!/bin/sh\nexec "%s" -F "%s" -o "ControlPath=%s/%%C" "$@"\n' "$(command -v ssh)" "$d/config" "$work/ctl" >"$work/bin/ssh"
+chmod 755 "$work/bin/ssh"
+"$(command -v sshd)" -D -f "$d/sshd_config" -E "$d/sshd.log" &
+sshd_pid=$!
+for _ in $(seq 50); do
+  "$work/bin/ssh" -o ControlMaster=no -o ControlPath=none pecks-test true 2>/dev/null && break
+  sleep 0.2
+done
+L() { env -i HOME="$laptop" PATH="$work/bin:/usr/bin:/bin" GIT_CONFIG_NOSYSTEM=1 TERM=xterm-256color "$@"; }
+out="$(L sh "$repo/src/client/pecks.sh" login pecks-test 2>&1)"; rc=$?
+check "7: login over ssh" test $rc -eq 0
+L python3 "$work/on_terminal.py" "$work/ssh.raw" sh "$repo/src/client/pecks.sh" run; rc=$?
+out="$(tr -d '\r' <"$work/ssh.raw" | LC_ALL=C tr -d '\000-\010\013-\037')"
+check "7: run over ssh opens Claude and detaches" eval '[[ $rc -eq 0 ]] && has "Detached from Claude."'
+check "7: ssh's closing line is not shown" eval 'hasno "Shared connection to" && hasno "Connection to 127"'
+# ssh's own errors still are: a stand-in that fails the screen as ssh would.
+mkdir -p "$work/badbin"
+cat >"$work/badbin/ssh" <<EOF
+#!/bin/sh
+[ "\$1" != -t ] && exec "$work/bin/ssh" "\$@"
+echo 'ssh: a real error' >&2
+printf 'Shared connection to pecks-test closed.\r\n' >&2
+printf 'Connection to pecks-test closed by remote host.\r\n' >&2
+exit 255
+EOF
+chmod 755 "$work/badbin/ssh"
+out="$(L env PATH="$work/badbin:/usr/bin:/bin" sh "$repo/src/client/pecks.sh" run </dev/null 2>&1)"; rc=$?
+check "7: a failed screen still shows ssh's errors" eval '[[ $rc -eq 1 ]] && has "ssh: a real error" && has "closed by remote host" && has "connection lost"'
+check "7: ...but not the closing line" hasno 'Shared connection to'
+
+# ---------------------------------------------------------------- rm
+out="$(C rm 2>&1)"; rc=$?
+check "5: rm says what happened" eval '[[ $rc -eq 0 ]] && has "$id" && has emoved'
+out="$(C rm 2>&1)"; rc=$?
+check "6: rm with no peck says so plainly" eval '[[ $rc -eq 1 ]] && has "pelican run" && hasno peck-'
+
+echo "1..$n"
+[[ $failed -eq 0 ]] || { echo "# FAILED $failed of $n"; exit 1; }
