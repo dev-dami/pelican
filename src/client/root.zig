@@ -908,7 +908,7 @@ fn wallMs() i64 {
 /// The `list` table: NAME STATE MEM LAST ACTIVE.
 /// STATE as `list` shows it: an agent instance between turns is `idle`
 /// (the daemon says created or active for that same state), `running`
-/// during a turn, `queued` while one waits; hibernated stays as it is.
+/// during a turn; hibernated stays as it is.
 pub fn shownState(row: std.json.Value) []const u8 {
     const st = protocol.getStr(row, "state") orelse "?";
     // A program killed by the kernel OOM killer is not merely idle.
@@ -959,7 +959,7 @@ pub fn writeStatus(w: *std.Io.Writer, r: std.json.Value) !void {
         try w.writeAll("degraded:\n");
         for (dg.array.items) |x| if (x == .string) try w.print("  - {s}\n", .{x.string});
     };
-    // Journal health, governor capacity, queue, rung warnings.
+    // Journal health, capacity, rung warnings.
     if (protocol.getField(r, "details")) |dt| if (dt == .array) {
         for (dt.array.items) |x| if (x == .string) try w.print("{s}\n", .{x.string});
     };
@@ -1136,15 +1136,13 @@ pub fn humanizeBytes(a: std.mem.Allocator, msg: []const u8) ![]const u8 {
     return if (changed) out.written() else msg;
 }
 
-/// Exec found nothing to enter. The advice depends on why: queued (wait),
+/// Exec found nothing to enter. The advice depends on why:
 /// hibernated (resume), no program (spawn a new instance with a command).
 /// `code` is the daemon's error code (`no_program` once the daemon sends
 /// it), `state`/`has_program` come from the instance's list row when known.
 /// Never suggests destroy: the instance may hold work or a saved command.
 pub fn writeNoProgram(w: *std.Io.Writer, name: []const u8, code: []const u8, state: ?[]const u8, has_program: ?bool) !void {
     const st = state orelse "";
-    if (std.mem.eql(u8, st, "queued"))
-        return w.print("pelican exec: instance '{s}' is queued; it starts when capacity frees\n", .{name});
     if (std.mem.eql(u8, st, "evicted") or std.mem.eql(u8, st, "hibernated"))
         return w.print("pelican exec: instance '{s}' is hibernated; resume it: pelican resume {s}\n", .{ name, name });
     if (std.mem.eql(u8, code, "no_program") or (has_program != null and !has_program.?))
@@ -1207,7 +1205,7 @@ fn untilEnded(ctx: *Ctx, client: *Client, a: std.mem.Allocator, id: u64, sc: *St
     _ = try client.drainStashed(a, &scratch, id, sc, onStream);
     if (sc.done) return if (sc.done_ok) 0 else 1;
     const lr = protocol.getField(row, "last_result") orelse {
-        try ctx.err.print("pelican await: no turn is running or queued on '{s}', and it has no recorded turn result\n", .{inst});
+        try ctx.err.print("pelican await: no turn is running on '{s}', and it has no recorded turn result\n", .{inst});
         return exit_result_unknown;
     };
     const ok = protocol.getBool(lr, "ok") orelse false;
@@ -1390,8 +1388,6 @@ const StreamCtx = struct {
     events: u32 = 0,
     /// `pelican turn`: events are agent output.
     turn: bool = false,
-    /// The turn waited in the admission queue.
-    queued: bool = false,
     streamed: bool = false,
     /// Streamed text ended without a newline: one goes to stdout before
     /// the next stderr line or the end, so `>log 2>&1` keeps lines apart.
@@ -1436,21 +1432,6 @@ fn endLine(s: *StreamCtx) void {
 
 fn turnHuman(s: *StreamCtx, e: protocol.EventMsg) void {
     const topic = e.topic;
-    // Admission (a2-admit): `<inst>.turn.queued` / `.started`.
-    if (std.mem.indexOf(u8, topic, ".turn.")) |td| {
-        const what = topic[td + ".turn.".len ..];
-        const pl = e.payload;
-        if (std.mem.eql(u8, what, "queued")) {
-            const upd = protocol.getBool(pl, "update") orelse false;
-            s.err.print("[queued] {s}position {d} of {d}; live turns {d}/{d} ({s})\n", .{ if (upd) "now " else "", protocol.getU64(pl, "position") orelse 0, protocol.getU64(pl, "queued") orelse 0, protocol.getU64(pl, "live") orelse 0, protocol.getU64(pl, "limit") orelse 0, protocol.getStr(pl, "why") orelse "?" }) catch {};
-            s.queued = true;
-        } else if (std.mem.eql(u8, what, "started") and s.queued) {
-            const ms = protocol.getU64(pl, "waited_ms") orelse 0;
-            s.err.print("[started] after {d}.{d:0>1} s in the queue\n", .{ ms / 1000, ms % 1000 / 100 }) catch {};
-        }
-        s.err.flush() catch {};
-        return;
-    }
     const dot = std.mem.indexOf(u8, topic, ".agent.") orelse return;
     const what = topic[dot + ".agent.".len ..];
     const pl = e.payload;
@@ -1951,10 +1932,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             if (protocol.getBool(r, "detached") orelse false) {
                 if (json_out) try writeJson(ctx.out, r) else {
                     const inst = protocol.getStr(r, "instance") orelse "?";
-                    if (protocol.getU64(r, "position")) |n|
-                        try ctx.out.print("{s}: turn queued (position {d}), detached\n", .{ inst, n })
-                    else
-                        try ctx.out.print("{s}: turn started, detached\n", .{inst});
+                    try ctx.out.print("{s}: turn started, detached\n", .{inst});
                     try ctx.err.print("pelican turn: follow it to its end with: pelican await --until result {s}\n", .{inst});
                 }
                 return 0;
@@ -2485,7 +2463,6 @@ test "killed exec: oom only with reason=oom; signal from the daemon; a plain exi
 test "nothing-to-enter exec: advice per state, never destroy" {
     const Case = struct { code: []const u8, state: ?[]const u8, hp: ?bool, want: []const u8 };
     const cases = [_]Case{
-        .{ .code = "invalid_state", .state = "queued", .hp = null, .want = "is queued; it starts when capacity frees" },
         .{ .code = "invalid_state", .state = "evicted", .hp = true, .want = "resume it: pelican resume web" },
         .{ .code = "no_program", .state = "active", .hp = null, .want = "has no program: spawn a new instance with -- <command>" },
         .{ .code = "invalid_state", .state = "active", .hp = false, .want = "has no program: spawn a new instance with -- <command>" },

@@ -16,7 +16,7 @@ const hostexec = @import("hostexec.zig");
 const instance = @import("../instance/root.zig");
 const store = @import("../store/root.zig");
 const events = @import("../events/root.zig");
-const governor = @import("../governor/root.zig");
+const capacity = @import("capacity.zig");
 const isolation = @import("../isolation/root.zig");
 const iso_backend = isolation.backend;
 const images = @import("../images/root.zig");
@@ -27,7 +27,6 @@ const turn_mod = @import("turn.zig");
 const proc_mod = @import("proc.zig");
 const interactive = @import("interactive.zig");
 const session_mod = @import("session.zig");
-const admission = @import("admission.zig");
 const storage = @import("storage.zig");
 const park_mod = @import("park.zig");
 const uidpool = @import("uidpool.zig");
@@ -158,15 +157,6 @@ const Proc = struct {
     }
 };
 
-/// A spawn the governor queued (memory/slots); launched by a later plan.
-const Pending = struct {
-    name: []const u8,
-    mem: u64,
-    cpu_weight: u32,
-    arrived_ms: i64,
-    reason: []const u8 = "",
-};
-
 /// A daemon event waiting for dispatch (Modules.held_events).
 const HeldEvent = struct { topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32 };
 
@@ -191,8 +181,6 @@ pub const Modules = struct {
     /// The daemon's own executable (multi-call `pelican __anchor` is the
     /// namespace anchor); "" = unknown.
     self_exe: []const u8 = "",
-    /// Turn admission measurements and learning (admission.zig, a2-admit).
-    adm: admission.State = .{},
     gpa: std.mem.Allocator,
     io: std.Io,
     paths: Paths,
@@ -213,7 +201,6 @@ pub const Modules = struct {
     tree: ?cgroup.Tree = null,
     groups: std.StringHashMapUnmanaged(cgroup.Group) = .empty,
     st: store.Store,
-    gov: governor.Governor,
     /// Storage quota state (storage.zig): mechanism, usage, verdicts.
     stor: storage.Storage = undefined,
     /// Park ladder state (park.zig): which instances park holds frozen.
@@ -242,8 +229,6 @@ pub const Modules = struct {
     /// memory.events oom_kill read before its removal (governor).
     cg_info: std.StringHashMapUnmanaged(CgInfo) = .empty,
     cg_gen_next: u64 = 0,
-    /// Consecutive failed limit decreases per instance (quarantine).
-    limit_fails: std.StringHashMapUnmanaged(u32) = .empty,
     /// The daemon is stopping: what ends now was not ended by anyone.
     stopping: bool = false,
     /// Instances re-adopted after a daemon restart: their cgroup and
@@ -283,9 +268,6 @@ pub const Modules = struct {
     /// Instances whose interrupted spawn could not be rolled back at
     /// startup (keys owned): every request but destroy is refused.
     broken: std.StringHashMapUnmanaged(void) = .empty,
-    pending: std.ArrayList(Pending) = .empty,
-    /// Admits of the current plan after the caller's own (apply `want`).
-    deferred_admits: std.ArrayList(governor.Admit) = .empty,
     /// Events produced internally (exit, governor), drained by the server.
     out: std.ArrayList(Event) = .empty,
     /// Events published while an operation that plans (spawn, resume,
@@ -304,7 +286,6 @@ pub const Modules = struct {
     degraded: std.ArrayList([]const u8) = .empty,
     /// Child.reduced of the last light launch, described (gpa).
     reduced_note: []u8 = &.{},
-    last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false, park_grace_skipped: u32 = 0 } = .{},
     sandbox: ?HostIds = null,
     /// Root, rung full: one host uid/gid per instance (see uidpool). null:
     /// no range configured (instances share `sandbox`, warned) or a range
@@ -319,14 +300,9 @@ pub const Modules = struct {
     rung_probe: []const u8 = "",
     /// The startup launch probe failed: why (status `launch`).
     probe_fail: []const u8 = "",
-    /// A parent memory.max decrease is held until a fresh raw reading fits
-    /// (said once per hold).
-    parent_lower_held: bool = false,
     /// notices.json: hash of what was last written, next check time.
     notices_hash: u64 = 0,
     notices_next_ms: i64 = 0,
-    /// Test hooks: fail instance limit writes / bookkeeping after launch.
-    fail_limits: bool = false,
     /// Test hook: queueing a held event fails (out of memory).
     fail_hold: bool = false,
     fail_after_launch: bool = false,
@@ -361,7 +337,6 @@ pub const Modules = struct {
             .perm = .init(gpa),
             .out_arena = .init(gpa),
             .st = undefined,
-            .gov = undefined,
         };
         errdefer {
             m.cfg_arena.deinit();
@@ -462,8 +437,6 @@ pub const Modules = struct {
         // Before anything opens or recreates an instance's trees.
         try m.refuseOldCheckpoints();
         errdefer m.dropRuntimeMaps();
-        // Learned turn estimates from the last run (jf2-mem).
-        admission.loadLearner(m);
         // Restart policy: what each instance runs comes back from the
         // store; instances it marks running are re-adopted when their
         // cgroup is provably ours (processes live on), every other one is
@@ -500,8 +473,6 @@ pub const Modules = struct {
         park_mod.restore(m);
         // p6-fix: port forwards come back with the daemon.
         net_mod.restoreForwards(m, pa);
-        // 5. governor (stateful: OOM counters, cooldowns, queue aging).
-        m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), governor.policy.fair_share);
         // Root: light drops to the sandbox user and full maps the
         // instance root onto it; never host root.
         if (m.rung != null and m.rung != .limits_only and linux.geteuid() == 0) {
@@ -532,7 +503,6 @@ pub const Modules = struct {
         while (git.next()) |g| g.close();
         self.groups.deinit(self.gpa);
         if (self.tree) |*t| t.deinit();
-        self.gov.deinit();
         self.stor.deinit();
         self.st.close();
         self.specs.deinit(self.gpa);
@@ -541,8 +511,6 @@ pub const Modules = struct {
         self.host_ids.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
-        self.adm.deinit(self.gpa);
-        self.limit_fails.deinit(self.gpa);
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
         {
@@ -566,8 +534,6 @@ pub const Modules = struct {
             self.gpa.destroy(ar.*);
         }
         self.inst_mem.deinit(self.gpa);
-        self.pending.deinit(self.gpa);
-        self.deferred_admits.deinit(self.gpa);
         self.gpa.free(self.reduced_note);
         self.out.deinit(self.gpa);
         self.held_events.deinit(self.gpa);
@@ -595,41 +561,11 @@ pub const Modules = struct {
         try self.degraded.append(self.gpa, note);
     }
 
-    pub fn budget(self: *Modules) governor.Budget {
-        return .{
-            .memory = self.cfg.host.memory,
-            .high_watermark = self.cfg.scheduler.memory_high_watermark,
-            .low_watermark = self.cfg.scheduler.memory_low_watermark,
-            // Rootless: the kernel keeps at most 127 records per delegated
-            // base (createInstance fails NoSpace past that); stay well under.
-            .max_active = if (self.mode == .rootless) @min(self.cfg.runtime.max_active_instances, rootless_max_active) else self.cfg.runtime.max_active_instances,
-            .cpu = self.cfg.host.cpu,
-        };
-    }
-
-    pub fn govSettings(self: *Modules) governor.Settings {
-        const c = self.cfg;
-        var s: governor.Settings = .{
-            .preemption = c.scheduler.preemption,
-            .memory_elastic = c.instance.memory_elastic,
-            .hibernation = c.hibernation.enabled,
-            .idle_timeout_ms = c.hibernation.idle_timeout_ms,
-            .hibernate_on_await = c.hibernation.hibernate_on_await,
-        };
-        // [scheduler] tuning (config defaults win over governor defaults,
-        // e.g. head_timeout 3m).
-        s.cooldown_ms = c.scheduler.cooldown_ms;
-        s.lend_reserve = c.scheduler.lend_reserve;
-        s.backfill_window_ms = c.scheduler.backfill_window_ms;
-        s.head_timeout_ms = c.scheduler.head_timeout_ms;
-        s.resume_backoff_ms = c.scheduler.resume_backoff_ms;
-        s.resume_calm_ticks = c.scheduler.calm_ticks;
-        s.hard_limit_mode = switch (c.scheduler.hard_limit_mode) {
-            inline else => |m| @field(governor.HardLimitMode, @tagName(m)),
-        };
-        s.suspend_enabled = c.hibernation.suspend_enabled;
-        s.park_enabled = c.governor.park_after_ms > 0;
-        return s;
+    /// Pecks that may hold a process at once. Rootless: the kernel keeps at
+    /// most 127 records per delegated base; stay well under.
+    pub fn maxActive(self: *Modules) u32 {
+        const n = self.cfg.runtime.max_active_instances;
+        return if (self.mode == .rootless) @min(n, rootless_max_active) else n;
     }
 
     fn setupCgroup(self: *Modules, keep: []const []const u8) error{ OutOfMemory, CgroupNotOwned, LeftoversRemain }!void {
@@ -1708,7 +1644,6 @@ pub const Modules = struct {
     /// Drop every record of a destroyed instance and free its memory. Its
     /// process and cgroup must already be gone.
     fn forget(self: *Modules, name: []const u8) void {
-        if (self.pendingIndex(name)) |i| _ = self.pending.orderedRemove(i);
         _ = self.specs.remove(name);
         _ = self.owners.remove(name);
         _ = self.idents.remove(name);
@@ -1717,7 +1652,6 @@ pub const Modules = struct {
         // A later spawn of this name must read its own network record.
         net_mod.forget(self, name);
         _ = self.cg_info.remove(name);
-        _ = self.limit_fails.remove(name);
         _ = self.dropAdopted(name);
         _ = self.anchor_idle_since.remove(name);
         _ = self.last_oom.remove(name);
@@ -1792,7 +1726,7 @@ pub const Modules = struct {
     /// returns false then.
     fn dropGroup(self: *Modules, name: []const u8) bool {
         const g = self.groups.getPtr(name) orelse return true;
-        // The governor needs the last OOM count of this generation: read
+        // The last OOM count of this generation: read
         // right before the cgroup goes (an evicted row reports it).
         if (cgroup.stats(g.*)) |s| {
             if (self.cg_info.getPtr(name)) |ci| ci.oom_kill = s.events_oom_kill;
@@ -1868,9 +1802,6 @@ pub const Modules = struct {
             }
         }
         var state: []const u8 = @tagName(meta.state);
-        for (self.pending.items) |p| if (std.mem.eql(u8, p.name, name)) {
-            state = "queued";
-        };
         if (self.failed.contains(name)) state = "launch_failed";
         if (park_mod.stateWord(self, name)) |w| state = w;
         const si = self.stor.get(name);
@@ -1917,429 +1848,31 @@ pub const Modules = struct {
         return self.hasProgram(name);
     }
 
-    // ---- governor ----
+    // ---- idle hibernation ----
 
-    /// The governor's guaranteed memory for an instance: instance.memory_min,
-    /// raised while a turn runs to the reservation that turn was admitted
-    /// with (stored on it, never repriced by later learning or by its own
-    /// growth: jf2-mem grows `reserve`, not this floor). Admission
-    /// checks that the floors fit the governor's pool (`floorsInUse`,
-    /// `floorPool`); without the floor the elastic split could hand a
-    /// claude turn (~115 MiB) a fair share like 67 MiB as memory.high, and
-    /// with no swap it stalls in reclaim for tens of seconds (a2-e2e).
-    fn turnFloor(self: *Modules, id: []const u8) u64 {
-        const base_min = self.cfg.instance.memory_min;
-        const lv = self.adm.live.get(id) orelse return base_min;
-        return @max(base_min, lv.floor);
-    }
-
-    /// The governor's pool for minimums: the pool, less parent_reserve in
-    /// strict mode (what planImpl splits).
-    pub fn floorPool(self: *Modules) u64 {
-        const s = self.govSettings();
-        const pool = self.budget().pool();
-        return if (s.hard_limit_mode == .strict) pool -| s.parent_reserve else pool;
-    }
-
-    /// Sum of the memory_min the governor would guarantee now (every
-    /// resident, live turns at their stored reservation). Exactly what the
-    /// next plan's snapshot holds; on error the check fails closed.
-    pub fn floorsInUse(self: *Modules, a: std.mem.Allocator) u64 {
-        return self.governorLoad(a, "").floors;
-    }
-
-    pub const GovernorLoad = struct {
-        /// Sum of memory_min of residents (`floorsInUse`).
-        floors: u64,
-        /// The same over residents that are not live turns (what stays with
-        /// no turn live; admit.zeroLiveRoom).
-        floors_other: u64 = 0,
-        /// Residents counted against max_active.
-        active: u32,
-        /// `name` is one of them.
-        resident: bool,
-        /// Idle time (ms) of the resident the governor would evict first
-        /// for a slot: its policy's eviction order over residents with no
-        /// running exec; null = none.
-        victim_idle_ms: ?u64 = null,
-    };
-
-    /// From one snapshot, what turn admission checks against the governor:
-    /// its floors in use, the residents it counts against max_active,
-    /// whether `name` is already one, and how long the first slot victim
-    /// has been idle. On error it fails closed.
-    pub fn governorLoad(self: *Modules, a: std.mem.Allocator, name: []const u8) GovernorLoad {
-        const fail: GovernorLoad = .{ .floors = std.math.maxInt(u64), .floors_other = std.math.maxInt(u64), .active = std.math.maxInt(u32), .resident = false };
-        const snap = self.snapshot(a, null) catch return fail;
-        var out: GovernorLoad = .{ .floors = 0, .active = 0, .resident = false };
-        const pol = self.gov.policy;
-        var victim: ?*const governor.Instance = null;
-        for (snap.instances) |*i| {
-            if (i.state == .evicted) continue;
-            out.floors +|= i.memory_min;
-            if (!self.adm.live.contains(i.id)) out.floors_other +|= i.memory_min;
-            out.active +|= 1;
-            if (std.mem.eql(u8, i.id, name)) out.resident = true;
-            if (i.state == .running) continue;
-            if (victim == null or pol.evictBefore(pol.ctx, i, victim.?, snap.now_ms)) victim = i;
-        }
-        if (victim) |v| out.victim_idle_ms = @intCast(@max(snap.now_ms - v.last_active_ms, 0));
-        return out;
-    }
-
-    fn snapshot(self: *Modules, a: std.mem.Allocator, extra: ?governor.Request) !governor.Snapshot {
-        const ids = try self.st.reg.list(a);
-        var insts: std.ArrayList(governor.Instance) = .empty;
+    /// [hibernation]: an instance whose program is idle (no turn, exec or
+    /// named process) is hibernated after idle_timeout, or at once when it
+    /// is awaiting an event (hibernate_on_await).
+    fn idleSweep(self: *Modules, a: std.mem.Allocator) void {
+        const h = self.cfg.hibernation;
+        if (!h.enabled) return;
+        const ids = self.st.reg.list(a) catch return;
+        const now = loop_mod.wallMs();
         for (ids) |id| {
             const meta = self.st.get(id) catch continue;
-            // An agent instance has processes only during a turn: then it
-            // is running (evicted last, never preempted with preemption
-            // off). Checked before the state: an agent-only instance stays
-            // `created` (no program ever ran), yet its turn's memory counts.
-            const in_turn = meta.state != .evicted and meta.state != .destroyed and self.turns.map.contains(id);
-            // Resume marks an instance `active` though no program runs in it:
-            // like a fresh one it is governed only in a turn. As `idle` its
-            // memory.high fell to its usage, and an exec or a live Claude
-            // in it was throttled, then evicted.
-            const st: governor.State = switch (meta.state) {
-                .active, .idle => if (in_turn or self.programRunning(id)) .idle else continue,
-                .awaiting => .awaiting,
-                .evicted => .evicted,
-                .created => if (in_turn) .running else continue,
-                .destroyed => continue,
+            const why: []const u8 = switch (meta.state) {
+                .awaiting => if (h.hibernate_on_await) "awaiting" else continue,
+                .active, .idle => if (now - meta.last_active_ms >= h.idle_timeout_ms) "idle_timeout" else continue,
+                else => continue,
             };
-            if (st != .evicted and !self.running(id) and !in_turn) continue;
-            var gi: governor.Instance = .{
-                .id = id,
-                .state = if (in_turn) .running else if (st != .evicted and self.park.holds(id)) .frozen else st,
-                .memory_min = @min(self.turnFloor(id), meta.memory_max),
-                .memory_default = meta.memory_max,
-                .memory_max = meta.memory_max,
-                .cpu_weight = meta.cpu_weight,
-                .priority = meta.priority,
-                .owner = self.owners.get(id),
-                .last_active_ms = meta.last_active_ms,
-                .live_since_ms = if (in_turn) (if (self.adm.live.get(id)) |lv| lv.started_ms else 0) else null,
-            };
-            if (self.cg_info.get(id)) |ci| {
-                // An evicted instance (cgroup gone) reports the last count
-                // read before removal, under its old generation.
-                gi.cgroup_gen = ci.gen;
-                gi.oom_kill = ci.oom_kill;
-            }
-            if (self.groupFor(id)) |g| {
-                // What is applied now, read back: a failed write last round
-                // is planned from the real limits, not the intended ones.
-                gi.memory_high = readMax(g.fd, "memory.high") orelse 0;
-                gi.limit_max = readMax(g.fd, "memory.max") orelse 0;
-            }
-            if (self.groupFor(id)) |g| if (cgroup.stats(g.*)) |s| {
-                gi.memory_current = s.memory_current;
-                gi.memory_peak = s.memory_peak orelse 0;
-                gi.memory_anon = s.anon;
-                gi.memory_committed = s.committed;
-                gi.oom_kill = s.events_oom_kill;
-                gi.psi = .{ .some_avg10 = s.memory_pressure.some.avg10, .full_avg10 = s.memory_pressure.full.avg10 };
-            } else |_| {};
-            // Just woken (park.zig): planned at its live size, not the
-            // parked one, and its swap-in pressure is not "busy" growth.
-            // The read-back drives the parent PSI: no PSI-only eviction of the
-            // instance just woken (read before liveView clears its own PSI).
-            gi.park_grace = gi.state != .evicted and park_mod.inGrace(self, id, loop_mod.wallMs(), gi.psi.some_avg10);
-            if (!in_turn and gi.state != .evicted and park_mod.justWoken(self, id, loop_mod.wallMs())) park_mod.liveView(self, id, &gi);
-            // A named process, an exec or a turn keeps any instance from
-            // idle eviction; the park ladder still applies.
-            if (self.envBusy(id)) gi.idle_evict = false;
-            try insts.append(a, gi);
-        }
-        var reqs: std.ArrayList(governor.Request) = .empty;
-        for (self.pending.items) |p| try reqs.append(a, self.request(p));
-        if (extra) |r| try reqs.append(a, r);
-        var snap: governor.Snapshot = .{
-            .now_ms = loop_mod.wallMs(),
-            .budget = self.budget(),
-            .settings = self.govSettings(),
-            .instances = insts.items,
-            .requests = reqs.items,
-        };
-        if (self.tree) |t| {
-            // Read after the instance states. Instances live directly under
-            // base, next to the daemon's runtime group: their parent charge
-            // is base minus runtime; base (daemon included) is separate.
-            // Committed memory (memory.current less clean page cache), as
-            // turn admission counts it (jf2-admit2).
-            const base_cur: ?u64 = cgroup.memoryCommitted(t.base) catch null;
-            snap.base_memory_current = base_cur orelse 0;
-            // base IS the instances' parent cgroup, read directly after the
-            // instance states: its charge (instances, file cache reparented
-            // from evicted ones, plus the daemon's runtime/ group) is a
-            // direct, conservative reading (it over-counts by runtime/,
-            // never under-counts). Without it the governor never credited
-            // the bytes of evicted instances: every eviction stayed counted
-            // as used until a restart, and after enough of them (an OOM
-            // burst, idle evictions) admission queued `memory` forever.
-            snap.parent_memory_current = base_cur;
-            // The parent memory.max shrink lands on raw memory.current,
-            // never committed: the kernel enforces memory.max on the raw
-            // charge, and a limit under it that reclaim cannot reach (dirty
-            // cache, slab) would OOM-kill instead.
-            snap.parent_memory_raw = cgroup.memoryCurrent(self.io, t.base) catch null;
-            // r181: a failed raw read must not fall back to the committed
-            // figure for the shrink (nor for the live-turn overhead).
-            snap.parent_raw_failed = snap.parent_memory_raw == null;
-            snap.parent_memory_max = readMax(t.base.fd, "memory.max") orelse 0;
-            if (cgroup.readPressure(self.io, t.base)) |p| {
-                snap.psi = .{ .some_avg10 = p.some_avg10, .full_avg10 = p.full_avg10 };
-            } else |_| {}
-        }
-        return snap;
-    }
-
-    fn request(self: *Modules, p: Pending) governor.Request {
-        return .{
-            .id = p.name,
-            .kind = .spawn,
-            .memory_min = @min(self.cfg.instance.memory_min, p.mem),
-            .memory_default = p.mem,
-            .memory_max = p.mem,
-            .cpu_weight = p.cpu_weight,
-            .arrived_ms = p.arrived_ms,
-        };
-    }
-
-    /// Apply a plan in the safe order: evict -> limits (in the plan's list
-    /// order: the governor puts decreases first) -> admits -> parent.
-    /// Returns the admit for `want` (if any).
-    /// Plan and apply now (outside the tick): limits follow the current
-    /// snapshot at once. False when no plan could be made.
-    pub fn replan(self: *Modules, a: std.mem.Allocator) bool {
-        const snap = self.snapshot(a, null) catch return false;
-        const plan = self.gov.plan(a, snap) catch |e| {
-            self.say("governor plan: {s}", .{@errorName(e)});
-            return false;
-        };
-        _ = self.apply(a, plan, null);
-        return true;
-    }
-
-    fn apply(self: *Modules, a: std.mem.Allocator, plan: governor.Plan, want: ?[]const u8) ?governor.Admit {
-        return self.applyAs(a, plan, want, null);
-    }
-
-    /// `requester`: uid of `want`'s caller, for a fresh spawn that has no
-    /// owner record yet (null = look `want` up in `owners`).
-    fn applyAs(self: *Modules, a: std.mem.Allocator, plan: governor.Plan, want: ?[]const u8, requester: ?u32) ?governor.Admit {
-        // Said once when it starts, not every tick.
-        if (plan.shrink_blocked and !self.last_plan.shrink_blocked) self.say("governor: parent shrink blocked (preemption off)", .{});
-        if (plan.park_grace_skipped > 0 and self.last_plan.park_grace_skipped == 0) self.say("governor: memory psi full {d:.1}% some {d:.1}% with used {d} MiB under the high watermark {d} MiB: {d} instance(s) park is reclaiming or waking not evicted for it (park grace)", .{ plan.psi_full_avg10, plan.psi_some_avg10, plan.used_before >> 20, plan.high_watermark >> 20, plan.park_grace_skipped });
-        self.last_plan = .{ .active = plan.active, .pool = plan.pool, .slot_shortfall = plan.slot_shortfall, .shrink_blocked = plan.shrink_blocked, .overcommitted = plan.overcommitted, .park_grace_skipped = plan.park_grace_skipped };
-        // A step that frees memory (evict, limit decrease) failing means
-        // the memory the rest of the plan counts on is not there: increases,
-        // admits and the parent write wait for the next plan, which reads
-        // the real state back.
-        var held: ?[]const u8 = null;
-        for (plan.evict) |ev| {
-            if (!self.mayPreempt(plan, want, requester, ev)) {
-                self.say("governor: evict {s} ({s}) skipped: it belongs to another owner and cross-owner preemption is off", .{ ev.id, @tagName(ev.reason) });
-                held = "cross-owner preemption is off";
-                continue;
-            }
-            self.say("governor: evict {s} ({s}, expected to free ~{d} MiB committed; credited only once a fresh parent reading shows it; inputs: used {d} MiB, high watermark {d} MiB, pool {d} MiB, memory psi full {d:.1}% some {d:.1}%)", .{ ev.id, @tagName(ev.reason), ev.freed >> 20, plan.used_before >> 20, plan.high_watermark >> 20, plan.pool >> 20, plan.psi_full_avg10, plan.psi_some_avg10 });
-            // An OOM kill not yet reported by the exit path (the eviction
-            // won the race): read before the cgroup goes, reported once
-            // the eviction is confirmed.
-            const oom = if (ev.reason == .oom_killed) self.oomPeek(ev.id) else null;
-            // A turn running there says why it stopped (jf2-chaos2).
-            if (self.turns.map.contains(ev.id)) turn_mod.noteStop(self, ev.id, evictWhy(a, ev.reason, if (self.groupFor(ev.id)) |g| readMax(g.fd, "memory.max") else null));
-            const r = self.hibernate(a, ev.id);
+            if (!self.programRunning(id) or self.envBusy(id) or self.park.holds(id)) continue;
+            const r = self.hibernate(a, id);
             if (r == .fail) {
-                self.say("governor: evict {s}: {s}", .{ ev.id, r.fail.message });
-                held = "an eviction failed";
+                self.say("idle hibernation of {s}: {s}", .{ id, r.fail.message });
                 continue;
             }
-            // Reported only now: the cgroup removal is confirmed.
-            if (oom) |count| {
-                if (self.cg_info.getPtr(ev.id)) |ci| ci.oom_reported = count;
-                self.publishFailed(ev.id, null, "oom");
-            }
-            self.notify(ev.id, "evicted", @tagName(ev.reason));
+            self.notify(id, "evicted", why);
         }
-        for (plan.limits) |l| {
-            const g = self.groupFor(l.id) orelse continue;
-            const rd_high = readMax(g.fd, "memory.high");
-            const rd_max = readMax(g.fd, "memory.max");
-            // While held, a knob whose current value cannot be read is not
-            // written at all (it could be an increase).
-            if (held != null and (rd_high == null or rd_max == null)) continue;
-            const cur_high = rd_high orelse std.math.maxInt(u64);
-            const cur_max = rd_max orelse std.math.maxInt(u64);
-            // Either knob going down frees memory the plan counts on.
-            const decrease = l.high < cur_high or l.max < cur_max;
-            if (!decrease and held != null) continue;
-            // While held, a mixed entry (one knob down, one up) applies only
-            // the decrease: the other knob keeps its current value.
-            const high = if (held != null) @min(l.high, cur_high) else l.high;
-            const max = if (held != null) @min(l.max, cur_max) else l.max;
-            const meta = self.st.get(l.id) catch continue;
-            self.setInstanceLimits(g.*, .{ .memory_high = high, .memory_max = max, .cpu_weight = meta.cpu_weight }) catch |e| {
-                self.say("governor: limits {s}: {s}", .{ l.id, @errorName(e) });
-                if (!decrease) continue;
-                if (self.limitFailed(a, l.id)) continue; // quarantined: memory freed
-                held = "a limit decrease failed";
-                continue;
-            };
-            _ = self.limit_fails.remove(l.id);
-        }
-        var mine: ?governor.Admit = null;
-        if (held == null) for (plan.admit) |ad| {
-            if (want) |w| if (std.mem.eql(u8, w, ad.id)) {
-                mine = ad;
-                continue;
-            };
-            // Admits after the caller's own wait until it has started
-            // (startDeferred): plan order is launch order.
-            if (mine != null) {
-                // No room to defer it: it stays queued for the next plan
-                // rather than starting ahead of the caller's own.
-                self.deferred_admits.append(self.gpa, ad) catch {};
-                continue;
-            }
-            self.startAdmit(a, ad);
-        };
-        if (held) |why| self.say("governor: {s}; increases and admits held until the next plan", .{why});
-        for (plan.reject) |rj| {
-            const idx = self.pendingIndex(rj.id) orelse continue;
-            const name = self.pending.items[idx].name;
-            self.say("governor: rejected queued {s}: {s}", .{ name, @tagName(rj.reason) });
-            self.notify(name, "rejected", @tagName(rj.reason));
-            if (self.dropGroup(name)) {
-                _ = self.st.destroy(name, .{ .processes_stopped = true }) catch {};
-                self.forget(name);
-            } else _ = self.pending.orderedRemove(idx);
-        }
-        for (plan.queue) |q| if (self.pendingIndex(q.id)) |i| {
-            self.pending.items[i].reason = @tagName(q.reason);
-        };
-        // Parent: the governor stages a shrink (parent.max stays at the
-        // applied value until a fresh charge fits; pending_parent_max is
-        // only the target), so only parent.max is ever written.
-        if (self.tree) |t| if (held == null) {
-            var buf: [32]u8 = undefined;
-            // Never a parent memory.high: the daemon's own runtime/ group
-            // sits under base, and the kernel throttles every task below an
-            // ancestor over its high, the daemon included. After an OOM
-            // burst left instances over their highs, the daemon slept in
-            // mem_cgroup_handle_over_high for minutes and could not evict
-            // anything (every request timed out). The per-instance highs
-            // (sum <= pool) do the soft limiting; base memory.max stays the
-            // hard cap.
-            _ = plan.parent.high;
-            cgroup.fs.write(t.base.fd, "memory.high", "max") catch |e|
-                self.say("governor: parent memory.high: {s}", .{@errorName(e)});
-            // r181: lowering the parent max is decided on a raw reading taken
-            // before the child limits above were written; read it again now
-            // and keep the applied max while the charge is still over the
-            // new one (or cannot be read): the next plan retries.
-            const applied = readMax(t.base.fd, "memory.max");
-            const lowering = if (applied) |ap| plan.parent.max < ap else false;
-            const raw_now: ?u64 = if (lowering) (cgroup.memoryCurrent(self.io, t.base) catch null) else null;
-            if (lowering and (raw_now == null or raw_now.? > plan.parent.max)) {
-                if (!self.parent_lower_held) self.say("governor: parent memory.max stays {d} MiB for now: the raw charge ({s}) is over the new {d} MiB", .{ applied.? >> 20, if (raw_now) |r| std.fmt.bufPrint(&buf, "{d} MiB", .{r >> 20}) catch "?" else "unreadable", plan.parent.max >> 20 });
-                self.parent_lower_held = true;
-            } else if (cgroup.fs.write(t.base.fd, "memory.max", fmtMax(&buf, plan.parent.max))) {
-                self.parent_lower_held = false;
-            } else |e| {
-                self.say("governor: parent memory.max: {s}", .{@errorName(e)});
-            }
-        };
-        return mine;
-    }
-
-    fn startAdmit(self: *Modules, a: std.mem.Allocator, ad: governor.Admit) void {
-        const idx = self.pendingIndex(ad.id) orelse return;
-        const p = self.pending.orderedRemove(idx);
-        if (self.startInstance(a, p.name, ad)) |_| {
-            self.notify(p.name, "admitted", "");
-        } else |e| self.launchFailed(p.name, e);
-    }
-
-    /// Start the queued admits `apply` held back behind the caller's own.
-    fn startDeferred(self: *Modules, a: std.mem.Allocator) void {
-        // Taken out first: a start may publish, fire an action and plan
-        // again (re-entering apply).
-        var held_back = self.deferred_admits;
-        self.deferred_admits = .empty;
-        defer held_back.deinit(self.gpa);
-        for (held_back.items) |ad| self.startAdmit(a, ad);
-    }
-
-    /// A decrease of `id` failed. After `limit_fail_quarantine` failures in
-    /// a row the instance is evicted (hibernated) instead, so one stuck
-    /// instance cannot hold every admit forever. True = evicted (its
-    /// memory is free, the plan may go on).
-    fn limitFailed(self: *Modules, a: std.mem.Allocator, id: []const u8) bool {
-        const ia = self.instAlloc(id) catch return false;
-        const gop = self.limit_fails.getOrPut(self.gpa, id) catch return false;
-        if (!gop.found_existing) {
-            gop.key_ptr.* = ia.dupe(u8, id) catch {
-                self.limit_fails.removeByPtr(gop.key_ptr);
-                return false;
-            };
-            gop.value_ptr.* = 0;
-        }
-        gop.value_ptr.* += 1;
-        if (gop.value_ptr.* < limit_fail_quarantine) return false;
-        self.say("governor: limits of {s} failed {d} times in a row; evicting it", .{ id, gop.value_ptr.* });
-        const r = self.hibernate(a, id);
-        if (r == .fail) {
-            self.say("governor: quarantine evict {s}: {s}", .{ id, r.fail.message });
-            return false;
-        }
-        _ = self.limit_fails.remove(id);
-        self.notify(id, "evicted", "limit_failed");
-        return true;
-    }
-
-    /// Cross-owner preemption (default off), decided per victim. Evictions
-    /// for host protection (pressure, idle, awaiting, OOM, shrink, budget)
-    /// are daemon-internal and always allowed. A slot/preempted eviction is
-    /// made for a request; the governor does not say which one, so every
-    /// request that may have caused it must be allowed to take the victim:
-    /// the caller's own (`want`) and the plan's admits, or, when nothing is
-    /// admitted, the queued requests it makes room for. Allowed = an admin's
-    /// request, or one whose owner owns the victim. No such request at all,
-    /// or an unknown requester: denied.
-    fn mayPreempt(self: *Modules, plan: governor.Plan, want: ?[]const u8, requester: ?u32, ev: governor.Evict) bool {
-        if (ev.reason != .slot and ev.reason != .preempted) return true;
-        if (crossOwnerPreemption(self.cfg)) return true;
-        const victim = self.owners.get(ev.id);
-        var causes: usize = 0;
-        if (want) |w| {
-            causes += 1;
-            if (!self.requesterMay(requester orelse self.owners.get(w), victim)) return false;
-        }
-        for (plan.admit) |ad| {
-            if (want) |w| if (std.mem.eql(u8, w, ad.id)) continue;
-            causes += 1;
-            if (!self.requesterMay(self.owners.get(ad.id), victim)) return false;
-        }
-        if (causes == 0) for (plan.queue) |q| {
-            causes += 1;
-            if (!self.requesterMay(self.owners.get(q.id), victim)) return false;
-        };
-        return causes > 0;
-    }
-
-    fn requesterMay(_: *Modules, owner: ?u32, victim: ?u32) bool {
-        // An unknown requester may not preempt another owner.
-        const o = owner orelse return false;
-        return isAdmin(o) or (if (victim) |v| v == o else false);
-    }
-
-    /// Test hook: fail instance limit writes.
-    fn setInstanceLimits(self: *Modules, g: cgroup.Group, l: cgroup.Limits) !void {
-        if (self.fail_limits) return error.InjectedFailure;
-        return cgroup.setLimits(self.io, g, self.withInstanceCaps(g, l));
     }
 
     /// Every instance limit write carries pids.max and memory.swap.max
@@ -2350,24 +1883,6 @@ pub const Modules = struct {
         if (g.ctl.pids) out.pids_max = instancePidsMax(self.cfg);
         if (g.ctl.memory and cgroup.fs.exists(g.fd, "memory.swap.max")) out.swap_max = instanceSwapMax(self.cfg);
         return out;
-    }
-
-    /// A queued launch the governor admitted failed: keep the record (so
-    /// it is visible and can be resumed or destroyed), say why, and tell
-    /// awaiters.
-    fn launchFailed(self: *Modules, name: []const u8, e: anyerror) void {
-        self.say("governor: admit {s}: launch failed: {s}", .{ name, @errorName(e) });
-        if (self.instAlloc(name)) |ia| {
-            if (self.failed.contains(name)) _ = self.failed.remove(name);
-            const key = ia.dupe(u8, name) catch return;
-            self.failed.put(self.gpa, key, @errorName(e)) catch {};
-        } else |_| {}
-        self.notify(name, "launch_failed", @errorName(e));
-    }
-
-    pub fn pendingIndex(self: *Modules, name: []const u8) ?usize {
-        for (self.pending.items, 0..) |p, i| if (std.mem.eql(u8, p.name, name)) return i;
-        return null;
     }
 
     /// Internal event for awaiters and actions: `pelican.<what>` with the
@@ -2460,7 +1975,7 @@ pub const Modules = struct {
     }
 
     /// Launch the instance's program inside its cgroup with the given limits.
-    fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8, ad: ?governor.Admit) !void {
+    fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8) !void {
         self.launch_diag_len = 0;
         // Before the first network decision below, not only in `launchWith`.
         try self.peckGate(name);
@@ -2476,11 +1991,7 @@ pub const Modules = struct {
         // limits_only gets no pid namespace: without a cgroup nothing could
         // stop its descendants, so it never starts.
         if (g == null and self.rung == .limits_only) return error.NoContainment;
-        if (g) |grp| {
-            const high: ?u64 = if (ad) |x| x.high else null;
-            const max: u64 = if (ad) |x| x.max else meta.memory_max;
-            try cgroup.setLimits(self.io, grp.*, self.withInstanceCaps(grp.*, .{ .memory_high = high, .memory_max = max, .cpu_weight = meta.cpu_weight }));
-        }
+        if (g != null or self.tree == null) try capacity.admit(self, a, name);
         const pa = try self.gpa.create(std.heap.ArenaAllocator);
         pa.* = .init(self.gpa);
         errdefer {
@@ -2929,10 +2440,10 @@ pub const Modules = struct {
         const meta = try self.st.get(name);
         const g = try self.ensureGroup(name);
         if (g == null and self.rung == .limits_only) return error.NoContainment;
+        try capacity.admit(self, a, name);
         var leaf_fd: i32 = -1;
         defer fsx.closeFd(leaf_fd);
         if (g) |grp| {
-            try cgroup.setLimits(self.io, grp.*, self.withInstanceCaps(grp.*, .{ .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight }));
             leaf_fd = cgroup.openLeaf(grp.fd, cgroup.anchor_leaf) catch |e| blk: {
                 if (e != error.Busy) return e;
                 // A stale anchor of an earlier generation: kill and reuse.
@@ -3052,6 +2563,8 @@ pub const Modules = struct {
         const p = self.procs.getPtr(name) orelse return;
         if (!p.anchor) return;
         if (!self.killChildNs(p.child, name, p.pidns_ino)) return;
+        // The OOM killer may have ended it before this sweep saw it idle.
+        if (self.oomSince(name)) self.publishFailed(name, null, "oom");
         self.dropPidRecord(name);
         const kv = self.procs.fetchRemove(name).?;
         // dx-net: its forwards, project links and port-forward listeners
@@ -3089,7 +2602,6 @@ pub const Modules = struct {
         if (@hasField(be.Backend.VTable, "last_results")) v.last_results = lastResultsVt;
         if (@hasField(be.Backend.VTable, "has_program")) v.has_program = hasProgramVt;
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
-        if (@hasField(be.Backend.VTable, "turn_slots")) v.turn_slots = turnSlotsVt;
         if (@hasField(be.Backend.VTable, "turn_check")) v.turn_check = turnCheckVt;
         v.proc_start = procStartVt;
         v.proc_list = procListVt;
@@ -3159,7 +2671,7 @@ pub const Modules = struct {
     fn procReadVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, since: u64, max: usize, serial: u64) be.Outcome(be.ProcChunk) {
         return switch (proc_mod.read(me(p), a, instance_name, proc_name, since, max, serial)) {
             .fail => |f| .{ .fail = f },
-            .ok => |r| .{ .ok = .{ .data = r.data, .next = r.next, .from = r.from, .done = r.done, .exit_code = r.exit_code, .signal = r.signal, .serial = r.serial } },
+            .ok => |r| .{ .ok = .{ .data = r.data, .next = r.next, .from = r.from, .done = r.done, .exit_code = r.exit_code, .signal = r.signal, .serial = r.serial, .message = r.message } },
         };
     }
 
@@ -3298,13 +2810,29 @@ pub const Modules = struct {
         return turn_mod.start(me(p), a, caller, req);
     }
 
-    fn turnSlotsVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
-        return admission.slots(me(p), a, name);
+    fn turnRefusal(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
+        const meta = m.st.get(name) catch |e| return .{ .err = switch (be.lookupError(void, a, name, e)) {
+            .fail => |f| f,
+            .ok => .{ .code = protocol.code.not_found, .message = "instance not found" },
+        } };
+        var out: be.TurnCheck = .{};
+        const am = turn_mod.readMeta(m, a, name);
+        const kind: ?agents_mod.Kind = if (am) |x| agents_mod.Kind.parse(x.kind) else null;
+        if (am == null)
+            out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name}) catch "not an agent instance" }
+        else if (kind != null and !turn_mod.credsConfigured(m, kind.?))
+            // Before starting: the CLI would only say "Not logged in".
+            out.err = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage(kind.?) }
+        else if (meta.state == .evicted and turn_mod.userHibernated(m, name))
+            out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' was hibernated with `pelican hibernate`; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" }
+        else if (m.storageRefusal(a, name, "turn")) |msg|
+            out.err = .{ .code = protocol.code.limit_reached, .message = msg };
+        return out;
     }
 
     fn turnCheckVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
         if (me(p).brokenRefusal(a, name)) |e| return .{ .err = e };
-        var out = admission.check(me(p), a, name);
+        var out = turnRefusal(me(p), a, name);
         // A live Claude: no turn is started or left queued behind it.
         if (interactive.isLive(me(p), name))
             out.err = .{ .code = protocol.code.busy, .message = interactive.busy_msg };
@@ -3374,7 +2902,7 @@ pub const Modules = struct {
             if (m < mem_floor or m > inst.memory_max)
                 return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "memory must be between {f} and {f} (instance.memory_min/max)", .{ Size{ .b = mem_floor }, Size{ .b = inst.memory_max } }) catch "memory out of range");
             break :blk m;
-        } else std.math.clamp(inst.memory_default, mem_floor, inst.memory_max);
+        } else std.math.clamp(@min(inst.memory_default, capacity.pool(self) orelse inst.memory_default), mem_floor, inst.memory_max);
         var meta = makeMeta(spec.name, spec.image, mem, spec.cpu_weight orelse inst.cpu_weight) orelse
             return be.fail(R, protocol.code.bad_params, "instance name must be 1..63 chars of [a-z0-9-]; image name likewise");
         // dx-net: the spawn's network must exist and fit this rung.
@@ -3431,28 +2959,10 @@ pub const Modules = struct {
         meta.storage_max = self.storageLimit();
         meta.created_ms = loop_mod.wallMs();
         meta.last_active_ms = meta.created_ms;
-        // Admission: plan with this request included.
-        const req: governor.Request = self.request(.{ .name = spec.name, .mem = mem, .cpu_weight = meta.cpu_weight, .arrived_ms = meta.created_ms });
-        var admit: ?governor.Admit = null;
-        var queued: ?[]const u8 = null;
-        // Queued admits planned after this one start once it has (return).
-        defer self.startDeferred(a);
         if (spec.argv.len > 0) {
             if (self.st.get(spec.name)) |_| return be.fail(R, protocol.code.exists, nameTaken(a, spec.name)) else |_| {}
-            const snap = self.snapshot(a, req) catch return be.fail(R, protocol.code.internal, "out of memory");
-            const plan = self.gov.plan(a, snap) catch |e| return be.fromError(R, a, "governor", "plan", e);
-            for (plan.reject) |rj| if (std.mem.eql(u8, rj.id, spec.name))
-                return be.fail(R, protocol.code.limit_reached, rejectMessage(a, rj.reason));
-            for (plan.queue) |q| if (std.mem.eql(u8, q.id, spec.name)) {
-                queued = @tagName(q.reason);
-            };
-            // Its owner is recorded only after admission: the requester uid
-            // goes in now, or the cross-owner guard would not know it.
-            admit = self.applyAs(a, plan, spec.name, if (spec.caller) |c| c.uid else linux.geteuid());
-            if (admit == null and queued == null) {
-                if (plan.slot_shortfall > 0) return be.fail(R, protocol.code.limit_reached, "slot_shortfall: max_active_instances reached and nothing can be evicted (preemption off)");
-                queued = "pending";
-            }
+            // Before anything persists: a full server refuses the spawn.
+            if (capacity.refusal(self, a, spec.name, mem)) |why| return be.fail(R, protocol.code.limit_reached, why);
         }
         if (self.st.get(spec.name)) |_| return be.fail(R, protocol.code.exists, nameTaken(a, spec.name)) else |_| {}
         // Born with its agent config and an incomplete-spawn marker (one
@@ -3532,14 +3042,7 @@ pub const Modules = struct {
         }
         if (spec.argv.len > 0) {
             self.specs.put(self.gpa, key, ls) catch return be.fail(R, protocol.code.internal, "out of memory");
-            if (queued) |why| {
-                self.pending.append(self.gpa, .{ .name = key, .mem = mem, .cpu_weight = meta.cpu_weight, .arrived_ms = meta.created_ms, .reason = why }) catch {
-                    return be.fail(R, protocol.code.internal, "out of memory");
-                };
-                self.say("governor: queued {s} ({s})", .{ spec.name, why });
-            } else {
-                self.startInstance(a, spec.name, admit) catch |e| return launchFail(R, a, "launch", e, self.launchDiag());
-            }
+            self.startInstance(a, spec.name) catch |e| return launchFail(R, a, "launch", e, self.launchDiag());
         } else {
             // Workspace-only instance: cgroup now, a process on first resume.
             _ = self.ensureGroup(spec.name) catch |e| return if (e == error.NoSpace) be.fail(R, protocol.code.limit_reached, no_space_msg) else be.fromError(R, a, "cgroup", "create instance group", e);
@@ -3574,6 +3077,7 @@ pub const Modules = struct {
         // another reason (below) never wakes it.
         if (d == .host) {
             if (park_mod.ensureLaunchable(self, a, name, "exec")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
+            if (self.groupFor(name) != null) capacity.admit(self, a, name) catch |e| return launchFail(H, a, "exec", e, self.launchDiag());
             const oom_base = self.oomBase(name);
             var h = self.hostExec(a, name, argv) catch |e| return hostExecFail(a, e);
             self.oomWatch(name, &h, oom_base);
@@ -3665,6 +3169,18 @@ pub const Modules = struct {
         const s = cgroup.stats(g.*) catch return null;
         const ci = self.cg_info.getPtr(name) orelse return null;
         return if (s.events_oom_kill > ci.oom_reported) s.events_oom_kill else null;
+    }
+
+    /// The message for a process of `name` that started at `since_ms`, when
+    /// the OOM killer is known to have ended it (the group's count, or the
+    /// report already made); never guessed from its signal.
+    pub fn oomNotice(self: *Modules, a: std.mem.Allocator, name: []const u8, since_ms: i64) ?[]const u8 {
+        if (self.oomPeek(name) != null) {
+            const meta = self.st.get(name) catch return null;
+            return oomMessage(a, .{ .signal = 9, .memory_max = meta.memory_max });
+        }
+        const last = self.last_oom.get(name) orelse return null;
+        return if (last.at_ms >= since_ms) oomMessage(a, last) else null;
     }
 
     /// `<id>.failed` for the owner: `code` (exit code or signal, null =
@@ -3851,10 +3367,10 @@ pub const Modules = struct {
             .not_parked => {},
         }
         if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
-        if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
         if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
         if (self.storageRefusal(a, name, "resume")) |msg| return be.fail(S, protocol.code.limit_reached, msg);
         if (self.hostStorageRefusal(a, "resume", false)) |msg| return be.fail(S, protocol.code.limit_reached, msg);
+        if (self.specs.get(name) != null) if (capacity.refusal(self, a, name, capacity.capOf(self, meta))) |why| return be.fail(S, protocol.code.limit_reached, why);
         self.stor.reserve(name);
         self.stor.markDirty(name);
         if (self.specs.get(name) == null) {
@@ -3862,15 +3378,7 @@ pub const Modules = struct {
             // Workspace-only: its cgroup comes back (host exec runs there).
             _ = self.ensureGroup(name) catch |e| return if (e == error.NoSpace) be.fail(S, protocol.code.limit_reached, no_space_msg) else be.fromError(S, a, "cgroup", "create instance group", e);
         } else {
-            const snap = self.snapshot(a, .{ .id = name, .kind = .@"resume", .memory_min = @min(self.cfg.instance.memory_min, meta.memory_max), .memory_default = meta.memory_max, .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight, .arrived_ms = loop_mod.wallMs() }) catch return be.fail(S, protocol.code.internal, "out of memory");
-            const plan = self.gov.plan(a, snap) catch |e| return be.fromError(S, a, "governor", "plan", e);
-            for (plan.reject) |rj| if (std.mem.eql(u8, rj.id, name)) return be.fail(S, protocol.code.limit_reached, rejectMessage(a, rj.reason));
-            for (plan.queue) |q| if (std.mem.eql(u8, q.id, name))
-                return be.fail(S, protocol.code.busy, std.fmt.allocPrint(a, "resume queued by the governor ({s}); retry shortly", .{@tagName(q.reason)}) catch "busy");
-            const ad = self.apply(a, plan, name) orelse
-                return be.fail(S, protocol.code.busy, "resume held by the governor (memory not freed yet); retry shortly");
-            defer self.startDeferred(a);
-            self.startInstance(a, name, ad) catch |e| return launchFail(S, a, "relaunch", e, self.launchDiag());
+            self.startInstance(a, name) catch |e| return launchFail(S, a, "relaunch", e, self.launchDiag());
         }
         const m = self.st.get(name) catch return .{ .ok = "active" };
         m.last_active_ms = loop_mod.wallMs();
@@ -3903,16 +3411,14 @@ pub const Modules = struct {
                 // The user's hold goes only once the resume succeeded.
                 if (r == .ok) _ = turn_mod.setMarker(self, name, turn_mod.user_hold_file, false);
                 // p6-fix: named processes saved at the hibernate start again
-                // (not while the resume is still queued: it has no namespace yet).
-                if (r == .ok and !std.mem.eql(u8, r.ok, "queued")) proc_mod.restoreOnResume(self, a, name);
+                if (r == .ok) proc_mod.restoreOnResume(self, a, name);
                 return r;
             },
             .destroy => {
                 if (!self.stopProc(name))
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: its process could not be stopped; the instance is kept; retry destroy", .{name}) catch "destroy: process not stopped");
                 _ = self.dropAdopted(name);
-                if (self.pendingIndex(name)) |i| _ = self.pending.orderedRemove(i);
-                // Stopped only once the cgroup is verifiably gone.
+                        // Stopped only once the cgroup is verifiably gone.
                 if (!self.dropGroup(name))
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: the instance cgroup could not be emptied and removed; processes may remain. The instance is kept; retry destroy", .{name}) catch "destroy: cgroup not removed; retry");
                 self.st.destroy(name, .{ .processes_stopped = true }) catch |e| return be.fromError(S, a, "store", "destroy", e);
@@ -3993,13 +3499,11 @@ pub const Modules = struct {
         }
     }
 
-    /// "out of memory: killed by the kernel OOM killer (signal 9) at its
-    /// memory_max 64 MiB", in `a`.
+    /// "This peck reached its memory limit of 64 MiB and stopped. ...", in
+    /// `a`.
     fn oomMessage(a: std.mem.Allocator, e: OomEnd) []const u8 {
-        var sb: [32]u8 = undefined;
-        const sig = if (e.signal > 0) (std.fmt.bufPrint(&sb, " (signal {d})", .{e.signal}) catch "") else "";
-        if (e.memory_max == 0) return std.fmt.allocPrint(a, "out of memory: killed by the kernel OOM killer{s}", .{sig}) catch "out of memory";
-        return std.fmt.allocPrint(a, "out of memory: killed by the kernel OOM killer{s} at its memory_max {d} MiB", .{ sig, e.memory_max >> 20 }) catch "out of memory";
+        if (e.memory_max == 0) return "This peck ran out of memory and stopped. Its files are safe. Run pelican run to start it again.";
+        return std.fmt.allocPrint(a, "This peck reached its memory limit of {d} MiB and stopped. Its files are safe. Run pelican run to start it again.", .{e.memory_max >> 20}) catch "this peck ran out of memory";
     }
 
     fn emit(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, topic: []const u8, source: []const u8, payload: ?std.json.Value) be.Outcome(be.EmitResult) {
@@ -4049,8 +3553,8 @@ pub const Modules = struct {
             det.append(a, pr(a, "journal: {s}", .{@tagName(jh)}) catch "") catch {}
         else
             det.append(a, pr(a, "journal: {s} ({s})", .{ @tagName(jh), self.jdiag.message() }) catch "") catch {};
-        const avg: u64 = if (active > 0) used / active else self.cfg.instance.memory_default;
-        det.append(a, capacityLine(a, self.budget().pool(), avg, self.cfg.runtime.max_active_instances)) catch {};
+        const all = capacity.pool(self) orelse 0;
+        det.append(a, pr(a, "capacity: pecks may hold {d} MiB of memory in all; at most {d} run at once", .{ all >> 20, self.maxActive() }) catch "") catch {};
         // dx-secrets r1: how codex reaches OpenAI (auth.json mode is past
         // the gateway: no grant, model allowlist or budget holds there).
         const ag = &self.cfg.agents;
@@ -4060,16 +3564,6 @@ pub const Modules = struct {
             "codex creds: auth.json mode (agents.creds.codex_auth_json_file; the instance can read the login and reaches OpenAI past the gateway: no OpenAI grants, models or budgets)"
         else
             "codex creds: none") catch {};
-        // The capacity line is an estimate at the average size, not the
-        // admission limit: admission reserves each instance's memory_min
-        // and shares the rest elastically.
-        const min_fit = self.budget().pool() / @max(self.cfg.instance.memory_min, 1);
-        det.append(a, pr(a, "admission: guarantees memory_min ({d} MiB) each, so up to {d} may run at once", .{ self.cfg.instance.memory_min >> 20, @min(min_fit, self.budget().max_active) }) catch "") catch {};
-        if (self.last_plan.slot_shortfall > 0) det.append(a, pr(a, "governor: slot_shortfall {d}", .{self.last_plan.slot_shortfall}) catch "") catch {};
-        if (self.last_plan.overcommitted) det.append(a, "governor: overcommitted (guarantees above the pool)") catch {};
-        if (self.last_plan.shrink_blocked) det.append(a, "governor: parent shrink blocked") catch {};
-        var queued: std.ArrayList(be.Status.Queued) = .empty;
-        for (self.pending.items) |q| queued.append(a, .{ .name = a.dupe(u8, q.name) catch "", .reason = q.reason }) catch {};
         if (self.reduced_note.len > 0) det.append(a, pr(a, "rung warning: {s}", .{self.reduced_note}) catch "") catch {};
         det.append(a, self.networkLine(a)) catch {};
         if (self.rung_probe.len > 0) det.append(a, pr(a, "rung probe: {s}", .{self.rung_probe}) catch "") catch {};
@@ -4099,8 +3593,6 @@ pub const Modules = struct {
         else if (self.probe_fail.len > 0)
             st.launch_refused = self.probe_fail;
         st.details = det.items;
-        st.queued = queued.items;
-        st.turns = admission.status(self);
         return .{ .ok = st };
     }
 
@@ -4793,17 +4285,10 @@ pub const Modules = struct {
         self.st.j.tick() catch {};
         self.sampleActivity(a, loop_mod.wallMs());
         self.storageTick(a);
-        admission.sample(self);
         turn_mod.persistUsage(self, a, loop_mod.nowMs());
         turn_mod.settlePending(self);
-        // Park ladder before the plan: the snapshot shows what is parked.
         park_mod.tick(self, a);
-        const snap = self.snapshot(a, null) catch return;
-        const plan = self.gov.plan(a, snap) catch |e| {
-            self.say("governor plan: {s}", .{@errorName(e)});
-            return;
-        };
-        _ = self.apply(a, plan, null);
+        self.idleSweep(a);
         const now = loop_mod.wallMs();
         if (now >= self.notices_next_ms) {
             self.notices_next_ms = now + 2000;
@@ -4862,6 +4347,7 @@ pub const Modules = struct {
             net_mod.onStop(self, x.name);
             self.dropPidRecord(x.name);
             if (kv.value.anchor) {
+                if (self.oomSince(x.name)) self.publishFailed(x.name, null, "oom");
                 // The anchor went (its last process ended, or it was
                 // stopped): nothing to report, the instance stays idle.
                 // Killed with processes still running (on a deployment
@@ -4913,7 +4399,6 @@ pub const Modules = struct {
         const self = me(p);
         // Claude is stopped with the rest, and comes back at the next start.
         self.stopping = true;
-        if (self.adm.dirty) admission.saveLearner(self);
         var names: std.ArrayList([]const u8) = .empty;
         var it = self.procs.keyIterator();
         while (it.next()) |k| names.append(a, a.dupe(u8, k.*) catch continue) catch {};
@@ -4995,6 +4480,7 @@ pub fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: a
         error.NoContainment => be.fail(T, protocol.code.unsupported, no_containment_msg),
         error.PidRecordFailed => be.fail(T, protocol.code.internal, "the crash-recovery pid record could not be written in the run dir (needed without an instance cgroup); the program was not started"),
         error.NoSpace => be.fail(T, protocol.code.limit_reached, no_space_msg),
+        error.ServerFull, error.Uncapped => be.fail(T, protocol.code.limit_reached, a.dupe(u8, detail) catch capacity.full_msg),
         else => be.fromError(T, a, "isolation", what, e),
     };
 }
@@ -5157,37 +4643,9 @@ pub const anchor_arg = "__anchor";
 const anchor_linger_ms: i64 = 300;
 const agent_exec_msg_unused = "instance '{s}' is an agent instance (per-turn): no process runs between turns, so there is nothing to exec into. Copy files in with `pelican write {s} <path> <file>` (a repo: write a tarball, then ask a turn to unpack it, e.g. `tar xzf repo.tgz`), or let the agent fetch it in a turn (git clone; needs network)";
 
-/// Status capacity line; no instance count when the per-instance estimate
-/// rounds to 0 MiB (it would read "8192 active instances at ~0 MiB").
-fn capacityLine(a: std.mem.Allocator, pool: u64, avg: u64, max_active: u32) []const u8 {
-    if (avg >> 20 == 0)
-        return std.fmt.allocPrint(a, "capacity: pool {d} MiB (max_active {d}; no per-instance memory estimate yet)", .{ pool >> 20, max_active }) catch "";
-    return std.fmt.allocPrint(a, "capacity: {d} active instances at ~{d} MiB each (max_active {d}, pool {d} MiB)", .{ governor.capacity(pool, avg, 0), avg >> 20, max_active, pool >> 20 }) catch "";
-}
-
-test "jf-judge: capacity line prints no count for a 0 MiB estimate" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const zero = capacityLine(a, 8 << 30, 1000, 64);
-    try std.testing.expect(std.mem.indexOf(u8, zero, "active instances") == null);
-    try std.testing.expect(std.mem.indexOf(u8, zero, "pool 8192 MiB") != null);
-    const some = capacityLine(a, 8 << 30, 256 << 20, 64);
-    try std.testing.expect(std.mem.indexOf(u8, some, "at ~256 MiB each") != null);
-}
-
 fn optEql(x: ?[]const u8, y: ?[]const u8) bool {
     if (x == null or y == null) return x == null and y == null;
     return std.mem.eql(u8, x.?, y.?);
-}
-
-fn rejectMessage(a: std.mem.Allocator, r: governor.RejectReason) []const u8 {
-    const why: []const u8 = switch (r) {
-        .never_fits => "the requested memory can never fit (above instance.memory_max or the host pool)",
-        .admission_disabled => "admission is disabled (runtime.max_active_instances = 0)",
-        .starved_timeout => "waited too long for memory or a slot; hibernate or destroy an instance and retry",
-    };
-    return std.fmt.allocPrint(a, "{s}: {s}", .{ @tagName(r), why }) catch @tagName(r);
 }
 
 pub fn describeReduced(a: std.mem.Allocator, r: isolation.Reduced) []const u8 {
@@ -5729,16 +5187,12 @@ fn instanceSwapMax(c: config.Config) u64 {
     return c.instance.swap_max;
 }
 
-fn crossOwnerPreemption(c: config.Config) bool {
-    return c.scheduler.cross_owner_preemption;
-}
-
 pub fn hasPidNs(c: isolation.Child) bool {
     return c.ns_flags & linux.CLONE.NEWPID != 0;
 }
 
 /// A cgroup limit file: a number, or "max" (maxInt). null = unreadable.
-fn readMax(dfd: i32, name: []const u8) ?u64 {
+pub fn readMax(dfd: i32, name: []const u8) ?u64 {
     var buf: [64]u8 = undefined;
     const t = cgroup.fs.read(dfd, name, &buf) catch return null;
     const v = std.mem.trim(u8, t, " \n");
@@ -5749,32 +5203,6 @@ fn readMax(dfd: i32, name: []const u8) ?u64 {
 /// Present in an instance dir from its creation until its spawn answered
 /// (see spawn, rollbackIncompleteSpawn).
 const spawn_incomplete_file = "spawn.incomplete";
-
-/// A running turn's stop reason for a governor eviction (turn.noteStop):
-/// the OOM kill with the instance's memory.max, else the eviction reason.
-fn evictWhy(a: std.mem.Allocator, reason: governor.EvictReason, memory_max: ?u64) []const u8 {
-    return switch (reason) {
-        .oom_killed => if (memory_max) |mx| (if (mx == std.math.maxInt(u64))
-            "instance killed for running out of memory (memory_max unlimited; the host or pool limit was hit)"
-        else
-            std.fmt.allocPrint(a, "instance killed for running out of memory (memory_max {d} MiB); give the instance more memory (spawn --memory, instance.memory_max)", .{mx >> 20}) catch "instance killed for running out of memory") else "instance killed for running out of memory",
-        .idle_timeout => "evicted by the governor: idle_timeout (the instance was idle past governor.idle_timeout)",
-        .awaiting => "evicted by the governor: awaiting (an instance waiting on an event was hibernated)",
-        .pressure => "evicted by the governor: pressure (host memory pressure)",
-        .budget => "evicted by the governor: budget (the memory pool is over budget)",
-        .slot => "evicted by the governor: slot (max_active_instances reached; the slot went to a queued instance)",
-        .preempted => "evicted by the governor: preempted (its memory went to a higher-priority instance)",
-        .shrink => "evicted by the governor: shrink (a parent memory shrink did not converge in time)",
-    };
-}
-
-test "evictWhy names the OOM kill with memory_max, else the eviction reason" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    try std.testing.expect(std.mem.startsWith(u8, evictWhy(ar.allocator(), .oom_killed, 64 << 20), "instance killed for running out of memory (memory_max 64 MiB)"));
-    try std.testing.expectEqualStrings("instance killed for running out of memory", evictWhy(ar.allocator(), .oom_killed, null));
-    try std.testing.expect(std.mem.startsWith(u8, evictWhy(ar.allocator(), .pressure, null), "evicted by the governor: pressure"));
-}
 
 fn fmtMax(buf: []u8, v: u64) []const u8 {
     if (v == std.math.maxInt(u64)) return "max";
@@ -5874,15 +5302,6 @@ test "parsePasswd finds uid and gid" {
     try std.testing.expectEqual(@as(u32, 998), e.uid);
     try std.testing.expectEqual(@as(u32, 997), e.gid);
     try std.testing.expect(parsePasswd(t, "nobody") == null);
-}
-
-test "fmtMax and rejectMessage" {
-    var b: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("max", fmtMax(&b, std.math.maxInt(u64)));
-    try std.testing.expectEqualStrings("42", fmtMax(&b, 42));
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    try std.testing.expect(std.mem.startsWith(u8, rejectMessage(ar.allocator(), .admission_disabled), "admission_disabled: "));
 }
 
 fn tmpRoot(a: std.mem.Allocator) ![]const u8 {
@@ -6052,33 +5471,6 @@ test "publish: the queued payload survives the caller's arena (exit-path use-aft
     const evs = m.backend().drain(a);
     try std.testing.expectEqual(@as(usize, 1), evs.len);
     try std.testing.expectEqualStrings("m8", evs[0].payload.?.object.get("instance").?.string);
-}
-
-test "governor apply: a failed eviction publishes nothing and holds admits; a failed queued launch stays visible" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    try std.testing.expect(b.spawn(a, .{ .name = "q" }) == .ok);
-    try m.pending.append(m.gpa, .{ .name = try (try m.instAlloc("q")).dupe(u8, "q"), .mem = 1 << 20, .cpu_weight = 100, .arrived_ms = 0 });
-    const admit = [_]governor.Admit{.{ .id = "q", .kind = .spawn, .high = 1 << 20, .max = 1 << 20 }};
-    const evict = [_]governor.Evict{.{ .id = "ghost", .reason = .shrink, .freed = 1 << 30 }};
-    _ = m.apply(a, .{ .evict = &evict, .admit = &admit }, null);
-    try std.testing.expect(m.pendingIndex("q") != null); // held, still queued
-    for (b.drain(a)) |e| try std.testing.expect(std.mem.indexOf(u8, e.topic, "evicted") == null);
-    // Next plan: no eviction; the admitted launch fails (no command).
-    _ = m.apply(a, .{ .admit = &admit }, null);
-    try std.testing.expect(m.pendingIndex("q") == null);
-    const rows = b.list(a).ok;
-    try std.testing.expectEqualStrings("launch_failed", rows[0].state);
-    var saw = false;
-    for (b.drain(a)) |e| saw = saw or std.mem.eql(u8, e.topic, "pelican.instance.launch_failed");
-    try std.testing.expect(saw);
-    // Destroy frees the per-instance memory.
-    try std.testing.expect(b.lifecycle(a, "q", .destroy) == .ok);
-    try std.testing.expect(!m.inst_mem.contains("q") and !m.failed.contains("q"));
 }
 
 test "jf2-chaos2: a completed spawn has no marker; an interrupted one is rolled back; a broken one refuses all but destroy" {
@@ -6256,34 +5648,6 @@ pub fn fakeGroup(a: std.mem.Allocator, root: []const u8, leaf: []const u8, oom_k
     return .{ .path = dir, .fd = @intCast(r), .leaf = leaf, .ctl = .{ .memory = true, .cpu = false, .pids = false } };
 }
 
-fn findInstance(snap: governor.Snapshot, id: []const u8) ?governor.Instance {
-    for (snap.instances) |i| if (std.mem.eql(u8, i.id, id)) return i;
-    return null;
-}
-
-test "pecks: a resumed instance without a program is governed only during a turn, like a fresh one" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    try std.testing.expect(b.spawn(a, .{ .name = "ag" }) == .ok);
-    try std.testing.expect(b.lifecycle(a, "ag", .hibernate) == .ok);
-    try std.testing.expect(b.lifecycle(a, "ag", .@"resume") == .ok);
-    try std.testing.expectEqual(instance.State.active, (try m.st.get("ag")).state);
-    // The namespace holder an exec or a live Claude runs under.
-    try m.adopted.put(m.gpa, "ag", null);
-    defer _ = m.adopted.remove("ag");
-    // Governed as idle, memory.high fell to its usage and heavy work was
-    // throttled and then killed.
-    try std.testing.expect(findInstance(try m.snapshot(a, null), "ag") == null);
-    try m.turns.map.put(m.gpa, "ag", @ptrFromInt(@alignOf(turn_mod.Turn)));
-    defer m.turns.map.clearAndFree(m.gpa);
-    const gi = findInstance(try m.snapshot(a, null), "ag") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(governor.State.running, gi.state);
-}
-
 test "i2: hibernate reports evicted only after the cgroup is removed; the old generation keeps its last oom_kill" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
@@ -6301,72 +5665,15 @@ test "i2: hibernate reports evicted only after the cgroup is removed; the old ge
     try std.testing.expect(m.groups.contains("w"));
     try std.testing.expect((try m.st.get("w")).state != .evicted);
     m.fail_remove = false;
-    _ = m.apply(a, .{ .evict = &.{.{ .id = "w", .reason = .pressure, .freed = 1 }} }, null);
+    try std.testing.expect(b.lifecycle(a, "w", .hibernate) == .ok);
     try std.testing.expect(!m.groups.contains("w"));
     try std.testing.expectEqual(instance.State.evicted, (try m.st.get("w")).state);
-    var saw = false;
-    for (b.drain(a)) |e| saw = saw or std.mem.eql(u8, e.topic, "pelican.instance.evicted");
-    try std.testing.expect(saw);
-    // The evicted row carries the count read right before removal, under gen1.
-    const gi = findInstance(try m.snapshot(a, null), "w").?;
-    try std.testing.expectEqual(@as(u64, 2), gi.oom_kill);
-    try std.testing.expectEqual(gen1, gi.cgroup_gen);
+    // The count read right before removal is kept under gen1.
+    try std.testing.expectEqual(@as(u64, 2), m.cg_info.get("w").?.oom_kill);
+    try std.testing.expectEqual(gen1, m.cg_info.get("w").?.gen);
     // A recreated cgroup is a new generation (its counter restarts).
     try m.trackGroup("w", try fakeGroup(a, root, "cg-w2", 0));
     try std.testing.expect(m.cg_info.get("w").?.gen > gen1);
-}
-
-test "a2-admit: an agent-only instance (still created) with a live turn is in the governor snapshot" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    try std.testing.expect(b.spawn(a, .{ .name = "ag" }) == .ok);
-    try std.testing.expectEqual(instance.State.created, (try m.st.get("ag")).state);
-    try std.testing.expect(findInstance(try m.snapshot(a, null), "ag") == null);
-    // A turn registered (never dereferenced by the snapshot).
-    try m.turns.map.put(m.gpa, "ag", @ptrFromInt(@alignOf(turn_mod.Turn)));
-    defer m.turns.map.clearAndFree(m.gpa);
-    const gi = findInstance(try m.snapshot(a, null), "ag") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(governor.State.running, gi.state);
-}
-
-test "i2: limits apply in list order; a failed decrease (max only too) holds increases and admits; repeated failure quarantines" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    const root = std.fs.path.dirname(m.paths.data_dir).?;
-    for ([_][]const u8{ "dn", "up", "q" }) |n| try std.testing.expect(b.spawn(a, .{ .name = n }) == .ok);
-    try m.trackGroup("dn", try fakeGroup(a, root, "cg-dn", 0));
-    try m.trackGroup("up", try fakeGroup(a, root, "cg-up", 0));
-    try m.pending.append(m.gpa, .{ .name = try (try m.instAlloc("q")).dupe(u8, "q"), .mem = 1 << 20, .cpu_weight = 100, .arrived_ms = 0 });
-    // dn: only memory.max goes down; up: an increase. Writes fail.
-    const limits = [_]governor.Limit{
-        .{ .id = "dn", .high = 100000000, .max = 50000000 },
-        .{ .id = "up", .high = 200000000, .max = 200000000 },
-    };
-    const admit = [_]governor.Admit{.{ .id = "q", .kind = .spawn, .high = 1 << 20, .max = 1 << 20 }};
-    m.fail_limits = true;
-    for (0..limit_fail_quarantine - 1) |i| {
-        _ = m.apply(a, .{ .limits = &limits, .admit = &admit }, null);
-        try std.testing.expect(m.pendingIndex("q") != null); // held
-        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), m.limit_fails.get("dn").?);
-    }
-    // Third failure in a row: dn is evicted instead, the plan goes on.
-    _ = m.apply(a, .{ .limits = &limits, .admit = &admit }, null);
-    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("dn")).state);
-    try std.testing.expect(!m.limit_fails.contains("dn"));
-    try std.testing.expect(m.pendingIndex("q") == null); // admitted (its launch fails: no command)
-    var saw = false;
-    for (b.drain(a)) |e| if (std.mem.eql(u8, e.topic, "pelican.instance.evicted")) {
-        saw = true;
-    };
-    try std.testing.expect(saw);
 }
 
 test "i2: a stop that cannot be verified keeps the process tracked and charged" {
@@ -6386,344 +5693,11 @@ test "i2: a stop that cannot be verified keeps the process tracked and charged" 
     try std.testing.expect(b.lifecycle(a, "s", .hibernate) == .fail);
     try std.testing.expect(m.procs.contains("s"));
     try std.testing.expect((try m.st.get("s")).state != .evicted);
-    try std.testing.expect(findInstance(try m.snapshot(a, null), "s") != null); // still charged
     try std.testing.expect(b.lifecycle(a, "s", .destroy) == .fail);
     m.fail_kill = false;
     try std.testing.expect(b.lifecycle(a, "s", .hibernate) == .ok);
     try std.testing.expect(!m.procs.contains("s"));
     try std.testing.expect(linux.errno(linux.kill(child.pid, @enumFromInt(0))) == .SRCH);
-}
-
-test "a2-e2e: turn floors are fixed at admission, fit the strict pool with residents, and are released by every end" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    // 1200 MiB, strict: the governor's pool for minimums is 1200 - 256 = 944 MiB.
-    const toml =
-        \\[host]
-        \\memory = "1200MiB"
-        \\[runtime]
-        \\max_active_instances = 16
-        \\[instance]
-        \\memory_min = "64MiB"
-        \\memory_default = "256MiB"
-        \\memory_max = "256MiB"
-        \\[scheduler]
-        \\hard_limit_mode = "strict"
-        \\[governor]
-        \\max_live_turns = 50
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    const MiB: u64 = 1 << 20;
-    try std.testing.expectEqual(944 * MiB, m.floorPool());
-
-    // A resident (a running non-agent instance) with its 64 MiB minimum.
-    try std.testing.expect(b.spawn(a, .{ .name = "res" }) == .ok);
-    _ = try m.st.resumeInstance(a, "res");
-    const pa = try m.gpa.create(std.heap.ArenaAllocator);
-    pa.* = .init(m.gpa);
-    const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
-    try m.procs.put(m.gpa, try (try m.instAlloc("res")).dupe(u8, "res"), .{ .child = child, .arena = pa });
-    defer _ = b.lifecycle(a, "res", .hibernate);
-    try std.testing.expectEqual(64 * MiB, m.floorsInUse(a));
-
-    // Agent instances, claude and codex alternating. Reservations from the
-    // priors, at least memory_min: claude 160 MiB, codex 72 MiB (a warm
-    // learner: a cold one reserves memory_max, jf2-mem).
-    m.adm.learner.turns = .{ governor.admit.cold_turns, governor.admit.cold_turns };
-    const names = [_][]const u8{ "c0", "x0", "c1", "x1", "c2", "x2", "x3", "c3", "x4", "x5" };
-    for (names) |n| {
-        try std.testing.expect(b.spawn(a, .{ .name = n }) == .ok);
-        try turn_mod.writeMeta(m, a, n, .{ .kind = if (n[0] == 'c') "claude" else "codex" });
-    }
-    defer m.turns.map.clearAndFree(m.gpa);
-    const fake: *turn_mod.Turn = @ptrFromInt(@alignOf(turn_mod.Turn));
-    var token: usize = 100;
-    const Start = struct {
-        fn go(mm: *Modules, aa: std.mem.Allocator, n: []const u8, tok: usize, f: *turn_mod.Turn) !bool {
-            const sl = admission.slots(mm, aa, n);
-            if (!sl.open) return false;
-            const claude = n[0] == 'c';
-            try mm.turns.map.put(mm.gpa, n, f);
-            admission.started(mm, n, if (claude) .claude else .codex, -1, tok, admission.reservation(mm, n, if (claude) .claude else .codex));
-            return true;
-        }
-    };
-    // 64 + 3 x 160 + 4 x 72 = 832 MiB: c0..x3 fit; c3 (160) would make 992.
-    for (names[0..7]) |n| {
-        token += 1;
-        try std.testing.expect(try Start.go(m, a, n, token, fake));
-    }
-    try std.testing.expectEqual(832 * MiB, m.floorsInUse(a));
-    const refused = admission.slots(m, a, "c3");
-    try std.testing.expect(!refused.open);
-    try std.testing.expect(std.mem.indexOf(u8, refused.why, "floors") != null);
-    try std.testing.expect(refused.kind_bound); // a smaller head may still fit
-    // Near the boundary: a codex (72 MiB) makes 904 MiB and fits ...
-    token += 1;
-    try std.testing.expect(try Start.go(m, a, "x4", token, fake));
-    try std.testing.expectEqual(904 * MiB, m.floorsInUse(a));
-    // ... and one more (976 > 944) does not.
-    try std.testing.expect(!admission.slots(m, a, "x5").open);
-
-    // The plan never squeezes the resident below its minimum.
-    const plan = try m.gov.plan(a, try m.snapshot(a, null));
-    for (plan.limits) |l| if (std.mem.eql(u8, l.id, "res")) try std.testing.expect(l.high >= 64 * MiB);
-    for (plan.evict) |e| try std.testing.expect(!std.mem.eql(u8, e.id, "res"));
-
-    // The learner moves mid-turn: running turns keep their floors and their
-    // outstanding growth (no admission decision reprices them).
-    const out0 = admission.inputs(m).outstanding;
-    for (0..20) |_| m.adm.learner.observe(admission.config(m), .{ .kind = .claude, .cpu_usec = 2_000_000, .peak = 250 * MiB, .wall_ms = 9000, .stall_ms = 0 });
-    try std.testing.expect(m.adm.learner.mLive(admission.config(m), .claude) > 200 * MiB);
-    try std.testing.expectEqual(904 * MiB, m.floorsInUse(a));
-    try std.testing.expectEqual(out0, admission.inputs(m).outstanding);
-    try std.testing.expectEqual(160 * MiB, findInstance(try m.snapshot(a, null), "c0").?.memory_min);
-
-    // A stale end token releases nothing; the right one releases floor and
-    // reservation together (failed and timed-out turns end with learn=false;
-    // a storage stop goes through the same call in turn.stopFor).
-    const tok_c0 = m.adm.live.get("c0").?.token;
-    admission.finished(m, "c0", tok_c0 + 999, -1, false);
-    try std.testing.expectEqual(904 * MiB, m.floorsInUse(a));
-    _ = m.turns.map.remove("c0");
-    admission.finished(m, "c0", tok_c0, -1, false);
-    try std.testing.expectEqual(744 * MiB, m.floorsInUse(a));
-    try std.testing.expect(m.adm.live.get("c0") == null);
-    // A replacement turn on c0 (new token, admitted at the new estimate,
-    // capped at memory_max 256 MiB) is not released by the old token.
-    token += 1;
-    const res_c0 = admission.reservation(m, "c0", .claude);
-    try std.testing.expect(res_c0 > 200 * MiB and res_c0 <= 256 * MiB);
-    try m.turns.map.put(m.gpa, "c0", fake);
-    admission.started(m, "c0", .claude, -1, token, res_c0);
-    admission.finished(m, "c0", tok_c0, -1, false);
-    try std.testing.expectEqual(744 * MiB + res_c0, m.floorsInUse(a));
-    // Every end releases: all turns finish, only the resident's minimum stays.
-    const End = struct { n: []const u8, t: usize };
-    var ends: std.ArrayList(End) = .empty;
-    var it = m.adm.live.iterator();
-    while (it.next()) |kv| try ends.append(a, .{ .n = try a.dupe(u8, kv.key_ptr.*), .t = kv.value_ptr.token });
-    for (ends.items, 0..) |e, i| {
-        _ = m.turns.map.remove(e.n);
-        admission.finished(m, e.n, e.t, -1, i % 2 == 0);
-    }
-    try std.testing.expectEqual(64 * MiB, m.floorsInUse(a));
-    try std.testing.expectEqual(@as(u64, 0), admission.inputs(m).outstanding);
-}
-
-test "r181: a cold kind with memory_max = host.memory (strict) is not blocked from its own first turn" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    // host.memory 1 GiB, strict: floor pool 1024 - 256 = 768 MiB. A cold
-    // claude reserved its memory_max (1 GiB) and could never start.
-    const toml =
-        \\[host]
-        \\memory = "1GiB"
-        \\[instance]
-        \\memory_min = "8MiB"
-        \\memory_default = "1GiB"
-        \\memory_max = "1GiB"
-        \\[scheduler]
-        \\hard_limit_mode = "strict"
-        \\[governor]
-        \\max_live_turns = 8
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    const MiB: u64 = 1 << 20;
-    try std.testing.expectEqual(768 * MiB, m.floorPool());
-    try std.testing.expect(b.spawn(a, .{ .name = "c0" }) == .ok);
-    try turn_mod.writeMeta(m, a, "c0", .{ .kind = "claude" });
-    try std.testing.expect(b.spawn(a, .{ .name = "c1" }) == .ok);
-    try turn_mod.writeMeta(m, a, "c1", .{ .kind = "claude" });
-    try std.testing.expectEqual(@as(u64, 0), m.adm.learner.turns[0]); // cold
-    // Held to what zero live turns leave: the floor pool less the 10%
-    // lend_reserve cushion (691.2 MiB), never below the prior.
-    const r = admission.reservation(m, "c0", .claude);
-    try std.testing.expect(r > 690 * MiB and r < 692 * MiB);
-    const sl = admission.slots(m, a, "c0");
-    try std.testing.expect(sl.open); // the first turn starts
-    defer m.turns.map.clearAndFree(m.gpa);
-    const fake: *turn_mod.Turn = @ptrFromInt(@alignOf(turn_mod.Turn));
-    try m.turns.map.put(m.gpa, "c0", fake);
-    admission.started(m, "c0", .claude, -1, 1, r);
-    // The next cold turn waits for it (its floor holds the pool), but its
-    // own reservation is still what zero live turns would leave.
-    try std.testing.expect(!admission.slots(m, a, "c1").open);
-    try std.testing.expectEqual(r, admission.reservation(m, "c1", .claude));
-    _ = m.turns.map.remove("c0");
-    admission.finished(m, "c0", 1, -1, false);
-    try std.testing.expect(admission.slots(m, a, "c1").open);
-}
-
-test "jf2-mem: the learner is saved beneath the data dir and loaded at start; a corrupt file falls back to the priors" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const MiB: u64 = 1 << 20;
-    const cfg = admission.config(m);
-    for (0..30) |_| m.adm.learner.observe(cfg, .{ .kind = .codex, .cpu_usec = 1_000_000, .peak = 190 * MiB, .wall_ms = 9000 });
-    m.adm.learner.observeLive(cfg, .claude, 240 * MiB, 7, 0);
-    const want = m.adm.learner;
-    m.adm.dirty = true;
-    admission.saveLearner(m);
-    try std.testing.expect(!m.adm.dirty);
-    m.adm.learner = .{};
-    admission.loadLearner(m);
-    try std.testing.expectEqual(want.m_live, m.adm.learner.m_live);
-    try std.testing.expectEqual(want.turns, m.adm.learner.turns);
-    try std.testing.expect(m.adm.learner.mLive(cfg, .codex) > 150 * MiB); // not the 72 MiB prior
-    // r181: a group/other-writable file is not trusted (nor read).
-    _ = linux.fchmodat(m.data_fd, admission.state_file, 0o666);
-    m.adm.learner = .{};
-    admission.loadLearner(m);
-    try std.testing.expectEqual([2]u64{ 0, 0 }, m.adm.learner.m_live);
-    _ = linux.fchmodat(m.data_fd, admission.state_file, 0o600);
-    // A corrupt file: ignored, priors kept.
-    const fd: i32 = @intCast(linux.openat(m.data_fd, admission.state_file, .{ .ACCMODE = .WRONLY, .TRUNC = true, .CLOEXEC = true }, 0));
-    _ = linux.write(fd, "{garbage", 8);
-    _ = linux.close(fd);
-    m.adm.learner = .{};
-    admission.loadLearner(m);
-    try std.testing.expectEqual([2]u64{ 0, 0 }, m.adm.learner.m_live);
-}
-
-test "jf2-admit2: a turn that would push residents over max_active_instances is held (active_cap), not left to evict an idle resident" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const toml =
-        \\[host]
-        \\memory = "2GiB"
-        \\[runtime]
-        \\max_active_instances = 2
-        \\[instance]
-        \\memory_min = "8MiB"
-        \\memory_default = "256MiB"
-        \\memory_max = "256MiB"
-        \\[governor]
-        \\max_live_turns = 50
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    // One idle resident (a running non-agent instance).
-    try std.testing.expect(b.spawn(a, .{ .name = "res" }) == .ok);
-    _ = try m.st.resumeInstance(a, "res");
-    const pa = try m.gpa.create(std.heap.ArenaAllocator);
-    pa.* = .init(m.gpa);
-    const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
-    try m.procs.put(m.gpa, try (try m.instAlloc("res")).dupe(u8, "res"), .{ .child = child, .arena = pa });
-    defer _ = b.lifecycle(a, "res", .hibernate);
-    for ([_][]const u8{ "x0", "x1" }) |n| {
-        try std.testing.expect(b.spawn(a, .{ .name = n }) == .ok);
-        try turn_mod.writeMeta(m, a, n, .{ .kind = "codex" });
-    }
-    defer m.turns.map.clearAndFree(m.gpa);
-    const fake: *turn_mod.Turn = @ptrFromInt(@alignOf(turn_mod.Turn));
-    try std.testing.expectEqual(@as(u32, 1), m.governorLoad(a, "x0").active);
-    try std.testing.expect(!m.governorLoad(a, "x0").resident); // agent-only, no turn: not a resident
-    // x0's turn takes the second slot.
-    try std.testing.expect(admission.slots(m, a, "x0").open);
-    try m.turns.map.put(m.gpa, "x0", fake);
-    admission.started(m, "x0", .codex, -1, 1, admission.reservation(m, "x0", .codex));
-    const load = m.governorLoad(a, "x0");
-    try std.testing.expect(load.resident and load.active == 2);
-    // x1 would be a third resident: held, and another head may still go.
-    const held = admission.slots(m, a, "x1");
-    try std.testing.expect(!held.open);
-    try std.testing.expectEqualStrings(governor.admit.Verdict.active_cap.text(), held.why);
-    try std.testing.expect(held.kind_bound);
-    // The governor is not pushed to evict the idle resident.
-    const plan = try m.gov.plan(a, try m.snapshot(a, null));
-    try std.testing.expectEqual(@as(usize, 0), plan.evict.len);
-    // x0's turn ends: its slot frees and x1 may start.
-    _ = m.turns.map.remove("x0");
-    admission.finished(m, "x0", 1, -1, false);
-    try std.testing.expect(admission.slots(m, a, "x1").open);
-}
-
-test "jf2-admit2: with no turn live, the first turn takes a slot only from a resident idle 60 s, through the governor's slot eviction" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const toml =
-        \\[host]
-        \\memory = "2GiB"
-        \\[runtime]
-        \\max_active_instances = 1
-        \\[instance]
-        \\memory_min = "8MiB"
-        \\memory_default = "256MiB"
-        \\memory_max = "256MiB"
-        \\[governor]
-        \\max_live_turns = 50
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    // The one slot: a resident program instance, active just now.
-    try std.testing.expect(b.spawn(a, .{ .name = "res" }) == .ok);
-    _ = try m.st.resumeInstance(a, "res");
-    const pa = try m.gpa.create(std.heap.ArenaAllocator);
-    pa.* = .init(m.gpa);
-    const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
-    try m.procs.put(m.gpa, try (try m.instAlloc("res")).dupe(u8, "res"), .{ .child = child, .arena = pa });
-    defer _ = b.lifecycle(a, "res", .hibernate);
-    try std.testing.expect(b.spawn(a, .{ .name = "x0" }) == .ok);
-    try turn_mod.writeMeta(m, a, "x0", .{ .kind = "codex" });
-    defer m.turns.map.clearAndFree(m.gpa);
-    const now = loop_mod.wallMs();
-    (try m.st.get("res")).last_active_ms = now - 5_000;
-    // No turn live, slot taken by a resident idle 5 s: held (damper).
-    const held = admission.slots(m, a, "x0");
-    try std.testing.expect(!held.open);
-    try std.testing.expectEqualStrings(governor.admit.Verdict.active_cap_recent.text(), held.why);
-    // Idle 61 s: the first turn may start...
-    (try m.st.get("res")).last_active_ms = now - 61_000;
-    try std.testing.expect(admission.slots(m, a, "x0").open);
-    const fake: *turn_mod.Turn = @ptrFromInt(@alignOf(turn_mod.Turn));
-    try m.turns.map.put(m.gpa, "x0", fake);
-    admission.started(m, "x0", .codex, -1, 1, admission.reservation(m, "x0", .codex));
-    defer {
-        _ = m.turns.map.remove("x0");
-        admission.finished(m, "x0", 1, -1, false);
-    }
-    // ...and the governor makes room by evicting that resident for the slot.
-    const plan = try m.gov.plan(a, try m.snapshot(a, null));
-    try std.testing.expectEqual(@as(usize, 1), plan.evict.len);
-    try std.testing.expectEqualStrings("res", plan.evict[0].id);
-    try std.testing.expectEqual(governor.EvictReason.slot, plan.evict[0].reason);
-}
-
-test "a2-e2e: an agent-only instance's memory.high is reset to max when its turn's floor is released" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    const root = std.fs.path.dirname(m.paths.data_dir).?;
-    try std.testing.expect(b.spawn(a, .{ .name = "ag" }) == .ok);
-    try m.trackGroup("ag", try fakeGroup(a, root, "cg-ag", 0)); // memory.high 100000000
-    admission.started(m, "ag", .claude, -1, 7, 128 << 20);
-    admission.finished(m, "ag", 8, -1, false); // stale token: nothing changes
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("100000000", std.mem.trim(u8, try cgroup.fs.read(m.groupFor("ag").?.fd, "memory.high", &buf), " \n"));
-    admission.finished(m, "ag", 7, -1, false);
-    // (A real cgroup file is replaced whole; the fake regular file keeps old bytes past "max".)
-    try std.testing.expect(std.mem.startsWith(u8, try cgroup.fs.read(m.groupFor("ag").?.fd, "memory.high", &buf), "max"));
 }
 
 test "a2-install: a full uid pool refuses a spawn with a message naming the range" {
@@ -7065,7 +6039,7 @@ test "b3-proc: an OOM-killed instance's row says out of memory, also after a res
     const r = rowNamed(b.list(a).ok, "om2").?;
     try std.testing.expectEqualStrings("oom", r.last_exit);
     try std.testing.expect(r.last_exit_ms > 0);
-    try std.testing.expectEqualStrings("out of memory: killed by the kernel OOM killer (signal 9) at its memory_max 64 MiB", r.last_exit_message);
+    try std.testing.expectEqualStrings("This peck reached its memory limit of 64 MiB and stopped. Its files are safe. Run pelican run to start it again.", r.last_exit_message);
     // A restarted daemon reads it back from the instance dir.
     m.last_oom.clearRetainingCapacity();
     m.loadOomEnds();
@@ -7225,106 +6199,10 @@ test "i2: emits into another owner's instance namespace look like any emit but s
     try std.testing.expectEqualStrings(dup_alice.fail.code, dup_bob.fail.code);
 }
 
-test "i2: cross-owner preemption is off: a slot eviction of another owner's instance is skipped and holds the admit" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    try std.testing.expect(b.spawn(a, .{ .name = "vic", .caller = .{ .uid = 4242, .gid = 4242 } }) == .ok);
-    try std.testing.expect(b.spawn(a, .{ .name = "req", .caller = .{ .uid = 4343, .gid = 4343 } }) == .ok);
-    try std.testing.expect(b.spawn(a, .{ .name = "own", .caller = .{ .uid = 4343, .gid = 4343 } }) == .ok);
-    const admit = [_]governor.Admit{.{ .id = "req", .kind = .@"resume", .high = 1, .max = 1 }};
-    const ev1 = [_]governor.Evict{.{ .id = "vic", .reason = .slot, .freed = 1 }};
-    try std.testing.expect(m.apply(a, .{ .evict = &ev1, .admit = &admit }, "req") == null); // held
-    try std.testing.expect((try m.st.get("vic")).state != .evicted);
-    // The requester's own instance may be preempted.
-    const ev2 = [_]governor.Evict{.{ .id = "own", .reason = .slot, .freed = 1 }};
-    try std.testing.expect(m.apply(a, .{ .evict = &ev2, .admit = &admit }, "req") != null);
-    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("own")).state);
-}
-
-test "jf: a fresh spawn's requester uid reaches the cross-owner guard; an unknown requester is denied" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    try std.testing.expect(m.backend().spawn(a, .{ .name = "vic", .caller = .{ .uid = 4242, .gid = 4242 } }) == .ok);
-    // "fresh" has no owner record yet (recorded only after admission).
-    const admit = [_]governor.Admit{.{ .id = "fresh", .kind = .spawn, .high = 1, .max = 1 }};
-    const ev = [_]governor.Evict{.{ .id = "vic", .reason = .slot, .freed = 1 }};
-    const plan: governor.Plan = .{ .evict = &ev, .admit = &admit };
-    // Another uid: skipped, admit held.
-    try std.testing.expect(m.applyAs(a, plan, "fresh", 4343) == null);
-    try std.testing.expect((try m.st.get("vic")).state != .evicted);
-    // No uid and no record: denied, not treated as the daemon.
-    try std.testing.expect(m.apply(a, plan, "fresh") == null);
-    try std.testing.expect((try m.st.get("vic")).state != .evicted);
-    // The victim's own owner may preempt it.
-    try std.testing.expect(m.applyAs(a, plan, "fresh", 4242) != null);
-    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("vic")).state);
-}
-
-test "jf: cross-owner guard is per victim: no requester denies; an unrelated admit cannot authorize; internal reasons pass" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    const alice: be.Caller = .{ .uid = 4242, .gid = 4242 };
-    const bob: be.Caller = .{ .uid = 4343, .gid = 4343 };
-    for ([_][]const u8{ "va", "va2", "ra" }) |n| try std.testing.expect(b.spawn(a, .{ .name = n, .caller = alice }) == .ok);
-    try std.testing.expect(b.spawn(a, .{ .name = "rb", .caller = bob }) == .ok);
-    const slot = [_]governor.Evict{.{ .id = "va", .reason = .slot, .freed = 1 }};
-    // A plan with no request at all (a tick): a slot eviction is denied.
-    _ = m.apply(a, .{ .evict = &slot }, null);
-    try std.testing.expect((try m.st.get("va")).state != .evicted);
-    // Alice's admit plus Bob's unrelated admit: Bob's request may have
-    // caused it, so it is denied (and the admits held).
-    const both = [_]governor.Admit{ .{ .id = "ra", .kind = .@"resume", .high = 1, .max = 1 }, .{ .id = "rb", .kind = .@"resume", .high = 1, .max = 1 } };
-    _ = m.apply(a, .{ .evict = &slot, .admit = &both }, null);
-    try std.testing.expect((try m.st.get("va")).state != .evicted);
-    // Bob's queued request does not authorize it either.
-    const qb = [_]governor.Queued{.{ .id = "rb", .kind = .@"resume", .reason = .max_active }};
-    _ = m.apply(a, .{ .evict = &slot, .queue = &qb }, null);
-    try std.testing.expect((try m.st.get("va")).state != .evicted);
-    // Only Alice's request: allowed.
-    _ = m.apply(a, .{ .evict = &slot, .admit = both[0..1] }, null);
-    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("va")).state);
-    // Daemon-internal reasons (idle, pressure) need no requester.
-    const idle = [_]governor.Evict{.{ .id = "va2", .reason = .idle_timeout, .freed = 1 }};
-    _ = m.apply(a, .{ .evict = &idle, .admit = both[1..2] }, null);
-    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("va2")).state);
-}
-
 fn countTopic(evs: []const be.Event, topic: []const u8) usize {
     var n: usize = 0;
     for (evs) |e| n += @intFromBool(std.mem.eql(u8, e.topic, topic));
     return n;
-}
-
-test "jf: a rejection is dispatched after apply and keeps its owner" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false, .rung = .limits_only, .allow_host_exec = true });
-    defer dropTestModules(m);
-    const b = m.backend();
-    // A non-admin's queued request that never fits: its owner, read before
-    // the record is forgotten, still gets the event.
-    const ia = try m.instAlloc("big");
-    const key = try ia.dupe(u8, "big");
-    try m.owners.put(m.gpa, key, 4242);
-    try m.pending.append(m.gpa, .{ .name = key, .mem = 1 << 50, .cpu_weight = 100, .arrived_ms = 0 });
-    _ = b.spawn(a, .{ .name = "req", .argv = &.{"/bin/true"}, .caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() } });
-    try std.testing.expectEqual(@as(usize, 0), m.pending.items.len);
-    const evs = b.drain(a);
-    try std.testing.expectEqual(@as(usize, 1), countTopic(evs, "pelican.instance.rejected"));
-    for (evs) |e| if (std.mem.eql(u8, e.topic, "pelican.instance.rejected")) try std.testing.expectEqual(@as(?u32, 4242), e.owner);
-    try std.testing.expect(m.held_events.items.len == 0 and m.hold_depth == 0 and !m.flushing);
 }
 
 test "i2: activity comes from the workload: CPU over 1% of a CPU or IO counts, a sleeping one does not" {

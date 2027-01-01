@@ -8,7 +8,6 @@
 //! One turn at a time per instance. Admission (card a2-admit) lives in the
 //! server's queue: a second `turn` on a busy instance waits there (FIFO per
 //! instance); `start` still refuses `busy` as a safety net. `start` and
-//! `Turn.destroy` / `stopFor` report each turn to admission.zig.
 //!
 //! The server owns the process (pidfd, pipes, deadline); this file builds
 //! the launch (src/agents `plan`), and is the `TurnSink` that turns stdout
@@ -30,8 +29,8 @@ const hostexec = @import("hostexec.zig");
 const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
 const park_mod = @import("park.zig");
+const capacity = @import("capacity.zig");
 const egress = @import("../egress/root.zig");
-const admission = @import("admission.zig");
 const storage = @import("storage.zig");
 const harness = @import("harness.zig");
 const session_mod = @import("session.zig");
@@ -1176,6 +1175,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const rung = m.rung.?;
     if (rung == .full) if (images.agentImageProblem(a, m.io, m.paths.data_dir, meta.imageSlice())) |why|
         return be.fail(H, protocol.code.unsupported, why);
+    // A full server refuses before anything is made or woken.
+    if (capacity.refusal(m, a, name, capacity.capOf(m, meta))) |why| return be.fail(H, protocol.code.limit_reached, why);
     const g = m.ensureGroup(name) catch |e| return be.fromError(H, a, "cgroup", "instance group", e);
     // dx-env: the instance's namespace holder (its program or anchor), if
     // one runs: the turn joins it (one filesystem view, loopback and pid
@@ -1215,8 +1216,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     };
     if (g) |grp| {
         cgroup.sweepLeaves(grp.fd, cgroup.turn_prefix);
-        if (holder == null and !m.adopted.contains(name)) cgroup.setLimits(m.io, grp.*, m.withInstanceCaps(grp.*, .{ .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight })) catch |e|
-            return be.fromError(H, a, "cgroup", "set instance limits", e);
+        if (holder == null) capacity.admit(m, a, name) catch |e| return modules.launchFail(H, a, "turn", e, m.launchDiag());
         // The turn's own leaf t-<session>-<seq>.
         var pb: [48]u8 = undefined;
         const prefix = std.fmt.bufPrint(&pb, cgroup.turn_prefix ++ "{s}-", .{sess}) catch unreachable;
@@ -1571,10 +1571,6 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     going = true;
     t.notices = t.dupeAll(notices.items);
     t.pid_record = g == null and holder == null;
-    admission.started(m, name, kind, t.cg_fd, @intFromPtr(t), admission.reservation(m, name, switch (kind) {
-        .claude => .claude,
-        .codex => .codex,
-    }));
     m.say("turn on {s}: {s} started (session {s}, harness session {s}{s})", .{ name, ad.name, sess, am.session orelse "new", if (holder != null) ", joined the instance's namespaces" else "" });
     return .{ .ok = h };
 }
@@ -1682,7 +1678,7 @@ pub const Turn = struct {
     session_len: usize = 0,
     /// Latest result only; message in gpa, at most max_event_str bytes.
     result: ?CliResult = null,
-    /// The turn ended with an ok result (admission learns only from these).
+    /// The turn ended with an ok result.
     succeeded: bool = false,
     /// Its journaled `<inst>.agent.result` was handed out.
     result_pushed: bool = false,
@@ -1708,10 +1704,6 @@ pub const Turn = struct {
     /// started: the gateway's budget base, and what saveInstUsage adds to.
     inst_day: u64 = 0,
     inst_day_base: u64 = 0,
-    /// Set by admission's stall detection (jf2-mem) before it kills the
-    /// tree: the turn fails with this message, not its exit status.
-    stall_buf: [256]u8 = undefined,
-    stall_len: usize = 0,
     /// Why the daemon stopped this turn's instance (noteStop: a governor
     /// eviction, an OOM kill it saw first); empty = unknown.
     stop_why_buf: [stop_why_max]u8 = undefined,
@@ -1832,7 +1824,6 @@ pub const Turn = struct {
         // newer turn of a same-name instance owns it now. The turn marker
         // stays until its agent.result is journaled and durable.
         if (t.m.turns.map.get(t.name) == null and t.pid_record) t.m.dropPidRecord(t.name);
-        admission.finished(t.m, t.name, @intFromPtr(t), t.cg_fd, t.succeeded and !t.detached);
         // Its writes are measured on the next storage tick, not at the idle
         // interval (30 s): on XFS the hard wall is a stall seen within
         // wall_window_ms of the last growth (storage.noteHardRead), and a
@@ -2172,7 +2163,7 @@ pub const Turn = struct {
             };
             m.say("turn on {s}: {s} has no record of session {s}; cleared it, retrying once with a fresh session", .{ t.name, t.agent, sid });
             var no = protocol.Obj.init(a);
-            no.str(a, "message", std.fmt.allocPrint(a, "{s} has no record of the stored session {s}; it was cleared and the turn is retried once with a fresh session (through the admission queue)", .{ t.agent, sid }) catch "stored session lost; retrying fresh") catch {};
+            no.str(a, "message", std.fmt.allocPrint(a, "{s} has no record of the stored session {s}; it was cleared and the turn is retried once with a fresh session", .{ t.agent, sid }) catch "stored session lost; retrying fresh") catch {};
             t.push(a, &out, "notice", no) catch {};
             // No error event and no journaled result: the retry's are the
             // turn's. `result` answers only if the retry cannot be queued.
@@ -2214,11 +2205,6 @@ pub const Turn = struct {
         if (end.timed_out) {
             m.say("turn on {s}: timed out after {d} ms", .{ t.name, dur });
             return fail(t, a, &out, protocol.code.timeout, std.fmt.allocPrint(a, "turn timed out after {d}s; its whole process tree was killed{s}", .{ @divTrunc(dur, 1000), tail_msg }) catch "turn timed out");
-        }
-        if (t.stall_len > 0) {
-            const msg = t.stall_buf[0..t.stall_len];
-            m.say("turn on {s}: {s}", .{ t.name, msg });
-            return fail(t, a, &out, protocol.code.turn_failed, a.dupe(u8, msg) catch "turn stalled: out of memory headroom");
         }
         if (t.bad_session) {
             m.say("turn on {s}: invalid session id from {s}; not saved", .{ t.name, t.agent });
@@ -2296,7 +2282,6 @@ pub fn stopFor(m: *Modules, name: []const u8) bool {
         t.killTree();
     }
     _ = m.turns.map.remove(name);
-    admission.finished(m, name, @intFromPtr(t), t.cg_fd, false);
     t.detached = true;
     m.say("turn on {s}: stopped with its instance; process tree killed", .{name});
     return true;
@@ -2321,7 +2306,6 @@ pub fn stopStart(m: *Modules, name: []const u8) bool {
     t.killTree();
     if (!t.treeGone()) return false;
     _ = m.turns.map.remove(name);
-    admission.finished(m, name, @intFromPtr(t), t.cg_fd, false);
     t.detached = true;
     m.say("turn on {s}: stopped with its instance; process tree killed", .{name});
     return true;
@@ -2379,9 +2363,9 @@ test "stopMessage names the recorded cause, then an OOM, then the generic stop" 
     const oom = stopMessage(a, "instance killed for running out of memory (memory_max 64 MiB)", .{});
     try std.testing.expectEqualStrings(protocol.code.turn_failed, oom.code);
     try std.testing.expect(std.mem.startsWith(u8, oom.msg, "turn stopped: instance killed for running out of memory (memory_max 64 MiB)"));
-    const ev = stopMessage(a, "evicted by the governor: pressure (host memory pressure)", .{});
+    const ev = stopMessage(a, "stopped by the daemon: host memory pressure", .{});
     try std.testing.expectEqualStrings(protocol.code.invalid_state, ev.code);
-    try std.testing.expect(std.mem.indexOf(u8, ev.msg, "evicted by the governor: pressure") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ev.msg, "stopped by the daemon: host") != null);
     const seen = stopMessage(a, "", .{ .oom = true, .memory_max = 128 << 20 });
     try std.testing.expect(std.mem.indexOf(u8, seen.msg, "out of memory (memory_max 128 MiB)") != null);
     try std.testing.expect(std.mem.indexOf(u8, stopMessage(a, "", .{}).msg, "hibernated, destroyed or evicted") != null);

@@ -13,9 +13,8 @@
 # follows a detached turn to its end; exec on an agent instance runs in it
 # and shares its workspace (dx-env); list/status wording; a missing instance is named; config set
 # 'k=""' writes an empty string; no key configured fails up front; the daily
-# budget refusal names the instance and the limit; queued turns get position
-# updates and the own-instance reason; a killed daemon is reported as a lost
-# connection.
+# budget refusal names the instance and the limit; a killed daemon is reported
+# as a lost connection.
 # Creates: mktemp dirs, cgroup /sys/fs/cgroup/pelican-test-jf2author-<pid>
 # (root), users ptsb<pid> (sandbox) / ptjfa<pid> (--rootless); removes
 # exactly those. No real API is called (fake keys, 127.0.0.1 only).
@@ -164,10 +163,6 @@ openai_api_key_file = "$work/etc/openai.key"
 
 [agents.gateway]
 allow_http_loopback = true
-
-[governor]
-max_live_turns = 1
-queue_timeout = "150s"
 EOF
 
 if [[ $is_root -eq 1 ]]; then
@@ -269,29 +264,6 @@ P config set agents.max_tokens_per_day=1 >/dev/null 2>&1
 out="$(P turn x1 "over-budget-$$" 2>&1)"; rc=$?
 check "over budget: the turn's error names the instance and max_tokens_per_day" has_all "rc=$rc $out" '^rc=1 ' 'daily token budget for instance x1 reached \(max_tokens_per_day=1\); resets at 00:00 UTC' || diag "rc=$rc ${out:0:1500}"
 P config set agents.max_tokens_per_day=0 >/dev/null 2>&1
-
-# --- 10. queue position updates and the own-instance reason -------------------
-mockset "/__set?secs=3"
-P turn c1 "q1-$$" >"$work/q1.out" 2>"$work/q1.err" &
-q1=$!
-for _ in $(seq 50); do grep -q '\[session\]' "$work/q1.err" 2>/dev/null && break; sleep 0.2; done
-P turn c1 "q2-$$" >"$work/q2.out" 2>"$work/q2.err" &
-q2=$!
-sleep 0.5
-P turn c2 "q3-$$" >"$work/q3.out" 2>"$work/q3.err" &
-q3=$!
-sleep 0.5
-P turn c3 "q4-$$" >"$work/q4.out" 2>"$work/q4.err" &
-q4=$!
-sleep 0.5
-P turn c2 "q5-$$" >"$work/q5.out" 2>"$work/q5.err" &
-q5=$!
-wait $q1 $q2 $q3 $q4 $q5
-check "a turn behind its own busy instance says so" grep -q "waiting for this instance's current turn" "$work/q2.err" || diag "$(cat "$work/q2.err")"
-# Four wait behind one slot: whatever the fair order, a turn still waiting
-# moves up as others start, and is told.
-check "a queued turn got a position update when its place changed" grep -q '\[queued\] now position [1-3] of' "$work"/q[2-5].err || diag "$(cat "$work"/q[2-5].err)"
-mockset "/__set?secs=1"
 
 # --- 8. a killed daemon -------------------------------------------------------
 # The mock holds this reply open until its client goes away, so the reply

@@ -466,7 +466,7 @@ bounce || { m_ok=0; m_why+=" restart"; }
 m_t0=$SECONDS
 P spawn busy1 --image minimal -- /bin/sh -c "while :; do :; done; : $mark" >/dev/null 2>&1 || { m_ok=0; m_why+=" spawn-busy"; }
 P spawn nap1 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" >/dev/null 2>&1 || { m_ok=0; m_why+=" spawn-nap"; }
-# Wait for the sleeping instance's eviction (3 s idle + governor tick + load)
+# Wait for the sleeping instance's eviction (3 s idle + daemon tick + load)
 # instead of sampling once; the busy loop must still be alive afterwards and
 # must have lasted at least 10 s.
 for _ in $(seq 1 25); do

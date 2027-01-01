@@ -28,7 +28,7 @@ const Fake = struct {
     gens: std.ArrayList(i64) = .empty,
     hib: std.ArrayList(bool) = .empty,
     next_gen: i64 = 1,
-    /// K for turn_slots; a turn runs `sleep <prompt>`.
+    /// A turn runs `sleep <prompt>`.
     turn_limit: u32 = 1,
     turn_live: u32 = 0,
     turns_started: std.atomic.Value(u32) = .init(0),
@@ -38,8 +38,6 @@ const Fake = struct {
     /// jf2-quota: set from the test thread: exec_stop answers for every
     /// instance (a storage freeze).
     stop_execs: std.atomic.Value(bool) = .init(false),
-    /// turn_slots max_queued.
-    max_queued: u32 = 100,
     /// p6-fix: execs the backend was told ended.
     execs_ended: std.atomic.Value(u32) = .init(0),
     /// pecks e6: one named process; each start is a new record under its name.
@@ -66,7 +64,6 @@ const Fake = struct {
         .proc_read = procRead,
         .proc_input = procInput,
         .proc_resize = procResize,
-        .turn_slots = turnSlots,
         .turn_check = turnCheck,
         .fast_tick = fastTick,
         .exec_stop = execStop,
@@ -152,29 +149,13 @@ const Fake = struct {
         self.turn_live -|= 1;
         return .{ .result = .{ .ok = .{ .bool = true } } };
     }
-    /// K = turn_limit; a "big*" instance does not fit while any turn runs
-    /// (a kind-bound memory refusal).
-    fn turnSlots(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
-        _ = a;
-        const self = me(p);
-        var s: be.TurnSlots = .{ .limit = self.turn_limit, .live = self.turn_live, .open = true, .max_queued = self.max_queued };
-        if (self.turn_live >= self.turn_limit) {
-            s.open = false;
-            s.why = "all slots busy";
-        } else if (std.mem.startsWith(u8, name, "big") and self.turn_live > 0) {
-            s.open = false;
-            s.kind_bound = true;
-            s.why = "memory";
-        }
-        return s;
-    }
     fn turnCheck(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
         _ = a;
         const self = me(p);
         const i = self.indexOf(name) orelse return .{ .err = .{ .code = protocol.code.not_found, .message = "no such instance" } };
         if (i >= self.gens.items.len) return .{};
-        if (self.hib.items[i]) return .{ .created_ms = self.gens.items[i], .err = .{ .code = protocol.code.invalid_state, .message = "instance is hibernated" } };
-        return .{ .created_ms = self.gens.items[i] };
+        if (self.hib.items[i]) return .{ .err = .{ .code = protocol.code.invalid_state, .message = "instance is hibernated" } };
+        return .{};
     }
     fn owner(p: *anyopaque, name: []const u8) ?u32 {
         const self = me(p);
@@ -1193,64 +1174,6 @@ fn turnUntil(c: *Conn, id: u64) !TurnSeen {
     }
 }
 
-test "in-process daemon: queued turns wait idle-safe, start deferred, and never run on a replacement" {
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50, .idle_timeout_ms = 300 });
-    defer hs.stop();
-    var c1 = try hs.client();
-    defer c1.close();
-    var c2 = try hs.client();
-    defer c2.close();
-    var c3 = try hs.client();
-    defer c3.close();
-    try spawnName(&c3, "a");
-    // A free slot: started at once (no queued event), after the request
-    // was read (dispatch is deferred to the loop, not inline).
-    // Each connection is opened right before its request: one left silent
-    // for the 300 ms idle timeout (a slow box) is closed by the daemon.
-    c1.close();
-    c1 = try hs.client();
-    const quick = try turnUntil(&c1, try c1.send(.turn, try turnParams(&c1, "a", "0.05", false)));
-    try testing.expect(quick.resp.@"error" == null);
-    try testing.expectEqual(@as(u32, 0), quick.queued);
-    try testing.expectEqual(@as(u32, 1), quick.started);
-    // K = 1: a hold, then a second turn waits longer than idle_timeout
-    // (300 ms) without input and is not dropped as idle.
-    c1.close();
-    c1 = try hs.client();
-    const hold = try c1.send(.turn, try turnParams(&c1, "a", "0.8", false));
-    nap(100);
-    c2.close();
-    c2 = try hs.client();
-    const waited = try turnUntil(&c2, try c2.send(.turn, try turnParams(&c2, "a", "0.05", false)));
-    try testing.expect(waited.resp.@"error" == null);
-    try testing.expectEqual(@as(u32, 1), waited.queued);
-    try testing.expectEqual(@as(u32, 1), waited.started);
-    _ = try turnUntil(&c1, hold);
-    // Replacement: queued behind a hold, then the instance is destroyed and
-    // a same-name one spawned. The queued turn fails; it never runs.
-    // (Fresh connections: the idle clock counts from the last input.)
-    c1.close();
-    c1 = try hs.client();
-    const hold2 = try c1.send(.turn, try turnParams(&c1, "a", "0.8", false));
-    nap(100);
-    c2.close();
-    c2 = try hs.client();
-    const victim = try c2.send(.turn, try turnParams(&c2, "a", "0.05", false));
-    nap(100);
-    const before = hs.fake.turns_started.load(.acquire);
-    c3.close();
-    c3 = try hs.client();
-    try lifecycleCall(&c3, .destroy, "a");
-    try spawnName(&c3, "a");
-    const v = try turnUntil(&c2, victim);
-    const err = v.resp.@"error" orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, err.message, "destroyed") != null);
-    try testing.expectEqual(@as(u32, 0), v.started);
-    _ = try turnUntil(&c1, hold2);
-    nap(200);
-    try testing.expectEqual(before, hs.fake.turns_started.load(.acquire));
-}
-
 test "jf2-turn: a turn client that stops reading under an event flood keeps its turn; deltas are coalesced and a notice says so" {
     var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
     defer hs.stop();
@@ -1283,141 +1206,6 @@ test "jf2-turn: a turn client that stops reading under an event flood keeps its 
     try testing.expect(deltas > 0);
     try testing.expect(notices >= 1);
     try testing.expect(coalesced >= 1);
-}
-
-test "in-process daemon: a detached queued turn dropped by hibernate emits turn.error; a non-fitting head does not block others" {
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
-    defer hs.stop();
-    var c1 = try hs.client();
-    defer c1.close();
-    var c2 = try hs.client();
-    defer c2.close();
-    var w = try hs.client();
-    defer w.close();
-    try spawnName(&c1, "h");
-    try spawnName(&c1, "b");
-    try spawnName(&c1, "big1");
-    try spawnName(&c1, "c");
-    // Watch b's turn events.
-    var ap = w.obj();
-    try ap.str(w.arena.allocator(), "topic", "b.turn.error");
-    try ap.int(w.arena.allocator(), "timeout_ms", 4000);
-    const wid = try w.send(.await, ap.value());
-    nap(100);
-    const hold = try c1.send(.turn, try turnParams(&c1, "h", "1.0", false));
-    nap(100);
-    // Detached: the reply says queued.
-    const d = try turnUntil(&c2, try c2.send(.turn, try turnParams(&c2, "b", "0.05", true)));
-    try testing.expectEqualStrings("queued", protocol.getStr(d.resp.result, "state").?);
-    try lifecycleCall(&c2, .hibernate, "b");
-    var got_err = false;
-    while (!got_err) switch (try w.recv()) {
-        .event => |e| got_err = e.id == wid and std.mem.eql(u8, e.topic, "b.turn.error"),
-        .response => break,
-        else => {},
-    };
-    try testing.expect(got_err);
-    _ = try turnUntil(&c1, hold);
-    // K = 2, one hold running: "big1" (queued first) does not fit its
-    // memory; "c" behind it starts anyway and finishes before big1 starts.
-    hs.fake.turn_limit = 2;
-    const hold2 = try c1.send(.turn, try turnParams(&c1, "h", "0.8", false));
-    nap(100);
-    const big = try c2.send(.turn, try turnParams(&c2, "big1", "0.05", false));
-    nap(50);
-    var c3 = try hs.client();
-    defer c3.close();
-    const cr = try turnUntil(&c3, try c3.send(.turn, try turnParams(&c3, "c", "0.05", false)));
-    try testing.expect(cr.resp.@"error" == null);
-    // big1 is still waiting (the hold runs): its response has not come.
-    const bg = try turnUntil(&c2, big);
-    try testing.expect(bg.resp.@"error" == null);
-    try testing.expectEqual(@as(u32, 1), bg.queued);
-    _ = try turnUntil(&c1, hold2);
-}
-
-test "jf2-author r1: a queued attached turn that fails to start sends turn.error to followers; list keeps it as last_result" {
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
-    defer hs.stop();
-    var c1 = try hs.client();
-    defer c1.close();
-    var w = try hs.client();
-    defer w.close();
-    try spawnName(&c1, "ag1");
-    var ap = w.obj();
-    try ap.str(w.arena.allocator(), "topic", "ag1.*");
-    try ap.int(w.arena.allocator(), "timeout_ms", 4000);
-    const wid = try w.send(.await, ap.value());
-    nap(100);
-    const r = try turnUntil(&c1, try c1.send(.turn, try turnParams(&c1, "ag1", "failstart", false)));
-    const err = r.resp.@"error" orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings(protocol.code.turn_failed, err.code);
-    var got = false;
-    while (!got) switch (try w.recv()) {
-        .event => |e| got = e.id == wid and std.mem.eql(u8, e.topic, "ag1.turn.error"),
-        .response => break,
-        else => {},
-    };
-    try testing.expect(got);
-    const lr = try c1.call(.list, null);
-    const rows = protocol.getField(lr.result, "instances").?.array.items;
-    const last = protocol.getField(rows[0], "last_result") orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(false, protocol.getBool(last, "ok").?);
-    try testing.expectEqualStrings(protocol.code.turn_failed, protocol.getStr(last, "code").?);
-    try testing.expect(std.mem.indexOf(u8, protocol.getStr(last, "message").?, "refuses") != null);
-    // Destroy forgets it.
-    try lifecycleCall(&c1, .destroy, "ag1");
-    try spawnName(&c1, "ag1");
-    const lr2 = try c1.call(.list, null);
-    try testing.expect(protocol.getField(protocol.getField(lr2.result, "instances").?.array.items[0], "last_result") == null);
-}
-
-test "jf2-author r1: 2000 queued turns: announce passes stay bounded, position updates batched and capped" {
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
-    defer hs.stop();
-    hs.fake.max_queued = 4096;
-    var c1 = try hs.client();
-    defer c1.close();
-    var c2 = try hs.client();
-    defer c2.close();
-    try spawnName(&c1, "h");
-    var nb: [8]u8 = undefined;
-    const n_inst = 40;
-    for (0..n_inst) |i| try spawnName(&c1, try std.fmt.bufPrint(&nb, "q{d:0>2}", .{i}));
-    const hold = try c1.send(.turn, try turnParams(&c1, "h", "4", false));
-    nap(100);
-    // 2000 detached turns, 50 per instance; each is answered "queued".
-    const total = 2000;
-    var sent: usize = 0;
-    var answered: usize = 0;
-    while (sent < total) : (sent += 1) {
-        _ = c2.arena.reset(.retain_capacity);
-        const name = try std.fmt.bufPrint(&nb, "q{d:0>2}", .{sent % n_inst});
-        _ = try c2.send(.turn, try turnParams(&c2, name, "30", true));
-    }
-    while (answered < total) {
-        _ = c2.arena.reset(.retain_capacity);
-        switch (try c2.recv()) {
-            .response => |r| {
-                try testing.expect(r.@"error" == null);
-                answered += 1;
-            },
-            else => {},
-        }
-    }
-    try testing.expectEqual(@as(usize, total), hs.srv.queuedTurns());
-    // The hold ends: one queued turn starts, every other place moves.
-    _ = try turnUntil(&c1, hold);
-    nap(2500);
-    const max_us = hs.srv.turnq_announce_max_us;
-    const upd = hs.srv.turnq_update_sent;
-    try testing.expect(upd <= server.max_queue_updates_per_pass);
-    try testing.expect(upd > 0);
-    // Boundedness is the work count above (updates per pass <= cap, so the
-    // 2000 queued turns are not all re-announced in one pass). Wall time
-    // only guards against a hang: a host under load can deschedule a debug
-    // pass for hundreds of ms, so the limit is 3 s, not a tick.
-    try testing.expect(max_us < 3_000_000);
 }
 
 test "jf2-author r1: a standalone await follower that stops reading under a flood is not dropped; deltas coalesce" {

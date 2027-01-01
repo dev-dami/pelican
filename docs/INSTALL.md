@@ -588,364 +588,35 @@ Per instance: `pelican spawn <n> --agent claude|codex --mcp NAME=SPEC
 A server or hook removed from the config stops applying at the next turn
 (the old file is removed from the agent home).
 
-#### Turn admission (`[governor]`)
+#### Memory caps and a full server
 
-Thousands of agent instances can share one box because only K turns run at
-once; the others wait in a fair queue (`[queued] position N` on stderr) and
-then stream as usual. Defaults suit most hosts:
+Every peck with a running process holds a hard memory cap (cgroup
+`memory.max`), and the server only starts what it can cap. Turns are not
+queued: a turn starts at once or is refused. There are no extra settings:
 
-```toml
-[governor]
-max_live_turns = 0            # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn)
-turn_memory_estimate = "0"    # per-turn memory; "0" = per agent (claude 160MiB, codex 72MiB)
-cpu_pressure_max = 40.0       # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
-memory_pressure_max = 20.0    # memory.pressure full avg10 (%) that holds the queue; 0 = off
-max_queued_turns = 10000      # past it `turn` is refused (limit_reached)
-queue_timeout = "10m"         # a turn queued this long fails; "0s" = never
-```
+- `host.memory` bounds the total. Pecks get at most the smaller of it and
+  three quarters of the memory the machine (or the delegated cgroup) has,
+  less one eighth kept for the runtime. `pelican status` shows the result
+  (`capacity: pecks may hold N MiB ...`).
+- `instance.memory_default` is a new peck's cap; `instance.memory_max` is the
+  most any peck can have. A peck may use all of its cap.
+- `runtime.max_active_instances` is how many pecks can have processes at once.
+  A peck with no processes takes no slot and no memory.
 
-Auto K starts from measured priors (per-turn memory: the real CLIs' turn
-peak on the agent image, claude ~121 MiB and codex ~34 MiB, plus 40 MiB for
-tools; CPU and turn length from ADR 0001) and learns
-each finished turn's CPU time, memory peak and length from its cgroup.
-What it learned is kept in `<data_dir>/admission.json` (saved at most every
-5 s and when the daemon stops), so a restart does not start over from the
-priors; delete the file to start cold. While a kind is cold (fewer than 4
-of its turns finished), its turns reserve their instance's memory_max, so a
-first wave starts a few turns and prices the next ones on what their live
-peaks showed (an explicit `turn_memory_estimate` is used as is). The CPU
-budget is the smallest of `host.cpu`, the pelican cgroup's `cpu.max` and the
-online CPUs; memory is `host.memory` minus the daemon, and each turn's
-estimate must also fit under the high watermark and in the pelican cgroup's
-real headroom (`memory.max` minus committed memory, its parents included),
-the first turn too. Committed memory is `memory.current` without the
-clean page cache (`active_file + inactive_file - file_dirty -
-file_writeback` in memory.stat), so a busy file cache does not hold turns;
-dirty and writeback cache and all slab still count. The PSI gate reads
-`full` avg10, a starvation signal (every runnable task in the pelican
-cgroup waited at once), not `some`: on a shared VPS `some` mostly reflects
-the neighbours' load. `full` can stay near 0 while pelican's own turns fill
-every CPU, so with an explicit `max_live_turns` above the learned CPU bound
-new turns also wait while cpu.pressure `some` avg10 is 80% or more and live
-turns are at that bound (`held: cpu.pressure some avg10 over 80% ...`). A
-turn that would make one more resident instance while
-`runtime.max_active_instances` are already resident waits (`held:
-runtime.max_active_instances ...`) rather than evicting an idle one. With
-no turn live the first turn may still take a slot, which evicts a resident:
-a run of turns one at a time on non-resident instances would otherwise
-evict, each time, the resident the previous turn made. So the first turn
-takes a slot only from a resident idle for 60 s or more and otherwise waits
-(`held: ... none idle for 60 s ...`); raise `max_active_instances` if turns
-on many instances should not take turns being resident. Each turn's reservation (its kind's estimate when it is
-admitted, at least `instance.memory_min`, at most the instance's memory_max)
-is the governor's memory floor for its instance, so a running turn is
-never squeezed below it; a turn waits while the floors in use (every
-resident's minimum, live turns' reservations) plus its own would exceed
-the governor's pool (minus `parent_reserve` in strict mode). The
-reservation is a floor, not a ceiling: while the pool has room a live
-turn's `memory.high` is its memory_max, and when a live turn's memory goes
-past its reservation the reservation grows in place (its peak plus 1/8, at
-most memory_max; daemon log `reservation grown to`), which holds new turns
-until it is released. Live turns share the pool's room in proportion to
-what each still lacks, and their `memory.high`s plus the other residents'
-usage plus the daemon's own share stay under the parent's memory.max less
-`lend_reserve`, checked every plan. A turn's reservation is never more
-than what the pool could give it with no turn live (never less than the
-kind's prior), so even a cold kind with memory_max = host.memory starts
-its first turn. A turn that succeeds teaches the per-kind estimate; one
-that fails teaches its memory peak once; one odd turn moves an estimate by
-at most 1.41x, and estimates fade back toward the priors with a 6 h
-half-life. They are kept in `<data_dir>/admission.json` (read only if it
-is a regular file of the daemon's user, not group/other-writable). Under
-real pool pressure the order is: grow live turns → evict idle residents →
-hold new turns → fail a stalled turn. A live turn the pool starves (its
-`memory.high` under its memory_max and its memory.max, pressing on it with
-almost no CPU progress) sends `<instance>.turn.stalled` after 20 s and,
-once no idle resident or older turn can give it room, fails after 120 s
-with `turn stalled: out of memory headroom (pool X MiB, instance ...)`
-instead of running to `limits.turn_timeout`. All keys apply live
-(`pelican config set governor.max_live_turns=8`). `pelican status` shows
-`turns: live L/K`, the queue, the learned numbers and the PSI gate.
-`pelican turn --detach` returns once the turn is queued or started; follow it
-with `pelican await '<name>.*'`.
+When the memory or the slots are used up, the next peck's first process is
+refused with `limit_reached`: `This server is full. Stop a running peck or
+wait for one to finish, then try again.` Nothing already running is stopped or
+slowed to make room, and nothing is retried later. Frozen pecks still count.
 
-### Services, exec and several sessions in one instance
+If the server cannot set and read back a peck's cap, it refuses to run it:
+`This server cannot enforce a peck's memory limit. Check cgroup delegation.`
 
-An agent instance is a full environment: start a dev server next to the
-agent, exec into it, and run more than one agent session:
+A peck that goes over its cap is ended as a whole by the kernel: `This peck
+reached its memory limit of N MiB and stopped. Its files are safe. Run pelican
+run to start it again.`
 
-```
-pelican spawn helper --agent claude
-pelican proc start helper web -- python3 -m http.server 8000
-pelican exec helper -- curl -s http://127.0.0.1:8000/   # same loopback and pid space
-pelican session open helper review --agent claude
-pelican turn helper "review the last commit" --session review
-pelican proc ls helper
-pelican proc attach helper web       # replays its output, follows it
-pelican proc kill helper web         # the namespace anchor exits with the last process
-```
-
-While something runs in an agent instance, a small namespace anchor
-(`pelican __anchor`, the daemon binary itself) holds its namespaces; turns
-join them. With nothing running it is gone, so an idle agent instance still
-costs no process. On the full rung the anchor binary is bound read-only into
-the instance, so every directory on the daemon binary's path must be
-root-owned and not group/other-writable (true for /usr/local/bin).
-
-The daily token budget (`agents.max_tokens_per_day`) counts every session
-of the instance together (`instances/<n>/usage.json`); opening a new session
-or closing one does not reset or reduce the day's total. Each session's own
-counts are shown for information.
-
-Named processes are contained by their cgroup leaf. On a host without an
-instance cgroup (rootless without delegation) the instance has its own pid
-namespace instead: when a named process exits, the rest of its session is
-killed with it, and tasks that left their session (daemonized) count toward
-the 32-process limit until the namespace anchor ends. The anchor is not
-dumpable (no same-uid ptrace or /proc reads); without a pid namespace a
-process of the workload uid could still signal it: the daemon then stops the
-instance's processes and logs it, and the next `proc start` or turn starts
-a fresh anchor. Terminals on the full rung get the instance's own devpts, so
-`tty` prints `/dev/pts/N`; TIOCSTI and TIOCLINUX (typing into a terminal)
-fail with EPERM in every sandbox.
-
-`pelican term helper` opens an interactive shell in the instance (a pty;
-Ctrl-] detaches). Services survive a daemon crash or upgrade restart: they
-are re-adopted and listed (`pelican proc ls`), their output replayed; a
-clean `pelican daemon stop` hibernates instances as before.
-
-### Networks and port forwarding (`[networks.<name>]`, `pelican port`)
-
-Each instance gets a network policy: `pelican spawn <n> --network <name>`,
-else `[instance.network]` (same keys), else the v0.2 `[security] network` /
-`egress_allow` (`allow` = mode `isolated` with outbound `public`, or
-`allowlist` with the list; any CONNECT port). The name `default` (spawn
-`--network default`) always means that default policy and needs no table (it
-is recorded as `default`, so it never falls back to `[instance.network]`);
-`[networks.default]` is refused as a reserved name.
-
-```toml
-[networks.backend]
-mode = "isolated"            # isolated | deny ("host" only in [instance.network])
-outbound = "allowlist"       # public | allowlist | none: the CONNECT proxy (127.0.0.1:3128)
-allow = ["github.com", "*.npmjs.org"]
-ports = [443, 22]            # CONNECT destination ports; default [443]; [] = none
-forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
-unix_sockets = false         # AF_UNIX inside the instance (full rung only)
-project = true               # same-owner instances on it reach each other by name
-expose = [8000]              # ports each member offers its peers
-owners = [1000, 1001]        # uids that may pick it at spawn (default: anyone allowed to spawn)
-```
-
-- **owners**: without it, any user allowed to spawn may select the network
-  (by `--network`); with it, a spawn by another uid is refused with a
-  message. Only on named networks.
-
-- **forward**: for clients that ignore proxies (database drivers, ssh). On the
-  full rung each endpoint listens inside the instance on `127.78.0.<i>:<port>`
-  (i = its position, from 1) and its host name maps there in the instance's
-  `/etc/hosts` (a daemon-owned file bound read-only; an IP literal gets no
-  name); on light it listens on `127.0.0.1:<port>`. The daemon resolves and
-  dials the endpoint from its own namespace. Forward entries are operator
-  config and count as exact allow entries (private and loopback addresses are
-  allowed, as for an exact `egress_allow` entry).
-- **project**: instances of one owner on the same project network get
-  `<instance>` and `<instance>.<network>.pelican` in `/etc/hosts`
-  (127.77.x.y), served by a relay in the member's namespace that dials
-  `127.0.0.1:<port>` inside the peer's own namespace, for the peer's `expose`
-  ports only. Members never share a namespace; another owner's instances on
-  the same network name are never linked or named. Links follow the
-  instances: hibernate drops them, resume brings them back. Names need the
-  full rung (light: no mount namespace, so no hosts file).
-- **unix_sockets**: picks the seccomp filter that allows AF_UNIX for that
-  launch only, and only on the full rung (own mount and net namespace: pathname
-  sockets resolve inside the rootfs, abstract ones are per netns). On light
-  or limits_only the spawn is refused with a message, never silently relaxed.
-  A pathname socket reachable through a bind would still connect out
-  (connect() on a socket inode crosses namespaces), and a live tree cannot be
-  checked for that (a socket can appear right after a scan; host changes show
-  through read-only binds). So **`unix_sockets = true` needs sealed images**:
-  the launch binds only the instance's own dirs (workspace, agent home, hosts
-  file) and image layers from the daemon's store that are sealed. An image
-  is sealed when its build recorded `socket_free` in its manifest (the layer
-  was scanned once, at `image create`: no socket, fifo or device node, no
-  group/other-writable dir apart from the top-level `tmp` and `workspace`,
-  which every launch covers with a tmpfs and the instance's own dir) and it
-  binds no host dir; at launch every layer's manifest must carry it, and the
-  pinned layer dir, its image dir and the store dir must be owned by root or
-  the daemon's user and not writable by anyone else. `minimal`, `agent` and
-  images extended from them are sealed; the `host` image (live host dirs),
-  any `bind:` image, operator host binds and agent binaries bound from the
-  host are not: the launch is refused with a message naming the path or the
-  image. Images built before this release lack the record: rebuild them
-  (`pelican image rm <name> && pelican image create <name>`).
-- **deny**: no proxy, no forwards, no links.
-- Bandwidth: `host.network_bandwidth` caps the proxy and, separately, all of
-  an instance's relays together (per direction).
-- Caps (`[network]`): `max_forwards` (256), `max_project_links` (1024),
-  `max_relay_connections` (512, all relayed connections) with
-  `max_relay_connections_per_owner` (128) for one owner's relays. A client of
-  a token or private port forward first holds a slot of a separate small
-  pre-auth pool, `max_relay_handshakes` (64; one forward takes at most min(8, max(1, N/4)) of
-  them, so one forward's silent clients cannot starve the others), for at most
-  `relay_handshake_timeout_ms` (3000, the private forward's peer lookup
-  included); only once authenticated does it count against the quotas above,
-  so unauthenticated clients cannot exhaust them. Per-owner counts free their
-  slot when an owner's last connection ends; with 256 owners holding live
-  connections at once, a new owner's connection is refused.
-  `relay_idle_timeout_s` (300) closes relayed connections without traffic.
-  Every connection into an instance's namespace forks a short-lived setns
-  helper; `relay_dials_per_second` (20, per target instance; 200 daemon-wide)
-  bounds that fork rate.
-
-Port forwarding into an instance (never into the host namespace):
-
-```sh
-pelican port web 8000              # token: prints address + 256-bit token
-pelican port web 8000 --private    # loopback, only your uid's connections
-pelican port list
-pelican port close web 8000
-```
-
-A token forward listens on `[instance.ports] bind` (default 127.0.0.1) and
-relays a connection only after its first line equals the token. The token
-travels in cleartext: a `bind` other than loopback is refused unless
-`[instance.ports] insecure_bind = true` (prefer 127.0.0.1 and an SSH tunnel).
-A private forward listens on 127.0.0.1 and relays only connections whose peer
-socket belongs to the instance owner: per connection, the daemon finds its
-own accepted socket by inode in `/proc/net/tcp` and exactly one ESTABLISHED
-peer row mirroring it in `/proc/net/tcp` or `/proc/net/tcp6` (an IPv6 client
-on `::ffff:127.0.0.1`); none or several: refused. Any doubt refuses too:
-either table unreadable (a host booted with `ipv6.disable=1` has no tcp6, so
-private forwards are refused there: use a token forward), a read error, an
-over-long line, more than 1 000 000 rows, or the handshake timeout. Only the owner or an
-admin opens or closes one; `[instance.ports] max` (8) per instance. Forwards
-are saved with the instance (`instances/<n>/ports`, 0600: it holds the
-tokens) and come back after a daemon restart with the same token and local
-port (any free port if that one was taken meanwhile); they need a running program
-or, for an agent instance, its namespace anchor (turns join the anchor's
-namespace, so forward endpoints, project links and port forwards are there
-for them). An instance re-adopted after a daemon restart gets its forward
-endpoints and project links back in its verified namespace; saved
-`pelican port` forwards listen again once the instance runs (`port list`
-shows them meanwhile, not listening). Network changes in the
-config apply at each instance's next launch.
-
-### Protocol limits (`[limits]`)
-
-Every protocol limit that was a constant in v0.2 is a key under `[limits]`
-whose default is the v0.2 value. They are **ceilings**: a client asks per
-connection (`hello.limits`, docs/PROTOCOL.md) and gets `min(asked, ceiling)`;
-a client that asks nothing gets v0.2 behaviour.
-
-```toml
-[limits]
-max_execs_per_connection = 64   # let clients ask for up to 64 running execs/turns per connection (default ask stays 16)
-max_upload = "16GiB"            # one streamed upload (upload.begin)
-max_turn_timeout = "12h"        # ceiling for `pelican turn --timeout`
-on_disconnect = "detach"        # a dropped client's execs keep running (re-attach with proc.attach)
-auto_wake = true                # a turn or exec on a hibernated instance resumes it first
-```
-
-- Prompts over `max_prompt` (124 KiB, one argv element) go by upload
-  (`pelican turn <name> --prompt-file F` does it; on the wire
-  `upload.begin {purpose: "prompt"}` then `turn {prompt_upload}`), up to
-  `max_prompt_upload` (8 MiB). claude and codex get such a prompt on stdin;
-  an `[agents.<name>]` adapter needs `prompt = "stdin"` or `"file"` (argv
-  takes at most 124 KiB).
-- Files of any size up to `max_upload` stream into the workspace in chunks
-  (`pelican upload <name> <local-file> <path>`), checked against the
-  instance's storage limit as they arrive, and resume by offset after a
-  dropped connection for `upload_resume` (10 min): `pelican upload ...
-  --resume <id>` (the id is printed when the upload starts).
-- `pelican exec <name> --detach [--name P] -- cmd` starts a durable process
-  that survives its client; `pelican attach <name> P [--since N]` replays its
-  last `proc_ring` bytes of output and follows it to its exit code. At
-  most `max_durable_procs` per instance; not kept across a daemon restart.
-- `--wake` on `pelican turn` / `pelican exec` resumes a hibernated instance
-  first (what `auto_wake = true` does for every request).
-- `turn_timeout` is the default turn timeout; `agents.turn_timeout` stays an
-  alias (used while `limits.turn_timeout` is left at "10m").
-- `pelican status --json` shows the ceilings under `limits`.
-
-### Changing settings
-
-```sh
-pelican config set host.cpu=2.5 host.pids_max=20000
-pelican config set host.memory=4GiB instance.memory_max=2GiB instance.memory_default=512MiB
-sudo systemctl restart pelican      # apply it (rootless: systemctl --user restart pelican)
-```
-
-`config set` checks the whole resulting config before it writes anything, so
-keys that depend on each other (host.memory, instance.memory_max,
-instance.memory_default) can be changed together in any order. It writes the
-file atomically. The daemon reads it only when it starts, so restart it to
-apply a change, also one made by hand. `HUP` changes nothing: the daemon logs
-"Config changes need a daemon restart" and keeps running.
-
-### cgroup delegation
-
-Host limits are written to the files of the daemon's cgroup tree, and the
-kernel shows `cpu.max` or `pids.max` there only when the parent cgroup enables
-that controller for its children. As root, Pelican never writes a cgroup it
-does not own (the parent of its tree, often `/sys/fs/cgroup` itself): when a
-controller is missing there, enable it in every ancestor's
-`cgroup.subtree_control` (`echo +cpu > <parent>/cgroup.subtree_control`), then
-restart the daemon. Rootless, delegate it to the user manager
-(`systemctl edit user@<uid>.service`, `[Service]`
-`Delegate=cpu cpuset io memory pids`) and restart the user manager. A daemon
-with no cgroup tree at all (rootless without delegation) enforces no cgroup
-limit; see `degraded` in `pelican status`.
-
-### Installer options
-
-```text
---start            enable and start the service after installing
---no-systemd       do not install a systemd unit
---prefix DIR       stage the files under DIR (for packaging and tests); a staged
-                   install never runs systemctl, groupadd or apparmor_parser,
-                   and --start is ignored (exit 0)
---unit-name NAME   install the unit as NAME.service (default: pelican)
---runtime-unit     root only: put the unit in /run/systemd/system (gone at
-                   reboot) and enable it with --runtime; with --prefix the
-                   files stay staged but systemctl runs for this one unit
---binary PATH      install this binary instead of the bundled one
---apparmor-userns  root only, opt-in; see "Rootless on Ubuntu" below
---uninstall        remove what was installed; keeps data, an edited config
-                   and the kept copy of install.sh
---purge            with --uninstall: also remove config, the group, the pelican
-                   subuid/subgid entry if the installer added it, the
-                   kept copy of install.sh, what the daemon left in its run
-                   dir, and the data dir if the installer created it
---purge-data       --purge, and remove the data dir even if the installer did
-                   not create it (all instances, images and checkpoints)
-```
-
-The installer looks up every tool (`id`, `getent`, `useradd`, `systemctl`,
-`apparmor_parser`, ...) on a fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, never
-on the caller's `PATH` (which `sudo -E` or `su` can carry over). No
-environment variable switches on account changes for a staged install, or any
-other test behaviour; the e2e tests use their own patched copies under their
-temp dirs.
-
-## Upgrading
-
-Procedure:
-
-1. Stop the daemon: `systemctl stop pelican` (`--user` for rootless). It
-   checkpoints and stops every instance on the way out.
-2. Install the new binary (rerun the installer, or copy it).
-3. Start it: `systemctl start pelican`. The installer's `try-restart` does
-   steps 1 to 3 for a running service.
-4. Check: `pelican status`, `pelican list`.
-
-**The data dir must be format 4.** There is no migration: a daemon that finds
-another format, or state without a `FORMAT` file, refuses to start.
-
-**The daemon never rewrites your config file.** One deprecated spelling keeps
-working: `agents.turn_timeout` (now `limits.turn_timeout`). The daemon logs
-`... is deprecated, use limits.turn_timeout (still works)` at start. Edit the file
-by hand, then restart the daemon.
+`pelican turn --detach` returns once the turn has started; follow it with
+`pelican await '<name>.*'`.
 
 **Some removed settings stop the daemon**, because ignoring them would run instances less restricted
 than you asked. The error names the key and what to do:
@@ -953,8 +624,8 @@ than you asked. The error names the key and what to do:
 - `isolation.backend`, unless it is `"namespaces"`
 - `instance.profile` and any `[profiles.<name>]`
 - `instance.lifecycle`, unless it is `"persistent"`, and any `[lifecycle.<name>]`
-- `scheduler.policy`, unless it is `"fair-share"`, and any
-  `[scheduler.reserved.<name>]`
+- any `[scheduler]` or `[governor]` table, and `instance.memory_elastic`.
+  Older config templates set some of these: delete them when you upgrade.
 
 `spawn` with a `profile` or `lifecycle` parameter (an older client) is refused
 too. Other unknown keys are ignored with a warning from `pelican config`.
@@ -1101,29 +772,12 @@ batch) is dropped by itself and never gets here.
    - Report it with the message and the copied `journal/` directory if
      you want it looked at before choosing.
 
-## Parking idle programs
+## Idle pecks
 
-A long-running program in an instance (a dev server, an interactive
-session) can be parked when it goes idle instead of hibernated (which kills
-it). Off by default:
-
-```toml
-[governor]
-park_after = "30s"       # idle this long -> frozen (cgroup.freeze); thaw takes ms
-no_park = ["db", "web-*"]   # never park these (names, or "prefix*")
-```
-
-Rules: `park_after` must be shorter than `hibernation.idle_timeout` (a parked
-instance is then exempt from idle hibernation). An `exec`, `turn` or `resume`
-wakes a parked instance first (`pelican resume NAME` prints the wake time); if
-the thaw fails it is refused with "instance could not be woken: <reason>".
-`no_park` entries are instance names or a prefix with one trailing `*`; other
-glob syntax is rejected at load. Under memory pressure the daemon parks idle
-programs before the governor evicts anything. `pelican list` / `status NAME`
-show `parked` and the resident memory; await `instance.parked` /
-`instance.woken` for events. Parking needs an instance cgroup (root, or
-rootless with cgroup delegation). Per-turn agents are never parked during a
-turn.
+A program with no CPU or IO activity for `hibernation.idle_timeout` (default
+5 minutes), or one that is waiting in `await`, is hibernated: its processes are
+stopped, its files are kept, and its memory and slot are free again. `pelican
+resume NAME` starts it again. A running `exec` or turn is never hibernated.
 
 ## Storage quotas
 
@@ -1189,7 +843,7 @@ the strongest mechanism it has; `pelican status` says which:
 Over a limit in soft mode, the instance is stopped: its cgroup is frozen,
 or, with no instance cgroup to freeze (rootless without a delegated
 cgroup), it is evicted (processes killed, files kept).
-`instance.storage_exceeded` is published, and `exec`, `resume`, queued
+`instance.storage_exceeded` is published, and `exec`, `resume`,
 launches, action execs and growing `write`s are refused with a message
 saying how to recover. An `exec` still running when the instance is frozen
 does not hang with it: every process of that exec's session is killed (the

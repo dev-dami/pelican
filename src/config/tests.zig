@@ -190,14 +190,8 @@ const arch_example =
     \\memory_default = "1GiB"
     \\memory_min = "32MiB"
     \\memory_max = "4GiB"
-    \\memory_elastic = true
     \\cpu_weight = 100
     \\storage_max = "5GiB"
-    \\
-    \\[scheduler]
-    \\memory_high_watermark = 0.85
-    \\memory_low_watermark = 0.65
-    \\preemption = true
     \\
     \\[hibernation]
     \\enabled = true
@@ -217,7 +211,6 @@ test "defaults are the documented ones" {
     try t.expectEqual(6 * GiB, d.host.memory);
     try t.expectEqual(@as(u32, 1000), d.runtime.max_instances);
     try t.expectEqual(c.Network.deny, d.security.network);
-    try t.expectEqual(@as(u64, 0), d.governor.park_after_ms);
     try t.expectEqual(@as(u64, 300_000), d.hibernation.idle_timeout_ms);
     try t.expect(!d.limits.auto_wake);
 }
@@ -236,7 +229,6 @@ test "every documented key parses" {
     // Same values as the defaults apart from data_dir.
     var want: c.Config = .{};
     want.runtime.data_dir = "/var/lib/sail";
-    want.scheduler.preemption = true; // the §2 example predates the default change
     want.hibernation.idle_timeout_ms = 15_000; // so does its idle_timeout (default now 5m)
     try t.expect(!c.diff(&want, &cfg).any());
 }
@@ -248,27 +240,8 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     try t.expect(!d.security.allow_host_exec);
     try t.expectEqualStrings("pelican-sandbox", d.security.sandbox_user);
     try t.expectEqual(@as(?[]const u8, null), d.security.socket_group);
-    try t.expect(!d.scheduler.preemption);
-    try t.expectEqual(c.HardLimitMode.overcommit, d.scheduler.hard_limit_mode);
-    try t.expectEqual(@as(u64, 10_000), d.scheduler.cooldown_ms);
-    try t.expectEqual(@as(f64, 0.10), d.scheduler.lend_reserve);
-    try t.expectEqual(@as(u64, 60_000), d.scheduler.backfill_window_ms);
-    try t.expectEqual(@as(u64, 180_000), d.scheduler.head_timeout_ms);
-    try t.expectEqual(@as(u64, 30_000), d.scheduler.resume_backoff_ms);
-    try t.expectEqual(@as(u32, 3), d.scheduler.calm_ticks);
-    try t.expect(!d.hibernation.suspend_enabled);
 
     const text =
-        \\[scheduler]
-        \\hard_limit_mode = "strict"
-        \\cooldown = "5s"
-        \\lend_reserve = 0
-        \\backfill_window = "30s"
-        \\head_timeout = "0s"
-        \\resume_backoff = "1m"
-        \\calm_ticks = 5
-        \\[hibernation]
-        \\suspend_enabled = true
         \\[security]
         \\allow_host_exec = true
         \\sandbox_user = "agents"
@@ -277,13 +250,6 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     ;
     const cfg = try f.ok(text);
     try t.expectEqual(@as(usize, 0), f.d.warnings.len);
-    try t.expectEqual(c.HardLimitMode.strict, cfg.scheduler.hard_limit_mode);
-    try t.expectEqual(@as(u64, 5_000), cfg.scheduler.cooldown_ms);
-    try t.expectEqual(@as(f64, 0), cfg.scheduler.lend_reserve);
-    try t.expectEqual(@as(u64, 0), cfg.scheduler.head_timeout_ms);
-    try t.expectEqual(@as(u64, 60_000), cfg.scheduler.resume_backoff_ms);
-    try t.expectEqual(@as(u32, 5), cfg.scheduler.calm_ticks);
-    try t.expect(cfg.hibernation.suspend_enabled);
     try t.expect(cfg.security.allow_host_exec);
     try t.expectEqualStrings("agents", cfg.security.sandbox_user);
     try t.expectEqualStrings("pelican", cfg.security.socket_group.?);
@@ -292,7 +258,6 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     var aw: std.Io.Writer.Allocating = .init(f.a());
     try c.writeToml(&d, &aw.writer);
     try t.expect(std.mem.indexOf(u8, aw.written(), "socket_group") == null);
-    try t.expect(std.mem.indexOf(u8, aw.written(), "head_timeout = \"3m\"\n") != null);
     const again = try f.ok(aw.written());
     try t.expect(!c.diff(&d, &again).any());
     var aw2: std.Io.Writer.Allocating = .init(f.a());
@@ -303,11 +268,6 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     const set = try c.setText(f.a(), "[security]\nnetwork = \"deny\"\n", "security.socket_group", "pelican", &f.d);
     try t.expectEqualStrings("pelican", (try f.ok(set)).security.socket_group.?);
 
-    try f.bad("[scheduler]\nlend_reserve = 1.0\n", 2, "scheduler.lend_reserve must be in [0, 1)");
-    try f.bad("[scheduler]\nlend_reserve = -0.1\n", 2, "lend_reserve");
-    try f.bad("[scheduler]\nhead_timeout = \"30s\"\n", 2, "must be 0 (never) or at least scheduler.backfill_window");
-    try f.bad("[scheduler]\ncalm_ticks = 0\n", 2, "calm_ticks must be at least 1");
-    try f.bad("[scheduler]\nhard_limit_mode = \"lenient\"\n", 2, "one of: \"overcommit\" \"strict\"");
     try f.bad("[security]\nsandbox_user = \"\"\n", 2, "security.sandbox_user must be a user name");
     try f.bad("[security]\nuid_range = \"100000\"\n", 2, "security.uid_range must be");
     try f.bad("[security]\nuid_range = \"10:65536\"\n", 2, "security.uid_range must be");
@@ -384,9 +344,6 @@ test "validation rules" {
     try f.bad("[instance]\nmemory_default = \"8GiB\"\n", 2, "memory_default (8GiB) exceeds instance.memory_max (4GiB)");
     try f.bad("[instance]\nmemory_min = \"2GiB\"\n", 2, "memory_min (2GiB) exceeds instance.memory_default");
     try f.bad("[host]\nmemory = \"2GiB\"\n", 0, "memory_max (4GiB) exceeds the host budget");
-    try f.bad("[scheduler]\nmemory_low_watermark = 0.9\n", 2, "0 < scheduler.memory_low_watermark");
-    try f.bad("[scheduler]\nmemory_high_watermark = 1.0\n", 0, "< 1");
-    try f.bad("[scheduler]\nmemory_low_watermark = 0.0\n", 2, "watermarks");
     try f.bad("[runtime]\nmax_active_instances = 2000\n", 2, "exceeds runtime.max_instances");
     try f.bad("[runtime]\nmax_instances = 0\n", 2, "at least 1");
     try f.bad("[instance]\nmemory_min = \"256MiB\"\nmemory_default=\"1GiB\"\n[runtime]\nmax_active_instances = 64\n", 5, "budget");
@@ -407,9 +364,8 @@ test "getKey formats human values" {
     const cases = [_][2][]const u8{
         .{ "host.memory", "6GiB" },                        .{ "host.cpu", "3.0" },
         .{ "host.network_bandwidth", "100Mbps" },          .{ "hibernation.idle_timeout", "15s" },
-        .{ "security.network", "deny" },                   .{ "scheduler.cooldown", "10s" },
-        .{ "runtime.data_dir", "/var/lib/sail" },          .{ "scheduler.memory_high_watermark", "0.85" },
-        .{ "governor.park_after", "0ns" },                  .{ "limits.auto_wake", "false" },
+        .{ "security.network", "deny" },                   .{ "runtime.data_dir", "/var/lib/sail" },
+        .{ "limits.auto_wake", "false" },
         .{ "instance.swap_max", "0B" },                     .{ "hibernation.idle_timeout", "15s" },
     };
     for (cases) |cs| {
@@ -437,9 +393,9 @@ test "setKey parses each type" {
     try c.setKey(f.a(), &cfg, "hibernation.idle_timeout", "100ms");
     try t.expectEqual(@as(u64, 100), cfg.hibernation.idle_timeout_ms);
     try c.setKey(f.a(), &cfg, "security.network", "allow");
-    try c.setKey(f.a(), &cfg, "instance.memory_elastic", "false");
+    try c.setKey(f.a(), &cfg, "hibernation.enabled", "false");
     try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "host.memory", "lots"));
-    try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "instance.memory_elastic", "yes"));
+    try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "hibernation.enabled", "yes"));
     try t.expectError(error.UnknownKey, c.setKey(f.a(), &cfg, "host.colour", "red"));
     try t.expectError(error.UnknownKey, c.setKey(f.a(), &cfg, "profiles.new.memory_max", "1GiB"));
 }
@@ -528,7 +484,7 @@ test "setText refuses invalid results and invalid files" {
     defer f.deinit();
     try t.expectError(error.InvalidConfig, c.setText(f.a(), "", "instance.memory_max", "8GiB", &f.d));
     try t.expect(std.mem.indexOf(u8, f.d.msg, "exceeds the host budget") != null);
-    try t.expectError(error.InvalidConfig, c.setText(f.a(), "", "scheduler.memory_low_watermark", "0.9", &f.d));
+    try t.expectError(error.InvalidConfig, c.setText(f.a(), "", "instance.pids_max", "0", &f.d));
     try t.expectError(error.InvalidConfig, c.setText(f.a(), "[host\n", "host.cpu", "2", &f.d));
     try t.expect(std.mem.indexOf(u8, f.d.msg, "current file is invalid") != null);
     try t.expectEqual(@as(u32, 1), f.d.line);
@@ -899,10 +855,10 @@ test "diff names changed sections" {
     var new = old;
     try t.expect(!c.diff(&old, &new).any());
     try c.setKey(f.a(), &new, "host.memory", "8GiB");
-    try c.setKey(f.a(), &new, "governor.park_after", "30s");
+    try c.setKey(f.a(), &new, "hibernation.idle_timeout", "30s");
     const ch = c.diff(&old, &new);
-    try t.expect(ch.host and ch.governor and ch.any());
-    try t.expect(!ch.runtime and !ch.instance and !ch.scheduler and !ch.hibernation and !ch.security);
+    try t.expect(ch.host and ch.hibernation and ch.any());
+    try t.expect(!ch.runtime and !ch.instance and !ch.security);
     // Strings compare by content, not pointer.
     var x: c.Config = .{};
     x.runtime.data_dir = try f.a().dupe(u8, "/d");
@@ -1047,11 +1003,10 @@ test "mutated input never panics" {
     }
 }
 
-test "jf-cli: new defaults: pids_max 4096, swap_max 0, no cross-owner preemption, idle_timeout 5m" {
+test "jf-cli: new defaults: pids_max 4096, swap_max 0, idle_timeout 5m" {
     const cfg: c.Config = .{};
     try t.expectEqual(@as(u32, 4096), cfg.instance.pids_max);
     try t.expectEqual(@as(u64, 0), cfg.instance.swap_max);
-    try t.expect(!cfg.scheduler.cross_owner_preemption);
     try t.expectEqual(@as(u64, 5 * 60 * 1000), cfg.hibernation.idle_timeout_ms);
     var f = Fx.init();
     defer f.deinit();
@@ -1064,13 +1019,12 @@ test "jf-cli: new defaults: pids_max 4096, swap_max 0, no cross-owner preemption
 test "jf-cli: swap_max and memory keys take human units; pids_max must be >= 1" {
     var f = Fx.init();
     defer f.deinit();
-    const cfg = try f.ok("[instance]\nswap_max = \"512M\"\npids_max = 100\nmemory_min = \"64M\"\nmemory_default = \"512M\"\nmemory_max = \"1G\"\n[scheduler]\ncross_owner_preemption = true\n");
+    const cfg = try f.ok("[instance]\nswap_max = \"512M\"\npids_max = 100\nmemory_min = \"64M\"\nmemory_default = \"512M\"\nmemory_max = \"1G\"\n");
     try t.expectEqual(512 * MiB, cfg.instance.swap_max);
     try t.expectEqual(@as(u32, 100), cfg.instance.pids_max);
     try t.expectEqual(64 * MiB, cfg.instance.memory_min);
     try t.expectEqual(512 * MiB, cfg.instance.memory_default);
     try t.expectEqual(1 * GiB, cfg.instance.memory_max);
-    try t.expect(cfg.scheduler.cross_owner_preemption);
     try f.bad("[instance]\npids_max = 0\n", 2, "pids_max must be at least 1");
     try f.bad("[instance]\nswap_max = \"lots\"\n", 2, "a size like");
     var cfg2: c.Config = .{};
@@ -1106,19 +1060,6 @@ test "d5-migrate: config set agents.claude on the [agents.claude] command form e
     try t.expectEqualStrings("[agents.claude]\ncommand = \"/new\"\n", out);
     const cfg = try c.parse(a, out);
     try t.expectEqualStrings("/new", cfg.agents.claude);
-}
-
-test "the scheduler keeps its resource controls and takes no policy selector" {
-    var f = Fx.init();
-    defer f.deinit();
-    const d = try f.ok("");
-    try t.expectEqual(@as(u64, 10_000), d.scheduler.cooldown_ms);
-    // A policy or reservation the daemon no longer applies is refused
-    // (removed.zig). The proposer's socket selected nothing by itself.
-    for ([_][]const u8{ "[scheduler]\npolicy = \"priority\"\n", "[scheduler.reserved.a]\nmemory = \"1GiB\"\n" }) |text|
-        try t.expectError(error.InvalidConfig, f.ok(text));
-    _ = try f.ok("[scheduler.external]\nsocket = \"/run/s.sock\"\n");
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "unknown") != null);
 }
 
 test "a host-mode named network is refused without mentioning removed profiles" {

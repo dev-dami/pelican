@@ -12,7 +12,6 @@ pub const isolation = @import("isolation/root.zig");
 pub const instance = @import("instance/root.zig");
 pub const store = @import("store/root.zig");
 pub const events = @import("events/root.zig");
-pub const governor = @import("governor/root.zig");
 pub const protocol = @import("protocol/root.zig");
 pub const daemon = @import("daemon/root.zig");
 pub const client = @import("client/root.zig");

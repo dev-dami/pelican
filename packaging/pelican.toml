@@ -32,26 +32,11 @@ data_dir = ""              # empty = platform default; --data-dir and PELICAN_DA
 memory_default = "1GiB"
 memory_min = "32MiB"
 memory_max = "4GiB"
-memory_elastic = true
 cpu_weight = 100           # cgroup cpu.weight, 1..10000
 storage_max = "5GiB"        # workspace+upper per instance: prjquota if the data fs has it, else scan + freeze
 inodes_max = 1000000       # files+dirs per instance under the same quota; 0 = no limit
 pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
 swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
-
-[scheduler]
-memory_high_watermark = 0.85   # need 0 < low < high < 1
-memory_low_watermark = 0.65
-# Defaults below suit one VPS with about 20 active agents.
-preemption = false         # true lets a starved request stop running work
-cross_owner_preemption = false   # true lets preemption stop another user's instance
-hard_limit_mode = "overcommit"  # or "strict": sum of hard caps always fits the host
-cooldown = "10s"           # no limit cut / eviction this soon after a change
-lend_reserve = 0.1         # share of memory never lent out, 0 <= x < 1
-backfill_window = "1m"     # small requests may pass a blocked one this long
-head_timeout = "3m"        # then a blocked request preempts or fails; "0s" = never
-resume_backoff = "30s"     # an evicted instance waits this long to resume (doubles)
-calm_ticks = 3             # calm samples that waive the resume backoff
 
 [hibernation]
 enabled = true
@@ -59,7 +44,6 @@ idle_timeout = "5m"         # no CPU or IO activity this long -> hibernate
 hibernate_on_await = true
 compression = "lz4"        # "lz4" or "none"
 lazy_restore = true
-suspend_enabled = false    # freeze idle instances in memory before hibernating
 
 [security]
 network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
@@ -104,18 +88,6 @@ hooks_file = ""                    # Claude Code hooks JSON for every agent inst
 # url = "https://api.githubcopilot.com/mcp/"   # remote: needs network = "allow" + egress_allow
 # headers = ["Authorization: Bearer <token>"]
 
-[governor]
-# Agent turn admission: only K turns run at once, the rest queue (fair across instances).
-max_live_turns = 0         # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn), learned
-turn_memory_estimate = "0"  # per-turn memory; "0" = per agent (claude 160MiB, codex 72MiB)
-cpu_pressure_max = 40.0    # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
-memory_pressure_max = 20.0 # memory.pressure full avg10 (%) that holds the queue; 0 = off
-max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
-queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
-# Park ladder for instances with a live program (dev server, interactive session).
-park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
-no_park = []               # instances never parked: names, or "prefix*"
-
 [limits]
 # Protocol limits are operator ceilings: a client asks per connection (hello.limits)
 # and gets min(asked, ceiling). The defaults are the v0.2 values.
@@ -124,7 +96,7 @@ max_execs_per_connection = 16   # ceiling of running execs/turns per connection
 idle_connection = "1m"     # a silent connection with nothing streaming is closed
 max_prompt = "124KiB"       # inline turn prompt (one argv element); larger ones by upload
 max_prompt_upload = "8MiB"  # a prompt sent by upload (given to the agent on stdin)
-max_queued_prompts = "64MiB"   # prompt bytes held for queued turns and prompt uploads
+max_queued_prompts = "64MiB"   # prompt bytes held by prompt uploads
 max_raw_write = "16MiB"     # one-shot `write`; larger files by streaming upload
 max_upload = "4GiB"         # one streamed upload (upload.begin size)
 max_uploads = 8            # uploads open at once per connection
