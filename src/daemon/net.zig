@@ -1560,23 +1560,23 @@ test "pecks: a running peck with a network other than a locked one is refused" {
         h.net_id = own;
         try testing.expect(peckRefusal(m, "peck-x") == null);
         h.net_id = host;
-        try testing.expectEqualStrings(peck_host_network, peckRefusal(m, "peck-x").?);
+        try testing.expectEqualStrings(peck_host_network, peckRefusal(m, "peck-x") orelse "allowed");
         h.net_id = null; // Its namespace could not be read at launch.
-        try testing.expectEqualStrings(peck_host_network, peckRefusal(m, "peck-x").?);
+        try testing.expectEqualStrings(peck_host_network, peckRefusal(m, "peck-x") orelse "allowed");
         h.net_id = own;
         h.egress = &open;
-        try testing.expectEqualStrings(peck_old_network, peckRefusal(m, "peck-x").?);
+        try testing.expectEqualStrings(peck_old_network, peckRefusal(m, "peck-x") orelse "allowed");
     }
     {
         try m.adopted.put(m.gpa, "peck-x", &open);
         defer _ = m.adopted.remove("peck-x");
-        try testing.expectEqualStrings(peck_old_network, peckRefusal(m, "peck-x").?);
+        try testing.expectEqualStrings(peck_old_network, peckRefusal(m, "peck-x") orelse "allowed");
     }
     {
         // Only its presence is read.
         try m.net.runs.put(m.gpa, "peck-x", undefined);
         defer _ = m.net.runs.remove("peck-x");
-        try testing.expectEqualStrings(peck_old_network, peckRefusal(m, "peck-x").?);
+        try testing.expectEqualStrings(peck_old_network, peckRefusal(m, "peck-x") orelse "allowed");
     }
     try testing.expect(peckRefusal(m, "peck-x") == null);
 }
