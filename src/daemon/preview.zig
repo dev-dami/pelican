@@ -82,7 +82,7 @@ pub fn configure(m: *Modules, domain: []const u8) void {
 const bad_domain_why = "PELICAN_PREVIEW_DOMAIN is not a domain name (give your base domain, such as example.com, without preview.)";
 
 /// Asks the gate itself, with the longest peck ID there can be.
-fn validDomain(gpa: std.mem.Allocator, domain: []const u8) bool {
+pub fn validDomain(gpa: std.mem.Allocator, domain: []const u8) bool {
     const g = gpa.create(auth.Gate) catch return false;
     defer gpa.destroy(g);
     g.* = .{};
