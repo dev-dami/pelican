@@ -1394,22 +1394,19 @@ const StreamCtx = struct {
     done_ok: bool = false,
 };
 
-/// `await --until result`: `<name>.agent.result` or `<name>.turn.error`.
+/// `await --until result`: `<name>.agent.result`.
 fn untilEnd(s: *StreamCtx, e: protocol.EventMsg) void {
     const name = s.until orelse return;
     if (!std.mem.startsWith(u8, e.topic, name) or e.topic.len <= name.len or e.topic[name.len] != '.') return;
     const rest = e.topic[name.len + 1 ..];
-    const is_result = std.mem.eql(u8, rest, "agent.result");
-    if (!is_result and !std.mem.eql(u8, rest, "turn.error")) return;
+    if (!std.mem.eql(u8, rest, "agent.result")) return;
     s.done = true;
-    s.done_ok = is_result and (protocol.getBool(e.payload, "ok") orelse false);
+    s.done_ok = protocol.getBool(e.payload, "ok") orelse false;
     if (!s.json) {
-        if (is_result) {
-            endLine(s);
-            s.out.flush() catch {};
-            s.err.print("[result] ok={}\n", .{s.done_ok}) catch {};
-            if (!s.done_ok) s.err.print("pelican await: the agent reported an error: {s}\n", .{protocol.getStr(e.payload, "message") orelse "?"}) catch {};
-        } else s.err.print("pelican await: the turn failed: {s} ({s})\n", .{ protocol.getStr(e.payload, "message") orelse "?", protocol.getStr(e.payload, "code") orelse "?" }) catch {};
+        endLine(s);
+        s.out.flush() catch {};
+        s.err.print("[result] ok={}\n", .{s.done_ok}) catch {};
+        if (!s.done_ok) s.err.print("pelican await: the agent reported an error: {s}\n", .{protocol.getStr(e.payload, "message") orelse "?"}) catch {};
         s.err.flush() catch {};
     }
     if (s.fd >= 0) _ = linux.shutdown(s.fd, linux.SHUT.RD);

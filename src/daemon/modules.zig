@@ -3480,7 +3480,7 @@ pub const Modules = struct {
 
     /// "This peck reached its memory limit of 64 MiB and stopped. ...", in
     /// `a`.
-    fn oomMessage(a: std.mem.Allocator, e: OomEnd) []const u8 {
+    pub fn oomMessage(a: std.mem.Allocator, e: OomEnd) []const u8 {
         if (e.memory_max == 0) return "This peck ran out of memory and stopped. Its files are safe. Run pelican run to start it again.";
         return std.fmt.allocPrint(a, "This peck reached its memory limit of {d} MiB and stopped. Its files are safe. Run pelican run to start it again.", .{e.memory_max >> 20}) catch "this peck ran out of memory";
     }

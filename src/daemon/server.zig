@@ -2525,20 +2525,18 @@ pub const Server = struct {
         return n;
     }
 
-    /// Keep `<inst>.agent.result` / `<inst>.turn.error` as the instance's
-    /// last result (LastResult).
+    /// Keep `<inst>.agent.result` as the instance's last result (LastResult).
     pub fn noteTerminal(self: *Server, topic: []const u8, payload: ?std.json.Value) void {
         self.noteTerminalAt(topic, payload, loop_mod.wallMs());
     }
 
     fn noteTerminalAt(self: *Server, topic: []const u8, payload: ?std.json.Value, ended_ms: i64) void {
         const pl = payload orelse std.json.Value.null;
-        const is_result = std.mem.endsWith(u8, topic, ".agent.result");
-        const sfx: usize = if (is_result) ".agent.result".len else if (std.mem.endsWith(u8, topic, ".turn.error")) ".turn.error".len else return;
-        const name = topic[0 .. topic.len - sfx];
+        if (!std.mem.endsWith(u8, topic, ".agent.result")) return;
+        const name = topic[0 .. topic.len - ".agent.result".len];
         if (name.len == 0) return;
-        var r: LastResult = .{ .ok = is_result and (protocol.getBool(pl, "ok") orelse false), .ended_ms = ended_ms };
-        const c = utf8Cut(protocol.getStr(pl, if (is_result) "error" else "code") orelse "", r.code_buf.len);
+        var r: LastResult = .{ .ok = protocol.getBool(pl, "ok") orelse false, .ended_ms = ended_ms };
+        const c = utf8Cut(protocol.getStr(pl, "error") orelse "", r.code_buf.len);
         @memcpy(r.code_buf[0..c.len], c);
         r.code_len = @intCast(c.len);
         const m = utf8Cut(protocol.getStr(pl, "message") orelse "", max_last_msg);

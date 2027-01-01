@@ -1941,9 +1941,9 @@ pub const Turn = struct {
             return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} printed an invalid session id (allowed: [A-Za-z0-9._:-], no leading '-', at most {d} bytes); it was not saved", .{ t.agent, max_session }) catch "invalid session id");
         }
         if (end.oom and t.result == null) {
-            const lim = if (end.memory_max) |mx| std.fmt.allocPrint(a, "memory_max {d} MiB", .{mx >> 20}) catch "memory_max" else "memory_max unlimited";
-            m.say("turn on {s}: killed: out of memory ({s})", .{ t.name, lim });
-            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} was killed: out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max){s}", .{ t.agent, lim, tail_msg }) catch "killed: out of memory");
+            const msg = Modules.oomMessage(a, .{ .signal = 9, .memory_max = end.memory_max orelse 0 });
+            m.say("turn on {s}: {s}", .{ t.name, msg });
+            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s}{s}", .{ msg, tail_msg }) catch msg);
         }
         if (t.storage_stop and t.result == null) {
             const msg = storageStopMsg(m, a, t.name);
@@ -2075,10 +2075,7 @@ pub fn stopMessage(a: std.mem.Allocator, why: []const u8, end: be.TurnEnd) struc
         .code = if (std.mem.indexOf(u8, why, "out of memory") != null) protocol.code.turn_failed else protocol.code.invalid_state,
         .msg = std.fmt.allocPrint(a, "turn stopped: {s}; its process tree was killed and nothing was saved", .{why}) catch "turn stopped",
     };
-    if (end.oom) {
-        const lim = if (end.memory_max) |mx| std.fmt.allocPrint(a, "memory_max {d} MiB", .{mx >> 20}) catch "memory_max" else "memory_max unlimited";
-        return .{ .code = protocol.code.turn_failed, .msg = std.fmt.allocPrint(a, "turn stopped: instance killed for running out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max)", .{lim}) catch "turn stopped: out of memory" };
-    }
+    if (end.oom) return .{ .code = protocol.code.turn_failed, .msg = Modules.oomMessage(a, .{ .signal = 9, .memory_max = end.memory_max orelse 0 }) };
     return .{ .code = protocol.code.invalid_state, .msg = "turn stopped: instance stopped (hibernated, destroyed or evicted) during the turn; its process tree was killed and nothing was saved" };
 }
 
@@ -2093,7 +2090,7 @@ test "stopMessage names the recorded cause, then an OOM, then the generic stop" 
     try std.testing.expectEqualStrings(protocol.code.invalid_state, ev.code);
     try std.testing.expect(std.mem.indexOf(u8, ev.msg, "stopped by the daemon: host") != null);
     const seen = stopMessage(a, "", .{ .oom = true, .memory_max = 128 << 20 });
-    try std.testing.expect(std.mem.indexOf(u8, seen.msg, "out of memory (memory_max 128 MiB)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.msg, "reached its memory limit of 128 MiB") != null);
     try std.testing.expect(std.mem.indexOf(u8, stopMessage(a, "", .{}).msg, "hibernated, destroyed or evicted") != null);
 }
 
