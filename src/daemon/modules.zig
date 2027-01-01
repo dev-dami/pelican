@@ -2371,9 +2371,7 @@ pub const Modules = struct {
     /// has been idle. On error it fails closed.
     pub fn governorLoad(self: *Modules, a: std.mem.Allocator, name: []const u8) GovernorLoad {
         const fail: GovernorLoad = .{ .floors = std.math.maxInt(u64), .floors_other = std.math.maxInt(u64), .active = std.math.maxInt(u32), .resident = false };
-        const raw = self.snapshot(a, null) catch return fail;
-        // dx-sched: reserved floors count, so turns never borrow into them.
-        const snap = governor.applyFloors(a, &self.gov.policy, raw) catch return fail;
+        const snap = self.snapshot(a, null) catch return fail;
         var out: GovernorLoad = .{ .floors = 0, .active = 0, .resident = false };
         const pol = self.gov.policy;
         var victim: ?*const governor.Instance = null;
