@@ -27,55 +27,39 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     try t.expect(!c.diff(&cfg, &again).any());
 }
 
-test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
+test "round2-gateway: old provider, secret and project tables fail to load, and no value is printed" {
     var f = Fx.init();
     defer f.deinit();
-    const good =
-        \\[projects.web]
-        \\owners = ["1000", "alice"]
-        \\[secrets.k]
-        \\file = "/etc/k"
-        \\grant = ["project:web"]
-        \\[providers.or]
-        \\preset = "openrouter"
-        \\secret = "k"
-        \\instance_requests_per_day = 2
-        \\models = ["a/b"]
-        \\
-    ;
-    const cf = try f.ok(good);
-    try t.expectEqual(@as(usize, 1), cf.providers.len);
-    try t.expectEqualStrings("openrouter", cf.providers[0].preset);
-    try t.expectEqual(@as(u64, 2), cf.providers[0].instance_requests_per_day);
-    try t.expectEqualStrings("project:web", cf.secrets[0].grant[0]);
-    try f.bad("[providers.p]\nupstream = \"https://h\"\n", 0, "needs secret");
-    try f.bad("[secrets.s]\nfile = \"/x\"\n", 0, "needs grant");
-    try f.bad("[secrets.s]\nfile = \"/x\"\nfrom_env = \"V\"\ngrant = [\"*\"]\n", 2, "exactly one of file");
-    try f.bad("[secrets.s]\nkind = \"env\"\nfile = \"/x\"\ngrant = [\"*\"]\n", 2, "never placed inside");
-    try f.bad("[secrets.s]\nkind = \"git-token\"\nfile = \"/x\"\ngrant = [\"*\"]\n", 0, "needs 1 to 16 hosts");
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"team:x\"]\n", 3, "grant entry");
-    try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://ollama.lan:1/v1\"\n", 3, "IP address you write down");
-    _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:11434/v1\"\n");
-    try f.bad("[providers.p]\npreset = \"nope\"\n", 2, "preset must be");
-    try f.bad("[providers.anthropic]\nupstream = \"https://h\"\n", 2, "built-in provider takes only");
-    _ = try f.ok("[providers.anthropic]\ninstance_tokens_per_day = 5\ngrant = [\"owner:1000\"]\n");
-    try f.bad("[secrets.k]\nfile = \"/k\"\ngrant = [\"*\"]\n[providers.p]\nupstream = \"https://h\"\nsecret = \"k\"\nheaders = [\"Authorization: x\"]\n", 7, "Name: value");
-    // r1: projects are declared; instance: takes the unique id; agent: only narrows.
-    try t.expectEqualStrings("alice", cf.projects[0].owners[1]);
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"project:web\"]\n", 3, "grant entry");
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"instance:web-1\"]\n", 3, "16-hex id");
-    _ = try f.ok("[secrets.s]\nfile = \"/x\"\ngrant = [\"instance:0123456789abcdef\"]\n");
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"agent:aider\"]\n", 3, "agent: alone");
-    _ = try f.ok("[secrets.s]\nfile = \"/x\"\ngrant = [\"agent:aider\", \"owner:1000\"]\n");
-    try f.bad("[projects.web]\nowners = []\n", 2, "needs 1 to 64 owners");
-    try f.bad("[projects.web]\nowners = [\"Bad Name\"]\n", 2, "not a uid or a user name");
-    // usage = "none" cannot carry a token budget.
-    try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_tokens_per_day = 5\n", 4, "token budget cannot be enforced");
-    _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_requests_per_day = 5\n");
+    const old = [_][]const u8{
+        "[providers.anthropic]\ngrant = [\"owner:1000\"]\n",
+        "[providers.anthropic]\n",
+        "[providers.or]\nupstream = \"https://sk-very-secret\"\n",
+        "[providers]\n",
+        "providers.anthropic.grant = [\"owner:1000\"]\n",
+        "providers = {}\n",
+        "providers.anthropic = {}\n",
+        "providers = { anthropic = { grant = [] } }\n",
+        "[secrets.k]\nfile = \"/sk-very-secret\"\n",
+        "[secrets.k]\n",
+        "secrets = {}\n",
+        "secrets.k.from_env = \"sk-very-secret\"\n",
+        "[projects.web]\nowners = [\"1000\"]\n",
+        "[projects]\n",
+        "projects.web = {}\n",
+    };
+    for (old) |text| {
+        var d: c.Diag = .{};
+        try t.expectError(error.InvalidConfig, c.parseDiag(f.a(), text, &d));
+        try t.expect(std.mem.indexOf(u8, d.msg, "This config uses old provider grants or secrets. This Pelican serves Claude only. Review those permissions before removing them.") != null);
+        try t.expect(std.mem.indexOf(u8, d.msg, "sk-very-secret") == null);
+    }
+    try f.bad("[agents]\ngateway.extra_paths = [\"POST /openai/v1/batches\"]\n", 2, "METHOD /anthropic/<path>");
+    try f.bad("[agents]\ngateway.extra_paths = [\"POST /anthropicx/v1/batches\"]\n", 2, "METHOD /anthropic/<path>");
+    _ = try f.ok("[agents]\ngateway.extra_paths = [\"POST /anthropic/v1/messages/batches\"]\n");
 }
 
-const GiB: u64 = 1 << 30;
-const MiB: u64 = 1 << 20;
+const MiB = 1 << 20;
+const GiB = 1 << 30;
 
 const Fx = struct {
     arena: std.heap.ArenaAllocator,
@@ -207,7 +191,7 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     try f.bad("[security]\nuid_range = \"4294967000:1000\"\n", 2, "security.uid_range must be");
     try f.bad("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/../x\"]\n", 2, "agents.gateway.extra_paths");
     try f.bad("[agents.gateway]\nextra_paths = [\"post /openai/v1/files\"]\n", 2, "upper-case method");
-    _ = try f.ok("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/messages/batches\", \"GET /openai/v1/files\"]\n");
+    _ = try f.ok("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/messages/batches\", \"GET /anthropic/v1/files\"]\n");
     try t.expectEqual(@as(u64, 8 << 20), (try f.ok("")).agents.@"gateway.max_request_body");
     try t.expectEqual(@as(u64, 32 << 20), (try f.ok("[agents.gateway]\nmax_request_body = \"32MiB\"\n")).agents.@"gateway.max_request_body");
     try f.bad("[agents.gateway]\nmax_request_body = \"1KiB\"\n", 2, "between 64KiB and 32MiB");
@@ -239,11 +223,11 @@ test "dump round-trips" {
 test "unknown keys warn, do not fail" {
     var f = Fx.init();
     defer f.deinit();
-    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[providers.p]\nupstream = \"https://x.example\"\nauth = \"none\"\nextra = true\n");
+    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[future.p]\nextra = true\n");
     try t.expectEqual(6 * GiB, cfg.host.memory);
     try t.expectEqual(@as(usize, 3), f.d.warnings.len);
     try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "2:1: unknown key 'host.memroy'") != null);
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[2], "providers.p.extra") != null);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[2], "future.p.extra") != null);
 }
 
 test "type errors carry the key position" {
@@ -257,7 +241,7 @@ test "type errors carry the key position" {
     try f.bad("[runtime]\nmax_instances = 4294967296\n", 2, "fits in u32");
     try f.bad("[security]\nnetwork = \"open\"\n", 2, "one of: \"deny\" \"allow\" \"host\"");
     try f.bad("[host]\ncpu = \"3\"\n", 2, "a number");
-    try f.bad("[providers.p]\nextra_calls = \"POST /x\"\n", 2, "array of strings");
+    try f.bad("[security]\negress_allow = \"api.anthropic.com\"\n", 2, "array of strings");
     try f.bad("[host]\nmemory = \"6GiB\" junk\n", 2, "expected end of line");
 }
 
@@ -453,11 +437,11 @@ test "setText: [host.future] alone makes host implicit; set host.cpu adds a [hos
 test "inline tables load through the schema; set edits in place, never adds inside" {
     var f = Fx.init();
     defer f.deinit();
-    const text = "host = { cpu = 2, memory = \"8GiB\" }\nproviders = { fix = { upstream = \"https://x.example\", auth = \"none\" } }\n";
+    const text = "host = { cpu = 2, memory = \"8GiB\" }\nruntime = { data_dir = \"/srv/x\" }\n";
     const cfg = try f.ok(text);
     try t.expectEqual(@as(f64, 2.0), cfg.host.cpu);
     try t.expectEqual(8 * GiB, cfg.host.memory);
-    try t.expectEqualStrings("https://x.example", cfg.providers[0].upstream);
+    try t.expectEqualStrings("/srv/x", cfg.runtime.data_dir);
     const out = try c.setText(f.a(), text, "host.cpu", "3", &f.d);
     try t.expect(std.mem.startsWith(u8, out, "host = { cpu = 3.0, memory"));
     try t.expectError(error.InvalidConfig, c.setText(f.a(), text, "host.swap", "1GiB", &f.d));

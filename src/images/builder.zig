@@ -711,10 +711,9 @@ pub const AgentReport = struct {
 /// busybox (static) + git (+ git-remote-http for https remotes) + ssh + rg
 /// when present, each with its ELF dependency closure, the CA bundle, the
 /// C.UTF-8 locale, a passwd/group with the instance user, /etc/gitconfig
-/// and /etc/profile. claude and codex are NOT copied: turns bind them
-/// read-only under /opt/pelican/agents/<kind> (dirs made here); the glibc
-/// loader and libs claude needs are copied so a bound claude runs. Codex is
-/// a static musl binary and needs nothing.
+/// and /etc/profile. claude is NOT copied: turns bind it read-only under
+/// /opt/pelican/agents/claude (made here); the glibc loader and libs it
+/// needs are copied so a bound claude runs.
 pub fn createAgent(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8, opts: Options, diag: *Diag) Error!store.Manifest {
     var rep: AgentReport = .{};
     return createAgentReport(arena, io, data_dir, name, opts, diag, &rep);
@@ -806,7 +805,6 @@ fn buildAgent(x: *Ext, b: Busybox, cert_data: []const u8, git: platform.agents.T
     try st.mkdir("opt/pelican", 0o755);
     try st.mkdir("opt/pelican/agents", 0o755);
     try st.mkdir("opt/pelican/agents/claude", 0o755);
-    try st.mkdir("opt/pelican/agents/codex", 0o755);
     try st.mkdir("usr/local/bin", 0o755);
 
     try x.copyBinary(git.real);

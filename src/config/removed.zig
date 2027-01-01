@@ -14,7 +14,13 @@ const Setting = struct {
     /// String values that mean what pelican does anyway; still accepted.
     same: []const []const u8 = &.{},
     advice: []const u8,
+    /// Refused even when it defines nothing (`x = {}`, `x.y = {}`).
+    empty_too: bool = false,
 };
+
+/// These tables chose who may use which credential: ignoring one would give
+/// the Anthropic key to everyone, so none of them loads.
+const old_grants = "This config uses old provider grants or secrets. This Pelican serves Claude only. Review those permissions before removing them.";
 
 const settings = [_]Setting{
     .{ .path = "isolation.backend", .same = &.{"namespaces"}, .advice = "pelican isolates with namespaces only; remove the line only if that is enough here" },
@@ -33,6 +39,9 @@ const settings = [_]Setting{
     .{ .path = "agents.gateway.openai_upstream", .same = &.{""}, .advice = "Codex was removed; delete the line" },
     .{ .path = "agents.hooks_file", .same = &.{""}, .advice = "your own hooks were removed, so nothing runs them; delete the line" },
     .{ .path = "agents.mcp", .table = true, .advice = "your own MCP servers were removed, so none is started; delete the table" },
+    .{ .path = "providers", .table = true, .empty_too = true, .advice = old_grants },
+    .{ .path = "secrets", .table = true, .empty_too = true, .advice = old_grants },
+    .{ .path = "projects", .table = true, .empty_too = true, .advice = old_grants },
     .{ .path = "metrics", .table = true, .advice = "the metrics endpoint was removed, so nothing serves it; delete the table" },
 };
 
@@ -54,6 +63,7 @@ const Param = struct { method: protocol.Method, key: []const u8, advice: []const
 
 const request_params = [_]Param{
     .{ .method = .spawn, .key = "profile", .advice = "profiles were removed; leave it out and pass memory_max, cpu_weight and network instead" },
+    .{ .method = .spawn, .key = "project", .advice = "credential projects were removed and this Pelican serves Claude only; leave it out" },
     .{ .method = .spawn, .key = "lifecycle", .advice = "lifecycle policies were removed; leave it out" },
     .{ .method = .spawn, .key = "mcp", .advice = "your own MCP servers were removed; leave it out" },
     .{ .method = .spawn, .key = "hooks", .advice = "your own hooks were removed; leave it out" },
@@ -78,6 +88,17 @@ pub fn inDoc(doc: toml.Doc) ?Found {
                 if (std.mem.eql(u8, e.value.string, v)) break true;
             } else false;
             if (!same) return .{ .path = e.path, .line = e.line, .col = e.col, .advice = s.advice };
+        }
+        if (s.empty_too) {
+            var it = doc.kinds.keyIterator();
+            while (it.next()) |k| {
+                if (std.mem.eql(u8, k.*, s.path) or under(k.*, s.path)) {
+                    const line: u32 = for (doc.tables) |t| {
+                        if (std.mem.eql(u8, t.path, k.*)) break t.line;
+                    } else 0;
+                    return .{ .path = k.*, .line = line, .col = 1, .advice = s.advice };
+                }
+            }
         }
         // A table header alone (no keys) still names a definition.
         if (s.table) for (doc.tables) |t| {

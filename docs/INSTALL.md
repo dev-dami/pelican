@@ -242,75 +242,14 @@ settings, or with a fork that never ran, is refused before anything runs in
 it, and its records are left as they are: get the work out with `pelican
 diff` and `pelican apply`, then `pelican rm` it.
 
-**Providers and secrets** (dx-secrets). `[secrets.<name>]` holds a value
-the daemon reads at each turn from `file` (0600, owned by the daemon user,
-one line: the v0.2 key file rules) or `from_env` (the daemon's own
-environment). `grant` is required. Every entry matches a daemon record,
-never what a caller chose to name an instance: `*`; `owner:<uid>` (the uid
-that spawned it); `project:<p>`, a `[projects.<p>]` table you declare with
-`owners = ["1000", "alice"]` (uids or user names): only a listed owner may
-`pelican spawn <n> --project <p>`, the project is recorded in the
-instance's launch record and `project:` grants match only that field (a
-name like `web-1` grants nothing by itself); `instance:<id>`, the 16-hex id
-`pelican status <name>` shows (a fresh one per spawn: a destroyed and
-re-spawned name does not inherit the grant); `agent:<name>` only narrows
-the others (`["owner:1000", "agent:claude"]`), and a list of `agent:`
-entries alone is refused.
-A secret's value never enters an instance (no env, no file): kinds are
-`api-key` (a provider's key), `git-token` and `header`.
-
-`[providers.<name>]` is an API the gateway serves at
-`http://127.0.0.1:<port>/p/<name>/` (port 3129 in the turn's own net
-namespace). `preset` fills the defaults: `openrouter`
-(`https://openrouter.ai/api/v1`), `gemini` (Gemini's OpenAI-compatible
-endpoint `.../v1beta/openai`), `glm` (`https://open.bigmodel.cn/api/paas/v4`),
-all bearer auth, the chat-completions call list and `max_tokens` as the
-output cap; `local` takes `upstream = "http://<IP>:<port>/v1"`: plain http
-only to an IP address you wrote down (no name, no DNS), `auth = "none"`.
-Without a preset set `upstream` (https), `auth` (`bearer`, `x-api-key`,
-`header:<Name>`, `query:<param>`, `none`), `secret`, `calls` (`anthropic`,
-`openai`, `openai-chat`, `any`; `extra_calls = ["METHOD /path"]` adds exact
-calls), `output_field` (the body's output-limit field the gateway caps
-under a token budget; `output_insert = "true"` adds it when absent, the
-body is then buffered and sent with its new Content-Length), `models` (an
-allowlist of the body's `model`), `headers` (non-secret, `"Name: value"`)
-and `grant`. An https upstream (and a `git-token` / `header` host) that
-resolves to a loopback, private, link-local or metadata address is refused
-unless the table sets `allow_private = true`; the address checked is the
-one connected to. With a model allowlist, or any token budget on the route,
-the gateway buffers the whole request body (a chunked one too, sent on
-with a Content-Length; at most `[agents.gateway] max_request_body`) and
-parses it fully: a duplicate top-level key, a missing `model` (allowlist),
-or an output cap that is not a plain non-negative integer or is written
-with escapes (budget) is refused with 400. `usage = "none"` reads no token
-counts, so it refuses the `*_tokens_per_day` keys (request budgets work).
-Budgets: `budget_tokens_per_day` / `budget_requests_per_day`
-(the provider over all instances), `project_*` and `instance_*` the same
-per project and per instance; the strictest exhausted scope answers 429
-naming it (`daily request budget for instance web-2 on or reached`). The
-v0.2 `agents.max_tokens_per_day` still caps each instance over every
-provider. The built-in `anthropic` keeps its `[agents]` key; a
-`[providers.anthropic]` table may add only `grant`, `models` and budgets.
-The day counters of every scope (provider, project, instance) are saved
-to `<data_dir>/gateway-ledger.json` (atomic, 0600, read back only if it is
-a regular file the daemon owns) during and after each turn and reloaded at
-start: a restart does not reset a day's budget.
-
-A `git-token` secret with `hosts = ["github.com"]` makes the
-turn's git use the gateway: `GIT_CONFIG_*` sets
-`url."http://127.0.0.1:<port>/git/<secret>/github.com/".insteadOf =
-"https://github.com/"` and sends the placeholder to the gateway only
-(`http.<gateway>/.extraHeader`); the gateway forwards git smart-HTTP (ref
-discovery, upload-pack, receive-pack) to `https://github.com/` with
-`Authorization: Basic x-access-token:<token>`. No TLS interception: the
-gateway is the client of the real host. A `header` secret serves
-`/h/<secret>/<host>/...` the same way with `auth`. Every wire form of a
-route's key the gateway itself sends (the raw key, the percent-encoded
-query value, base64 of a Basic credential, the full header value) is
-scrubbed from that route's responses; an allowlisted response header that
-echoes one is dropped whole. A git response is never altered (pkt-line
-lengths): one whose head echoes the token is answered 502, one whose body
-does is cut off, and git reports a broken transfer.
+**Claude only.** The gateway serves Claude's Anthropic route and nothing
+else. A config with `[providers.*]` (also `[providers.anthropic]`),
+`[secrets.*]` or `[projects.*]`, empty ones included, does not start the
+daemon: they chose who may use which credential, so review those permissions
+before removing them. A launch record with a credential project stops the
+start too; remove that peck with the previous Pelican version. An old
+`<data_dir>/gateway-ledger.json` is reported at start and left untouched;
+its totals do not count toward `max_tokens_per_day`.
 
 Key file paths must be absolute (the daemon and `pelican doctor` run in
 different working directories). When the daemon cannot use a key file, the
@@ -348,48 +287,23 @@ used as the upstream when the `[agents.gateway]` key is empty. Usage
 (requests, input/output tokens read from the responses, best effort) is kept
 per instance in its `agent.json` and shown by `pelican status <inst>`. With
 `max_tokens_per_day` each request reserves an estimate before it goes
-upstream (its body size / 4 plus its top-level `max_tokens` /
-`max_output_tokens`, else 4096 for Anthropic and 128000, the provider's
-default, for OpenAI), capped at what is left of the day's budget, so one
-large request (claude asks for tens of thousands of output tokens) never
-needs the whole budget free. All in-flight reservations together never pass
-what is left. When the cap leaves less output than the request asks for,
-the forwarded body's `max_tokens` (Anthropic) / `max_output_tokens`
-(OpenAI) is rewritten down to the reservation minus the input estimate (in
-place, padded with spaces, nothing else in the body changes); an OpenAI
-request without `max_output_tokens` gets it added as the last member. A
-request body the client sent with `Content-Length` always goes upstream
-with a `Content-Length`, never chunked: under a budget an OpenAI body is
-buffered whole (up to `[agents.gateway] max_request_body`, default
-`"8MiB"`, 64KiB to 32MiB; a larger one gets 413 and nothing goes upstream),
-rewritten, and sent with its new length. All gateways in the daemon together
-buffer at most 64MiB at once; a request past that gets 503 ("gateway busy",
-`Retry-After: 1`, `x-should-retry: true`) before anything is reserved. A
-buffered body must arrive whole within 30 s plus 1 s per MiB (else 408),
-and its buffer is released as soon as it is upstream, before the response. Anthropic bodies are only
-rewritten in place and are never buffered. A body the client sent chunked
-is forwarded chunked. The upstream therefore
-cannot spend past the day's budget by more than the input estimate's error
-(body bytes / 4 against the real tokenizer; for a chunked request body, the
-bytes seen when the cap was decided). What a request costs above its
-reservation is recorded and the gateway refuses until the day's spend is
-under the budget again (the next UTC day). A request whose input estimate
-alone uses up what is left is refused. It is refused with 429 (`x-should-retry: false`) when less
-than 1024 tokens (or a tenth of the budget, if smaller) are left. It is then
-charged what the response reports, or the reservation when a complete 2xx
-reported no usage. A request cut off mid-response (turn killed, revoked)
-is charged the usage the upstream reported (input from the stream's
-start, output at least the bytes relayed / 4), else its input estimate
-plus the bytes relayed / 4, never more than the reservation. Usage is
-saved to `agent.json` every 5 s during a turn, including a long stream's
-input tokens before it ends, so a daemon killed mid-turn keeps it. The day is UTC and is
-checked per request. Revoking a token (hibernate, destroy, a storage stop)
-closes the gateway's listener and cuts its open requests at once. With
-`network = "host"` (and on `limits_only`) the gateway port is on the host's
-loopback, so the placeholder token in the CLI's environment is readable by
-other processes of the same uid on the host, which could use it until the
-turn ends or the instance is revoked; unauthenticated connections there get
-5 s to send their request head and a small cap of their own.
+upstream (its body size / 4 plus its top-level `max_tokens`, else 4096),
+capped at what is left of the day's budget, so one large request (claude asks
+for tens of thousands of output tokens) never needs the whole budget free.
+All in-flight reservations together never pass what is left. When the cap
+leaves less output than the request asks for, the forwarded body's
+`max_tokens` is rewritten down to the reservation minus the input estimate
+(in place, padded with spaces, nothing else in the body changes). Under a
+budget the whole request body is buffered first (a chunked one too, sent on
+with a `Content-Length`; at most `[agents.gateway] max_request_body`, default
+`"8MiB"`, 64KiB to 32MiB; a larger one gets 413 and nothing goes upstream)
+and parsed: a duplicate top-level key, or a `max_tokens` that is not a plain
+non-negative integer or is written with escapes, is refused with 400. All
+gateways in the daemon together buffer at most 64MiB at once; a request past
+that gets 503 ("gateway busy", `Retry-After: 1`, `x-should-retry: true`)
+before anything is reserved. A buffered body must arrive whole within 30 s
+plus 1 s per MiB (else 408), and its buffer is released as soon as it is
+upstream, before the response.
 
 A system service's PATH does not include `~/.local/bin`: set the paths
 explicitly, e.g. `claude = "/root/.local/bin/claude"`. `pelican doctor`

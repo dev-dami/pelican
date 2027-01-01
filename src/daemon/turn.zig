@@ -88,7 +88,6 @@ pub fn deinitRegistry(m: *Modules) void {
     m.turns.tokens.deinit(m.gpa);
     // Emptied by the turns themselves; its table is still allocated.
     m.turns.map.deinit(m.gpa);
-    egress.secrets.deinitLedger();
     gateway.deinitCa();
 }
 
@@ -1080,44 +1079,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         },
         .none => {},
     }
-    // dx-secrets: the configured providers and git / header secrets granted
-    // to this instance join the gateway (never the key).
-    // Grants match daemon records only: the spawner uid, the project and
-    // unique id in the launch record (never the instance's name).
-    const idn = m.idents.get(name);
-    const who: egress.secrets.Who = .{ .owner = m.owners.get(name), .instance = name, .iid = if (idn) |d| d.iid else "", .project = if (idn) |d| d.project else "", .agent = agent_name };
-    const led = egress.secrets.ledgerAt(m.gpa, m.data_fd);
-    var sx = egress.secrets.forTurn(a, &m.cfg, led, who) catch return be.fail(H, protocol.code.internal, "out of memory");
-    defer sx.wipe();
-    for (sx.skipped.items) |why| m.say("turn on {s}: {s}", .{ name, why });
-    var gw_routes: std.ArrayList(gateway.ProviderRoute) = .empty;
-    if (gw_route) |r| {
-        const bname = "anthropic";
-        const bg = egress.secrets.builtinGrant(&m.cfg, bname, who);
-        if (!bg.ok) return failMsg(a, protocol.code.permission_denied, "provider '{s}' is not granted to instance '{s}' ([providers.{s}] grant)", .{ bname, name, bname });
-        var pr = gateway.Gateway.builtinRoute(.anthropic, r);
-        pr.models = bg.models;
-        pr.route.upstream.allow_private = bg.allow_private;
-        pr.scopes = egress.secrets.scopes(a, led, &m.cfg, bname, who) catch return be.fail(H, protocol.code.internal, "out of memory");
-        gw_routes.append(a, pr) catch return be.fail(H, protocol.code.internal, "out of memory");
-    }
-    gw_routes.appendSlice(a, sx.routes.items) catch return be.fail(H, protocol.code.internal, "out of memory");
-    const need_gw = gw_routes.items.len > 0;
-    if (need_gw and gw_route == null) {
-        for (sx.routes.items) |r| if (r.route.upstream.tls) {
-            gateway.loadCa(m.gpa, m.io) catch |e|
-                return failMsg(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)});
-            break;
-        };
-        token = gatewayToken(m, name) catch return be.fail(H, protocol.code.internal, "credential gateway: cannot mint a token");
-        if (!gw_in_ns) {
-            const l = gateway.listenHostLoopback() catch return be.fail(H, protocol.code.internal, "credential gateway: cannot listen on host loopback");
-            host_lfd = l.fd;
-            gw_port = l.port;
-        }
-    }
-    const git_env = if (need_gw) egress.secrets.gitEnv(a, std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{gw_port}) catch return be.fail(H, protocol.code.internal, "out of memory"), &token, sx.gits.items) catch
-        return be.fail(H, protocol.code.internal, "out of memory") else &.{};
+    const need_gw = gw_route != null;
     // Redacted from events: the placeholder (the real key is not there).
     const secret: []const u8 = if (need_gw) &token else "";
 
@@ -1186,7 +1148,6 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     var env: std.ArrayList([]const u8) = .empty;
     env.append(a, modules.default_path) catch return be.fail(H, protocol.code.internal, "out of memory");
     for (plan.env) |e| env.append(a, std.fmt.allocPrint(a, "{s}={s}", .{ e.name, e.value }) catch return be.fail(H, protocol.code.internal, "out of memory")) catch return be.fail(H, protocol.code.internal, "out of memory");
-    for (git_env) |e| env.append(a, std.fmt.allocPrint(a, "{s}={s}", .{ e[0], e[1] }) catch return be.fail(H, protocol.code.internal, "out of memory")) catch return be.fail(H, protocol.code.internal, "out of memory");
     env.append(a, std.fmt.allocPrint(a, "PELICAN_INSTANCE={s}", .{name}) catch "PELICAN_INSTANCE=") catch {};
     // /etc/profile is not read (no login shell): locale and CA bundle here.
     env.appendSlice(a, &agent_env) catch {};
@@ -1268,8 +1229,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         if (gw_in_ns) pg.gw_fd = -1 else host_lfd = -1;
         gw = gateway.Gateway.startOn(m.gpa, lfd, .{
             .token = token,
-            .providers = gw_routes.items,
-            .ledger = led,
+            .anthropic = gw_route,
             .global_max = m.cfg.security.egress_max_connections,
             .extra_paths = m.cfg.agents.@"gateway.extra_paths",
             .max_request_body = m.cfg.agents.@"gateway.max_request_body",
@@ -1774,8 +1734,6 @@ pub const Turn = struct {
             t.gw = null;
             break :blk g.stopWithUsage();
         } else null;
-        // dx-secrets r1: provider / project / instance day counters on disk.
-        if (gu != null) egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| m.say("turn on {s}: cannot save the gateway ledger: {s}", .{ t.name, @errorName(e) });
         const fail = struct {
             fn f(tt: *Turn, aa: std.mem.Allocator, o: *std.ArrayList(be.Event), code: []const u8, msg: []const u8) be.TurnFinish {
                 // Every turn ends with one journaled result.
@@ -2110,7 +2068,6 @@ pub fn persistUsage(m: *Modules, a: std.mem.Allocator, now_ms: i64) void {
         t.usage_saved_ms = now_ms;
         const snap = g.snapshot();
         if (std.meta.eql(snap, t.usage_saved)) continue;
-        egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| m.say("turn on {s}: cannot save the gateway ledger: {s}", .{ t.name, @errorName(e) });
         var meta = t.meta;
         addUsage(&meta, snap);
         saveInstUsage(t, a, snap);

@@ -320,7 +320,7 @@ pub const Modules = struct {
     /// right after a spawn created the instance, before it completes.
     crash_at_spawn: bool = false,
 
-    pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable, OldCheckpoints };
+    pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable, OldCheckpoints, OldProjects };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, paths_in: Paths, mode: platform.Mode, log: ?*std.Io.Writer, settings: Settings) InitError!*Modules {
         var paths = paths_in;
@@ -434,6 +434,9 @@ pub const Modules = struct {
         m.stor = storage.Storage.init(gpa, m.data_fd);
         errdefer m.stor.deinit();
         if (m.stor.mode == .hard) m.say("storage: hard (project quota)", .{}) else m.say("storage: soft (daemon scan + freeze; {s})", .{m.stor.why});
+        // An earlier version kept provider usage totals here. Nothing reads
+        // them now, and the file stays as it is.
+        if (fsx.lstatAt(m.data_fd, "gateway-ledger.json")) |_| m.say("WARNING: {s}/gateway-ledger.json: Old provider usage totals are no longer used. The file was left untouched.", .{paths.data_dir}) else |_| {}
         // Before anything opens or recreates an instance's trees.
         try m.refuseOldCheckpoints();
         errdefer m.dropRuntimeMaps();
@@ -441,7 +444,7 @@ pub const Modules = struct {
         // store; instances it marks running are re-adopted when their
         // cgroup is provably ours (processes live on), every other one is
         // killed and marked hibernated, so a resume relaunches it.
-        m.loadSpecs();
+        try m.loadSpecs();
         m.loadOomEnds();
         {
             var ear = std.heap.ArenaAllocator.init(gpa);
@@ -1159,8 +1162,8 @@ pub const Modules = struct {
         return .{ .argv = try dupeArgv(a, argv), .env = env, .cwd = "/workspace" };
     }
 
-    fn specBlob(a: std.mem.Allocator, ls: LaunchSpec, owner: u32, ids: HostIds, net_fallback: bool, iid: ?[]const u8, project: []const u8) ![]u8 {
-        return std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid, .net_fallback = if (net_fallback) true else null, .iid = iid, .project = if (project.len > 0) project else null }, .{ .emit_null_optional_fields = false });
+    fn specBlob(a: std.mem.Allocator, ls: LaunchSpec, owner: u32, ids: HostIds, net_fallback: bool, iid: ?[]const u8) ![]u8 {
+        return std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid, .net_fallback = if (net_fallback) true else null, .iid = iid }, .{ .emit_null_optional_fields = false });
     }
 
     /// What `pelican peck open` spawns: a Claude agent on the host image with
@@ -1169,7 +1172,7 @@ pub const Modules = struct {
         const ag = spec.agent orelse return false;
         return std.mem.startsWith(u8, spec.name, "peck-") and std.mem.eql(u8, spec.image, "host") and
             std.mem.eql(u8, ag.kind, "claude") and ag.model == null and ag.tools == null and
-            spec.argv.len == 0 and spec.session == null and spec.project == null;
+            spec.argv.len == 0 and spec.session == null;
     }
 
     /// A plain peck is born with its launch spec (session.1, as a first
@@ -1182,7 +1185,7 @@ pub const Modules = struct {
         const name = meta.idSlice();
         const ids = try self.instanceIds(name);
         const ls = try self.defaultSpec(a, name, &.{});
-        const blob = try specBlob(a, ls, owner, ids, false, iid, "");
+        const blob = try specBlob(a, ls, owner, ids, false, iid);
         const all = try std.mem.concat(a, store.Store.NewFile, &.{ files, &.{
             .{ .name = "session.1", .data = blob },
         } });
@@ -1194,7 +1197,7 @@ pub const Modules = struct {
         const ia = try self.instAlloc(name);
         const key = try ia.dupe(u8, name);
         try self.owners.put(self.gpa, key, owner);
-        try self.idents.put(self.gpa, key, .{ .iid = try ia.dupe(u8, iid), .project = "" });
+        try self.idents.put(self.gpa, key, .{ .iid = try ia.dupe(u8, iid) });
         try self.host_ids.put(self.gpa, key, ids);
     }
 
@@ -1204,7 +1207,7 @@ pub const Modules = struct {
         if (self.fail_persist) return error.InjectedFailure;
         const ids = try self.instanceIds(name);
         const idn = self.idents.get(name);
-        const blob = try specBlob(a, ls, owner, ids, self.net_fallback.contains(name), if (idn) |d| d.iid else null, if (idn) |d| d.project else "");
+        const blob = try specBlob(a, ls, owner, ids, self.net_fallback.contains(name), if (idn) |d| d.iid else null);
         _ = try self.st.checkpoint(name, blob, null);
         const ia = try self.instAlloc(name);
         if (!self.host_ids.contains(name)) try self.host_ids.put(self.gpa, try ia.dupe(u8, name), ids) else self.host_ids.getPtr(name).?.* = ids;
@@ -1274,8 +1277,10 @@ pub const Modules = struct {
         }
     }
 
-    /// Load every instance's persisted launch spec and owner (restart).
-    fn loadSpecs(self: *Modules) void {
+    /// Load every instance's persisted launch spec and owner (restart). A
+    /// record with a credential project stops the start: its grants are gone,
+    /// and it must not run with a credential its owner did not pick for it.
+    fn loadSpecs(self: *Modules) error{OldProjects}!void {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
         const ids = self.st.reg.list(ar.allocator()) catch return;
@@ -1287,12 +1292,16 @@ pub const Modules = struct {
                 if (blob.len > 0) self.say("restart: {s}: session blob is not a launch spec; resume starts it without a program", .{id});
                 continue;
             };
+            if (d.project.len > 0) {
+                self.say("peck {s}: This peck belongs to an old credential project. This Pelican serves Claude only. Review that permission and remove the peck with the previous Pelican version before upgrading.", .{id});
+                return error.OldProjects;
+            }
             const key = ia.dupe(u8, id) catch continue;
             if (d.spec.argv.len > 0) self.specs.put(self.gpa, key, d.spec) catch {};
             if (d.owner) |o| self.owners.put(self.gpa, key, o) catch {};
             if (d.host) |h| self.host_ids.put(self.gpa, key, h) catch {};
             if (d.net_fallback) self.net_fallback.put(self.gpa, key, {}) catch {};
-            if (d.iid.len > 0) self.idents.put(self.gpa, key, .{ .iid = d.iid, .project = d.project }) catch {};
+            if (d.iid.len > 0) self.idents.put(self.gpa, key, .{ .iid = d.iid }) catch {};
         }
     }
 
@@ -1751,7 +1760,6 @@ pub const Modules = struct {
         r.peck = net_mod.isPeck(self, r.name);
         if (self.idents.get(r.name)) |d| {
             r.iid = a.dupe(u8, d.iid) catch "";
-            r.project = a.dupe(u8, d.project) catch "";
         }
         // a2-creds: agent kind + gateway usage.
         // dx-env: processes, sessions, anchor.
@@ -2872,17 +2880,7 @@ pub const Modules = struct {
         self.holdEvents();
         defer self.releaseEvents();
         const R = be.InstanceRow;
-        // dx-secrets: a project is joined only by a listed owner.
         const caller_uid: u32 = if (spec.caller) |c| c.uid else linux.geteuid();
-        const project: []const u8 = spec.project orelse "";
-        if (project.len > 0) {
-            const pw = platform.paths.passwdEntry(a, caller_uid) catch null;
-            switch (egress.secrets.projectOwner(&self.cfg, project, caller_uid, if (pw) |e| e.name else "")) {
-                .ok => {},
-                .unknown => return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "unknown project '{s}'; the operator declares [projects.{s}] owners = [...] in the config", .{ project, project }) catch "unknown project"),
-                .denied => return be.fail(R, protocol.code.permission_denied, std.fmt.allocPrint(a, "uid {d} is not an owner of project '{s}' ([projects.{s}] owners)", .{ caller_uid, project, project }) catch "not a project owner"),
-            }
-        }
         const inst = &self.cfg.instance;
         const mem_floor = @min(inst.memory_min, inst.memory_max);
         const mem = if (spec.memory_max) |m| blk: {
@@ -3011,7 +3009,7 @@ pub const Modules = struct {
         const ls = self.defaultSpec(pa, spec.name, spec.argv) catch return be.fail(R, protocol.code.internal, "out of memory");
         if (!plain_peck) {
             self.owners.put(self.gpa, key, caller_uid) catch return be.fail(R, protocol.code.internal, "out of memory");
-            self.idents.put(self.gpa, key, .{ .iid = pa.dupe(u8, &iid) catch return be.fail(R, protocol.code.internal, "out of memory"), .project = pa.dupe(u8, project) catch return be.fail(R, protocol.code.internal, "out of memory") }) catch return be.fail(R, protocol.code.internal, "out of memory");
+            self.idents.put(self.gpa, key, .{ .iid = pa.dupe(u8, &iid) catch return be.fail(R, protocol.code.internal, "out of memory") }) catch return be.fail(R, protocol.code.internal, "out of memory");
             // What it runs (and who owns it) is durable before it ever runs: a
             // resume after a daemon restart relaunches the same program.
             self.persistSpec(a, spec.name, ls, caller_uid) catch |e| return switch (e) {
@@ -4481,16 +4479,23 @@ const SpecJson = struct {
     /// network = "deny" launched without a net namespace (the host refused
     /// one): the no-sockets seccomp fallback, so the host netns is expected.
     net_fallback: ?bool = null,
-    /// dx-secrets: the instance's unique id and its project (absent in
-    /// older records: no instance: or project: grant matches them).
+    /// The instance's unique id (absent in older records).
     iid: ?[]const u8 = null,
+    /// A credential project an earlier version recorded: refused at load.
     project: ?[]const u8 = null,
 };
 
 const HostIds = struct { uid: u32, gid: u32 };
 
-/// dx-secrets: what grants match besides the owner (launch record).
-pub const Ident = struct { iid: []const u8, project: []const u8 = "" };
+/// The instance's identity besides its owner (launch record).
+pub const Ident = struct { iid: []const u8 };
+
+/// An instance id: 16 lower-case hex digits (`pelican status` shows it).
+fn validIid(v: []const u8) bool {
+    if (v.len != 16) return false;
+    for (v) |ch| if (!(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'))) return false;
+    return true;
+}
 
 /// /proc/<pid>/status: real, effective, saved and fs uid and gid all equal
 /// `want`, and no supplementary group.
@@ -4528,8 +4533,8 @@ pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: Launch
     const host: ?HostIds = if (v.host_uid != null and v.host_gid != null) .{ .uid = v.host_uid.?, .gid = v.host_gid.? } else null;
     const iid = v.iid orelse "";
     const project = v.project orelse "";
-    const iid_ok = egress.secrets.validIid(iid);
-    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner, .host = host, .net_fallback = v.net_fallback orelse false, .iid = if (iid_ok) iid else "", .project = if (iid_ok and egress.gateway.validName(project)) project else "" };
+    const iid_ok = validIid(iid);
+    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner, .host = host, .net_fallback = v.net_fallback orelse false, .iid = if (iid_ok) iid else "", .project = project };
 }
 
 fn dupeArgv(a: std.mem.Allocator, argv: []const []const u8) ![]const []const u8 {
@@ -5465,6 +5470,23 @@ test "jf2-chaos2: a completed spawn has no marker; an interrupted one is rolled 
     try std.testing.expect(std.mem.indexOf(u8, b.turnCheck(a, "ok1").?.err.?.message, msg) != null);
     try std.testing.expect(b.lifecycle(a, "ok1", .destroy) == .ok);
     try std.testing.expect(!m.broken.contains("ok1"));
+}
+
+test "round2-gateway: an old credential project assignment refuses the start before adoption" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = std.testing.io;
+    const settings: Settings = .{ .probe_rung = false, .use_cgroup = false };
+    var m = try testModules(a, "", settings);
+    const paths = m.paths;
+    defer std.Io.Dir.cwd().deleteTree(io, std.fs.path.dirname(paths.data_dir).?) catch {};
+    try m.birthPeck(a, makeMeta("peck-a", "host", 64 << 20, 100).?, &.{}, 4242, "0011223344556677");
+    _ = try m.st.checkpoint("peck-a", "{\"pelican_launch\":1,\"argv\":[],\"env\":[],\"cwd\":\"/workspace\",\"owner\":4242,\"iid\":\"0011223344556677\",\"project\":\"web\"}", null);
+    m.deinit();
+    var log: std.Io.Writer.Allocating = .init(a);
+    try std.testing.expectError(error.OldProjects, Modules.init(std.testing.allocator, io, paths, .rootless, &log.writer, settings));
+    try std.testing.expect(std.mem.indexOf(u8, log.written(), "peck peck-a: This peck belongs to an old credential project.") != null);
 }
 
 test "round2-services: an unfinished old restore refuses the start and stays as it was" {

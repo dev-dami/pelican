@@ -135,7 +135,7 @@ run_ok "reconnect"
 [[ -n $pid0 && "$(claude_pid)" == "$pid0" ]] && ok "reconnect kept the same Claude (pid $pid0)" || notok "reconnect: Claude pid '$pid0' then '$(claude_pid)'"
 locked "after reconnect"
 
-# A new key, or a revoked grant, while Claude is open. The probe is a request
+# A new key while Claude is open. The probe is a request
 # through Claude's own gateway; the mock logs which real key arrived.
 probe() { # prints "<http status> <key the model saw>"
   local t code
@@ -151,6 +151,17 @@ new_key "sk-ant-fake-third-$$"
 for _ in $(seq 15); do sleep 1; got="$(probe)"; [[ $got == "200 sk-ant-fake-third-$$" ]] && break; done
 [[ $got == "200 sk-ant-fake-third-$$" ]] && ok "a new key file with no reload is used within seconds" || notok "after a new key, no reload: $got"
 [[ -n $pid0 && "$(claude_pid)" == "$pid0" ]] && ok "the same Claude stayed open through it" || notok "Claude pid '$pid0' then '$(claude_pid)'"
+
+# Provider grants are gone: a config that still has one would widen access if
+# it were ignored, so the daemon does not start on it.
+stop "$daemon_pid"
+printf '\n[providers.anthropic]\ngrant = ["owner:4242"]\n' >>"$PELICAN_CONFIG_DIR/pelican.toml"
+out="$( (umask 022; timeout 30 "$PELICAN" daemon --foreground --cgroup-root "$cg") </dev/null 2>&1 )"; rc=$?
+[[ $rc -ne 0 && $rc -ne 124 && $out == *"This Pelican serves Claude only"* ]] && ok "an old provider grant: the daemon does not start" || { notok "old grant (got $rc)"; diag "$out"; }
+cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"
+start_daemon && ok "daemon back without the grant" || { notok "daemon restart"; diag "$(tail -20 "$logf")"; }
+run_ok "after the refused config"
+locked "after the refused config"
 
 out="$(P hibernate "$inst" 2>&1)" && ok "hibernate" || { notok "hibernate"; diag "$out"; }
 run_ok "after hibernate"
