@@ -1234,14 +1234,22 @@ test "in-process daemon: queued turns wait idle-safe, start deferred, and never 
     try spawnName(&c3, "a");
     // A free slot: started at once (no queued event), after the request
     // was read (dispatch is deferred to the loop, not inline).
+    // Each connection is opened right before its request: one left silent
+    // for the 300 ms idle timeout (a slow box) is closed by the daemon.
+    c1.close();
+    c1 = try hs.client();
     const quick = try turnUntil(&c1, try c1.send(.turn, try turnParams(&c1, "a", "0.05", false)));
     try testing.expect(quick.resp.@"error" == null);
     try testing.expectEqual(@as(u32, 0), quick.queued);
     try testing.expectEqual(@as(u32, 1), quick.started);
     // K = 1: a hold, then a second turn waits longer than idle_timeout
     // (300 ms) without input and is not dropped as idle.
+    c1.close();
+    c1 = try hs.client();
     const hold = try c1.send(.turn, try turnParams(&c1, "a", "0.8", false));
     nap(100);
+    c2.close();
+    c2 = try hs.client();
     const waited = try turnUntil(&c2, try c2.send(.turn, try turnParams(&c2, "a", "0.05", false)));
     try testing.expect(waited.resp.@"error" == null);
     try testing.expectEqual(@as(u32, 1), waited.queued);
