@@ -3263,7 +3263,6 @@ pub const Modules = struct {
         return me(p).owners.get(name);
     }
 
-    // ---- scheduler (dx-sched, sched.zig) ----
 
     fn execEndedVt(p: *anyopaque, name: []const u8) void {
         me(p).stor.markDirty(name);
@@ -4709,7 +4708,7 @@ pub const Modules = struct {
         defer self.releaseEvents();
         const w = self.storageWatch(a);
         const pw = proc_mod.pump(self, a);
-        return @min(w, @min(pw, park_mod.reclaimPass(self, a)));
+        return @min(w, pw);
     }
 
     /// backend exec_stop: an exec on an instance storage froze or evicted
