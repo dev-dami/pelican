@@ -3,7 +3,8 @@
 # One slot: the second peck's first process is refused at once, the first
 # peck still takes a second process, and a freed slot is usable. A process
 # allocating past the cap is OOM-killed by the kernel; the daemon and the
-# files survive. Needs root and a writable cgroup2; else SKIP.
+# files survive. A restart with a lower host.memory kills nothing.
+# Needs root and a writable cgroup2; else SKIP.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 . tests/e2e/safe.sh
@@ -63,18 +64,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$BIN" daemon --cgroup-root "$cg" >"$work/daemon.log" 2>&1 &
-daemon=$!
 P() { timeout 60 "$BIN" "$@" 2>&1; }
-for _ in $(seq 100); do
-    P status >/dev/null && break
-    sleep 0.1
-done
-P status >/dev/null || {
-    echo "FAIL: daemon did not start"
-    tail -20 "$work/daemon.log"
-    exit 1
+start_daemon() {
+    "$BIN" daemon --foreground --cgroup-root "$cg" >>"$work/daemon.log" 2>&1 &
+    daemon=$!
+    for _ in $(seq 100); do
+        P status >/dev/null && break
+        sleep 0.1
+    done
+    P status >/dev/null || {
+        echo "FAIL: daemon did not start"
+        tail -20 "$work/daemon.log"
+        exit 1
+    }
 }
+start_daemon
 
 has() { case $1 in *"$2"*) return 0 ;; *)
     echo "    got: $1"
@@ -117,6 +121,42 @@ check "the peck is reported as out of memory" has "$r" "This peck reached its me
 check "the daemon survived" eval 'P status >/dev/null'
 r=$(P read a keep.txt)
 check "the workspace file is kept" has "$r" keep
+
+# A daemon killed and restarted with a lower host.memory while a peck runs:
+# the peck goes on, nothing new starts, and the lower limit waits until it fits.
+r=$(P peck open restart)
+check "open a peck" has "$r" '"id":"restart"'
+r=$(P proc start peck-restart hold -- sh -c 'x=$(head -c 60000000 /dev/zero | tr "\0" a); sleep 600')
+check "a program in it holds about 57 MiB" has "$r" running
+used() { cat "$cg/i-peck-restart/memory.current"; }
+for _ in $(seq 100); do [ "$(used)" -gt $((55 << 20)) ] && break; sleep 0.2; done
+sleep 1
+held=$(cat "$cg"/i-peck-restart/p-hold/cgroup.procs)
+check "it holds more than the new host.memory ($(used))" test "$(used)" -gt $((48 << 20))
+kill -9 "$daemon"
+wait "$daemon" 2>/dev/null
+sed -i -e 's/^memory = "1GiB"/memory = "48MiB"/' -e 's/^memory_default = .*/memory_default = "32MiB"/' \
+    -e 's/^memory_max = .*/memory_max = "40MiB"/' "$PELICAN_CONFIG_DIR/pelican.toml"
+start_daemon
+check "the peck's processes are the ones that ran before" test "$(cat "$cg"/i-peck-restart/p-hold/cgroup.procs 2>/dev/null)" = "$held"
+check "none was OOM-killed" test "$(awk '$1=="oom_kill"{print $2}' "$cg/i-peck-restart/memory.events")" = 0
+check "the parent's limit is not lowered under it" test "$(cat "$cg/memory.max")" = $((1 << 30))
+r=$(grep 'capacity:' "$work/daemon.log")
+check "the daemon says which setting is too low" has "$r" "host.memory"
+check "and by how much" has "$r" "MiB more than"
+r=$(P status)
+check "status says so too" has "$r" "nothing new starts until this fits"
+check "an empty peck can still be made" eval 'P spawn c >/dev/null'
+r=$(P proc start c one -- sleep 600)
+check "nothing new starts" has "$r" "host.memory"
+check "stop the peck" eval 'P proc kill peck-restart hold >/dev/null'
+ok=
+for _ in $(seq 50); do
+    r=$(P proc start c one -- sleep 600) && { ok=1; break; }
+    sleep 0.2
+done
+check "then a new process starts" test -n "$ok" || echo "    got: $r"
+check "and the new host.memory is in force" test "$(cat "$cg/memory.max")" = $((48 << 20))
 
 if [ "$fails" != 0 ]; then
     echo "--- daemon log"
