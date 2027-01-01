@@ -12,7 +12,8 @@
 # sibling and signed-out requests are refused; one browser can use any number
 # of links, and a spent one goes on if it is signed in; the dev server's own
 # cookies and Authorization work and never touch the session's; a WebSocket
-# echoes; a reply streams; `rm` ends access. Without a domain: the localhost link works over
+# echoes; a reply streams; signed-in requests are answered beside a flood;
+# `rm` ends access. Without a domain: the localhost link works over
 # loopback. The laptop side runs `pelican client` against a recording fake ssh.
 #
 # Login links and cookies stay in the Python client's memory: nothing here
@@ -168,7 +169,7 @@ for p in sys.argv[2:]:
 
 # ---------------------------------------------------------------- the browser
 cat >"$work/browser.py" <<'PY'
-import os, re, socket, subprocess, sys, time
+import collections, os, re, socket, subprocess, sys, threading, time
 mode, pelican, repo, ida, logf, work, domain, sock = sys.argv[1:9]
 secrets, replies = [], []
 
@@ -307,6 +308,44 @@ def echo(s, text):
         got += more
     return got == bytes([0x81, len(text)]) + text
 
+def flood(site):
+    """Signed-in requests beside strangers who leave their answers unread and
+    open: more at once than the daemon's table holds."""
+    stop, sent = threading.Event(), [0]
+    ask = ("GET / HTTP/1.1\r\nHost: nobody.preview.%s\r\n\r\n" % domain).encode()
+    def strangers():
+        held, start, tried = collections.deque(), time.monotonic(), 0
+        while not stop.is_set():
+            # 600 a second, in the bursts a busy machine makes of them.
+            while tried < (time.monotonic() - start) * 600:
+                tried += 1
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(1)
+                try:
+                    s.connect(sock)
+                    s.sendall(ask)
+                    sent[0] += 1
+                except OSError:
+                    pass
+                held.append(s)
+                if len(held) > 900: held.popleft().close()
+            time.sleep(0.005)
+        for s in held: s.close()
+    t = threading.Thread(target=strangers)
+    t.start()
+    time.sleep(1.5)
+    lost = 0
+    for _ in range(80):
+        try:
+            lost += site.send("GET", "/head", site.same())[0] != 200
+        except OSError:
+            lost += 1
+        time.sleep(0.025)
+    stop.set()
+    t.join()
+    check("every signed-in request is answered under a flood of strangers (%d of 80 lost, %d strangers)" % (lost, sent[0]),
+          lost == 0 and sent[0] > 600)
+
 def public():
     a = Site(link("preview"))
     check("the link is https on the peck's own name under the domain",
@@ -331,6 +370,7 @@ def public():
 
     app_login(a, "peck A")
     many_links(a, "peck A", "preview")
+    flood(a)
 
     r = run("preview", "4444")
     check("a port nothing listens on fails plainly", r.returncode == 1 and not r.stdout and "4444" in r.stderr)
