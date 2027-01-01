@@ -824,6 +824,9 @@ inst_pids() { find "$cg" -path "*i-$inst*" -name cgroup.procs -exec cat {} + 2>/
 no_inst_pids() { [[ -z "$(inst_pids)" ]]; }
 cmdline_of() { tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null; }
 now_ms() { date +%s%3N; }
+# The daemon has recorded the freeze (its next tick after the kernel's).
+recorded() { frozen && [[ -e "$PELICAN_DATA_DIR/instances/$inst/claude.idle" ]]; }
+wake_peck() { P peck open "$id" >/dev/null 2>&1; }
 figures() { # label
   local g; g="$(dirname "$(leaf)")"
   diag "idle figures ($1): instance anon=$(awk '$1=="anon"{print $2}' "$g/memory.stat" 2>/dev/null) bytes, pids=$(inst_pids | wc -l)"
@@ -887,11 +890,13 @@ check "idle: that client detaches" driver_done idleD 60
 # A daemon that stops, or dies, under a frozen Claude: it stays gone, and the
 # next live neither hangs in a frozen leaf nor loses the conversation.
 for how in TERM KILL; do
-  check "idle ($how): frozen before the daemon goes" poll 20 frozen
+  check "idle ($how): frozen before the daemon goes" poll 20 recorded
   kill "-$how" "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
   check "idle ($how): the daemon is up again" start_daemon || diag "$(tail -20 "$logf" | redact)"
   sleep 4
   check "idle ($how): an idle Claude does not come back by itself" no_claude || diag "$(grep -a 'peck live' "$logf" | tail -5 | redact)"
+  # As `pelican run` does: a clean stop put the peck to sleep.
+  check "idle ($how): peck open wakes the peck" wake_peck
   driver_start "idle$how" 24 80 "$(plan_next "pecks-idle-$how-$$")"
   check "idle ($how): the next live is ready and answers" driver_step_ok "idle$how" 1 150 || driver_diag "idle$how"
   check "idle ($how): with --continue" bash -c '[[ "$1 " == *" --continue "* ]]' _ "$(cmdline_of "$(claude_pid "$inst")")"

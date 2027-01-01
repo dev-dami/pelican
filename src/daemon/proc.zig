@@ -986,6 +986,8 @@ pub fn pumpEntry(m: *Modules, e: *Entry) void {
     e.inq_off = 0;
     // Its tree goes with it (a service's stray children never outlive it).
     if (e.cg_fd >= 0) cgroup.killGroupFd(e.cg_fd) catch {};
+    // No idle freeze stays on the emptied leaf.
+    if (e.live != null and e.cg_fd >= 0) cgroup.thawStart(.{ .path = "", .fd = e.cg_fd }) catch {};
     if (e.live) |l| l.finalize(m);
     const failed = e.signal != null or (e.exit_code orelse 1) != 0;
     if (!e.stopped and !e.adopted and (e.restart == .always or (e.restart == .on_failure and failed)))
