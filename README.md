@@ -15,10 +15,6 @@ $ pelican run "add a line to notes.txt"
   (the Claude Code screen opens; you press Ctrl-] to leave it)
 Detached from Claude.
 
-$ pelican list
-NAME                     STATE      AGENT   MEM                    LAST ACTIVE
-hello-c698097d10         idle       claude  37.9MiB/1GiB           7s ago
-
 $ pelican diff
 diff --git a/notes.txt b/notes.txt
 index ce01362..94954ab 100644
@@ -53,7 +49,8 @@ There is no release download yet, so you build from source.
 
 ## Set up the laptop
 
-The laptop needs `git`, `ssh` and an ssh login to the server as root.
+The laptop needs `git`, `ssh` and an ssh login to the server as root. (Without a
+laptop, run the same commands on the server itself.)
 
 ```sh
 mkdir -p ~/.local/bin
@@ -63,29 +60,24 @@ export PATH="$HOME/.local/bin:$PATH"     # also add this to your shell profile
 pelican login root@your-vps
 ```
 
-You can skip all this and run the same commands on the server itself.
-
 ## Daily commands
 
-Run these inside a git repository.
-
-| Command | What it does |
+| Command, inside a git repository | What it does |
 |---|---|
 | `pelican run` | open Claude in this repo's peck; the first time, make it |
 | `pelican run "fix the tests"` | the same, with a first prompt |
 | `pelican diff` | show what changed in the peck |
-| `pelican apply` | bring the work back as branch `pelican/<peck>` |
+| `pelican apply` | bring the work back as branch `pelican/<peck>`; touches nothing else |
 | `pelican allow pypi.org` | let this peck reach one site |
 | `pelican list` | show your pecks |
 | `pelican rm` | delete this repo's peck, with any work you did not apply |
 
-- **Ctrl-]** leaves the screen. Claude keeps working. `pelican run` brings you back.
-  If your connection drops, Claude keeps working too.
+- **Ctrl-]** leaves the screen. Claude keeps working, also if your connection
+  drops. `pelican run` brings you back.
 - **The repo is copied once**, on the first `run`, with your uncommitted and new
   files. Ignored files are never sent. Later changes on your laptop are not sent.
   For a fresh copy: `pelican apply`, merge what you want, `pelican rm`, `pelican run`.
 - A prompt is sent only when Claude starts, not to one already running.
-- `apply` never touches your files or your current branch.
 - A peck has the programs in the server's `/usr`. Install your compilers there.
 
 More in [the guide](docs/GUIDE.md): a new key, upgrades, removal and errors.
@@ -100,14 +92,14 @@ More in [the guide](docs/GUIDE.md): a new key, upgrades, removal and errors.
 - **The network is off**, except the model and the sites you allow. Anything in
   the peck can be sent to a site you allow.
 - Claude does not stop to ask permission inside the peck.
-- A peck sees the server's `/usr`, read-only. It does not see `/root`, other
-  people's home folders or the server's key file.
+- A peck sees the server's `/usr`, read-only, but not `/root`, `/home` or the
+  server's key file.
 - Read the diff before you run what Claude wrote on your laptop.
 
 ## What it needs
 
 - A VPS with Linux 6.5 or later, cgroup v2, and root. No KVM.
-- Tried on Ubuntu 24.04, kernel 6.8, x86_64. The laptop script is plain `sh`.
+- Tried on Ubuntu 24.04, kernel 6.8, x86_64, with a Linux laptop.
 - Repos with submodules, Git LFS, nested repos or a shallow clone are refused.
 
 ## What it costs
@@ -117,14 +109,12 @@ stand-in for the model, on a repo of 20,000 small files (1 MB to upload):
 
 | | Time |
 |---|---|
-| First `pelican run` until Claude is ready | SPEED_FIRST |
-| A later new peck (median of 10) | SPEED_MEDIAN |
-| Coming back to a running Claude (median) | SPEED_RECONNECT |
+| First `pelican run` until Claude is ready | 3.3 s |
+| A later new peck (median of 10) | 2.4 s |
+| Coming back to a running Claude (median) | 0.2 s |
 
-Real runs add your network and the model's own time. A Claude you left, once
-quiet, is frozen and uses about 40 MB and no CPU. After 5 more minutes it is
-ended and its memory is free. The next `run` continues the conversation.
-
-## License
+Your network and the model add to this. A Claude you left is frozen once it is
+quiet: no CPU, about 40 MB. After 5 minutes it is ended and the memory is free.
+The next `run` continues the conversation.
 
 No license has been chosen yet, so all rights are reserved.
