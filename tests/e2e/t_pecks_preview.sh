@@ -5,7 +5,8 @@
 #   PELICAN=/path/to/pelican bash tests/e2e/t_pecks_preview.sh      # as root
 #
 # With a preview domain: setup refuses a bad one and prints the web server
-# blocks; the links log a browser in (raw HTTP with an explicit Host, Origin and
+# blocks; the daemon makes its Unix socket at startup and another user cannot
+# take its name; the links log a browser in (raw HTTP with an explicit Host, Origin and
 # Fetch Metadata, standing in for the TLS edge); each peck serves its own page;
 # the port is chosen or named; the dev server sees only localhost; replayed,
 # sibling and signed-out requests are refused; a WebSocket echoes; a reply
@@ -39,6 +40,8 @@ export TMPDIR="$work/tmp"
 mkdir -p "$HOME" "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR" "$TMPDIR"
 chmod 700 "$HOME" "$PELICAN_RUN_DIR"
 logf="$work/daemon.log"; : >"$logf"
+# As root the run dir is open to other users, so the preview socket is in it.
+sock="$PELICAN_RUN_DIR/preview.sock"
 cg="/sys/fs/cgroup/pelican-test-preview-$$"; cg_ours=0
 daemon_pid=""
 
@@ -100,9 +103,10 @@ check "and takes no key first" test ! -e "$PELICAN_CONFIG_DIR/claude.key"
 PELICAN_PREVIEW_DOMAIN="$DOMAIN" "$PELICAN" setup --key-file "$work/key.in" >"$work/setup.out" 2>"$work/setup.err"; rc=$?
 check "setup with a preview domain exits 0" test "$rc" -eq 0 || diag "$(cat "$work/setup.err")"
 for want in "Environment=PELICAN_PREVIEW_DOMAIN=$DOMAIN" "*.preview.$DOMAIN {" \
-  'tls /path/to/fullchain.pem /path/to/privkey.pem' 'reverse_proxy 127.0.0.1:18787' 'flush_interval -1' \
+  'tls /path/to/fullchain.pem /path/to/privkey.pem' "reverse_proxy unix/$sock {" 'flush_interval -1' \
   'map $http_upgrade $pelican_connection {' "server_name *.preview.$DOMAIN;" 'listen 443 ssl;' \
-  'proxy_pass http://127.0.0.1:18787;' 'proxy_set_header Host $http_host;' 'proxy_buffering off;' 'access_log off;'; do
+  "proxy_pass http://unix:$sock;" 'proxy_set_header Host $http_host;' 'proxy_buffering off;' 'access_log off;' \
+  'Use a separate domain that hosts nothing else' 'not a subdomain of your site'; do
   check "setup prints: $want" grep -qF -- "$want" "$work/setup.err"
 done
 check "setup prints the blocks on stderr, not stdout" test ! -s "$work/setup.out"
@@ -155,7 +159,7 @@ for p in sys.argv[2:]:
 # ---------------------------------------------------------------- the browser
 cat >"$work/browser.py" <<'PY'
 import os, re, socket, subprocess, sys, time
-mode, pelican, repo, ida, logf, work, domain = sys.argv[1:8]
+mode, pelican, repo, ida, logf, work, domain, sock = sys.argv[1:9]
 secrets, replies = [], []
 
 def check(what, cond):
@@ -175,7 +179,8 @@ def link(*args):
     scheme, host, port, token = m.groups()
     secrets.append(token)
     if scheme == "https":
-        return scheme, host, 18787, token
+        # No port: the edge speaks to the daemon's Unix socket.
+        return scheme, host, None, token
     return scheme, host + ":" + port, int(port), token
 
 class Site:
@@ -185,7 +190,12 @@ class Site:
         self.cookie = ""
 
     def open(self, method, path, headers, body=b""):
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=20)
+        if self.port is None:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(20)
+            s.connect(sock)
+        else:
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=20)
         head = "%s %s HTTP/1.1\r\nHost: %s\r\n" % (method, path, self.host)
         head += "".join("%s: %s\r\n" % h for h in headers)
         s.sendall(head.encode() + b"\r\n" + body)
@@ -272,7 +282,7 @@ def public():
     check("a request with no cookie is refused", a.typed("/", cookie="")[0] == 401)
     check("a sibling's page is refused", a.send("GET", "/", a.same(origin=b.origin))[0] == 403)
     check("one peck's cookie does not open another", b.typed("/", cookie=a.cookie)[0] == 401)
-    stray = Site(("https", "nobody.preview." + domain, 18787, ""))
+    stray = Site(("https", "nobody.preview." + domain, None, ""))
     check("a name with no preview is refused", stray.typed("/", cookie=a.cookie)[0] == 404)
 
     r = run("preview", "4444")
@@ -355,7 +365,7 @@ PY
 
 browse() { # public|local
   local out line
-  out="$(timeout 200 python3 "$work/browser.py" "$1" "$PELICAN" "$work/repo" "$id" "$logf" "$work" "$DOMAIN" 2>&1)"; rc=$?
+  out="$(timeout 200 python3 "$work/browser.py" "$1" "$PELICAN" "$work/repo" "$id" "$logf" "$work" "$DOMAIN" "$sock" 2>&1)"; rc=$?
   while IFS= read -r line; do
     case $line in
       'ok '*) ok "${line#ok }" ;;
@@ -385,14 +395,74 @@ open_peck() { # id name ports...
 git init -q "$work/repo"
 git -C "$work/repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m start
 
-if (exec 3<>/dev/tcp/127.0.0.1/18787) 2>/dev/null; then
-  notrun "the preview-domain journey: something already listens on 127.0.0.1:18787"
-  domain_ok=0
-else
-  domain_ok=1
-fi
-
 check "the daemon starts with a preview domain" start_daemon "$DOMAIN" || { diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; }
+
+# The socket is there from the start, before any preview; no TCP port is.
+check "the preview socket is made when the daemon starts" test -S "$sock"
+check "anyone may connect to it, and only root may write its directory" \
+  bash -c '[[ "$(stat -c "%a %u" "$1")" == "666 0" && "$(stat -c "%a %u" "$2")" == "755 0" ]]' _ "$sock" "$PELICAN_RUN_DIR" ||
+  diag "$(stat -c '%a %u %n' "$sock" "$PELICAN_RUN_DIR" 2>&1)"
+check "and the daemon listens on no TCP port" python3 - "$daemon_pid" <<'PY'
+import os, sys
+fds = "/proc/%s/fd" % sys.argv[1]
+held = set()
+for f in os.listdir(fds):
+    try: t = os.readlink(os.path.join(fds, f))
+    except OSError: continue
+    if t.startswith("socket:["): held.add(t[8:-1])
+listening = set()
+for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try: rows = open(table).read().splitlines()[1:]
+    except OSError: continue
+    listening |= {r.split()[9] for r in rows if r.split()[3] == "0A"}
+sys.exit(1 if held & listening else 0)
+PY
+
+# Another user can connect, but cannot take the name.
+cat >"$work/other.py" <<'PY'
+import os, socket, sys
+path = sys.argv[1]
+def say(what, cond): print(("ok " if cond else "notok ") + what)
+def ask():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(20)
+    s.connect(path)
+    s.sendall(b"GET / HTTP/1.1\r\nHost: nobody.preview.%s\r\n\r\n" % sys.argv[2].encode())
+    return s.recv(100)
+def denied(f):
+    try: f()
+    except PermissionError: return True
+    except OSError: return False
+    return False
+def bind():
+    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).bind(path)
+def bind_beside():
+    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).bind(path + ".mine")
+was = os.lstat(path).st_ino
+say("another user reaches the socket over HTTP", os.getuid() != 0 and ask().startswith(b"HTTP/1.1 404 "))
+say("another user cannot remove the socket", denied(lambda: os.unlink(path)))
+say("another user cannot rename it away", denied(lambda: os.rename(path, path + ".old")))
+say("another user cannot make a file or socket beside it", denied(bind_beside))
+try:
+    bind()
+    say("another user cannot bind its name", False)
+except OSError:
+    say("another user cannot bind its name", True)
+say("and the daemon's socket is still the one there", os.lstat(path).st_ino == was and ask().startswith(b"HTTP/1.1 404 "))
+PY
+if command -v setpriv >/dev/null; then
+  out="$(cd / && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups python3 -I "$work/other.py" "$sock" "$DOMAIN" 2>&1)"; rc=$?
+  while IFS= read -r line; do
+    case $line in
+      'ok '*) ok "${line#ok }" ;;
+      'notok '*) notok "${line#notok }" ;;
+      *) diag "$line" ;;
+    esac
+  done <<<"$out"
+  check "the other user's run finished" test "$rc" -eq 0 || diag "$out"
+else
+  notrun "another user against the socket: no setpriv"
+fi
 out="$(cd "$work/repo" && "$PELICAN" preview 2>&1)"; rc=$?
 check "preview before there is a peck says to run \`pelican run\`" bash -c '[[ $1 -eq 1 && $2 == *"pelican run"* ]]' _ "$rc" "$out" || diag "$out"
 root="$(cd "$work/repo" && pwd -P)"
@@ -406,17 +476,18 @@ for bad in 0 65536 +80 -1 80a ''; do
   check "peck preview refuses port '$bad' with exit 64" bash -c '[[ $1 -eq 64 && ! -s $2 ]]' _ "$rc" "$work/bad.out"
 done
 
-if [[ $domain_ok -eq 1 ]]; then
-  open_peck "$id" A 5173 9123
-  open_peck sib B 5173
-  browse public
-  "$PELICAN" peck rm sib >/dev/null 2>&1
-fi
+open_peck "$id" A 5173 9123
+open_peck sib B 5173
+browse public
+"$PELICAN" peck rm sib >/dev/null 2>&1
 "$PELICAN" peck rm "$id" >/dev/null 2>&1
 
 # ---------------------------------------------------------------- without one
 check "the daemon stops cleanly" stop_daemon
+check "and takes the preview socket with it" test ! -e "$sock"
 check "the daemon starts without a preview domain" start_daemon || diag "$(tail -20 "$logf")"
+check "without a domain there is no preview socket" test ! -e "$sock"
+
 open_peck "$id" A 5173
 browse local
 "$PELICAN" peck rm "$id" >/dev/null 2>&1
