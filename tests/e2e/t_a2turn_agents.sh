@@ -237,7 +237,9 @@ leg claude c1
 leg codex x1
 
 # --- claude: busy, timeout --------------------------------------------------
+# always=1: an old session streams the full slow reply again, not a 1 s one.
 mockset "/__set?secs=4"
+mockset "/__set?always=1"
 P turn c1 "slow-$$" >/dev/null 2>&1 &
 bg=$!
 sleep 1.5
@@ -246,6 +248,7 @@ out="$(P turn c1 "concurrent-$$" 2>&1)"; rc=$?
 refused_busy() { [[ $1 -ne 0 ]] && grep -q 'a turn is already running' <<<"$2"; }
 check "a second concurrent turn on the same instance is refused while the first runs" refused_busy $rc "$out" || diag "$out"
 wait $bg
+mockset "/__set?always=0"
 mockset "/__set?secs=1"
 # A fresh session: the mock only asks for a tool when the history has no tool result yet.
 P spawn c2 --agent claude >/dev/null 2>&1
