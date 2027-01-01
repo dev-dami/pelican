@@ -858,6 +858,7 @@ pub fn peckRefusal(m: *Modules, name: []const u8) ?[]const u8 {
 }
 
 pub const unread_record = "the saved network of this instance cannot be read, so nothing was started in it; try again";
+pub const unread_peck = "this instance's peck marker cannot be read, so nothing was started in it; try again";
 pub const peck_open_network = "this server gives its sandboxes a network, and a peck must have none: set the default network to \"deny\" (security.network, or [instance.network] mode) and restart pelican";
 pub const peck_host_network = "this peck shares the server's network; restart pelican, then run `pelican rm` and `pelican run`";
 pub const peck_old_network = "this peck still has the network of an older config; restart pelican and try again";
@@ -1486,6 +1487,42 @@ test "a launch takes its network from one read, and a record that cannot be read
     // A rolled-back spawn leaves no read behind for the next one of its name.
     try testing.expect(m.backend().spawn(a, .{ .name = "run", .argv = &.{"/bin/true"} }) == .fail);
     try testing.expect(!m.net.names.contains("run"));
+}
+
+// `hasMarker` answers false when the lookup itself fails, so one failed
+// lookup must not read as "not a peck": that would launch a peck without its
+// peck checks.
+test "pecks: a marker that cannot be looked for refuses the launch" {
+    const modules = @import("modules.zig");
+    const turn = @import("turn.zig");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+
+    for ([_][]const u8{ "peck-x", "plain" }) |n| {
+        try testing.expect(m.backend().spawn(a, .{ .name = n }) == .ok);
+        // Each record reads once here, and stays cached: below, only the
+        // marker is looked for.
+        try testing.expect(!std.mem.eql(u8, netName(m, n), unusable_network));
+    }
+    try testing.expect(turn.writeMarker(m, "peck-x", peck_file, "", true));
+    m.cfg.security.network = .deny;
+    m.rung = .full;
+    try m.peckGate("peck-x");
+
+    // The marker's parent is made unusable: a plain file sits where the
+    // instance's directory was, so lstat of `instances/<n>/peck` is ENOTDIR.
+    for ([_][]const u8{ "peck-x", "plain" }) |n| {
+        const dir = try std.fs.path.join(a, &.{ m.paths.data_dir, "instances", n });
+        try std.Io.Dir.cwd().deleteTree(testing.io, dir);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = dir, .data = "" });
+        try testing.expectError(error.PeckRefused, m.peckGate(n));
+        try testing.expectEqualStrings(unread_peck, m.launchDiag());
+    }
+    // An instance that is not there stays what it was: not a peck.
+    try testing.expect(peckRefusal(m, "nobody") == null);
 }
 
 test "pecks live: allow takes one DNS domain, lowercased" {
