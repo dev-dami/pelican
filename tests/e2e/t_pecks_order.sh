@@ -93,6 +93,7 @@ start_daemon() {
   for _ in $(seq 200); do P status >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
+bounce() { stop "$daemon_pid"; start_daemon || { notok "daemon restart"; diag "$(tail -20 "$logf")"; }; }
 start_daemon || { notok "daemon starts"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; }
 [[ "$(P status | sed -n 's/^rung: *//p' | head -1)" == full* ]] || skip "this host is not full rung"
 
@@ -146,17 +147,17 @@ probe() { # prints "<http status> <key the model saw>"
 new_key() { printf '%s\n' "$1" >"$PELICAN_CONFIG_DIR/claude.key.new"; chmod 600 "$PELICAN_CONFIG_DIR/claude.key.new"; mv "$PELICAN_CONFIG_DIR/claude.key.new" "$PELICAN_CONFIG_DIR/claude.key"; }
 old_key="sk-ant-fake-pecksorder-$$"
 got="$(probe)"; [[ $got == "200 $old_key" ]] && ok "Claude's gateway uses the key" || notok "before a new key: $got"
-new_key "sk-ant-fake-second-$$"; P config reload >/dev/null 2>&1
+new_key "sk-ant-fake-second-$$"; bounce
 got="$(probe)"; [[ $got == "200 sk-ant-fake-second-$$" ]] && ok "a new key and a reload: the live gateway uses it" || notok "after a new key and reload: $got"
 new_key "sk-ant-fake-third-$$"
 for _ in $(seq 15); do sleep 1; got="$(probe)"; [[ $got == "200 sk-ant-fake-third-$$" ]] && break; done
 [[ $got == "200 sk-ant-fake-third-$$" ]] && ok "a new key file with no reload is used within seconds" || notok "after a new key, no reload: $got"
-[[ -n $pid0 && "$(claude_pid)" == "$pid0" ]] && ok "the same Claude stayed open through both" || notok "Claude pid '$pid0' then '$(claude_pid)'"
-printf '\n[providers.anthropic]\ngrant = ["instance:0000000000000000"]\n' >>"$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >"$work/ref.out" 2>&1 || diag "$(cat "$work/ref.out")"
+[[ -n $pid0 && "$(claude_pid)" == "$pid0" ]] && ok "the same Claude stayed open through it" || notok "Claude pid '$pid0' then '$(claude_pid)'"
+printf '\n[providers.anthropic]\ngrant = ["instance:0000000000000000"]\n' >>"$PELICAN_CONFIG_DIR/pelican.toml"; bounce
 sleep 1
 [[ -n $pid0 ]] && ! kill -0 "$pid0" 2>/dev/null && ok "a revoked grant ends the live Claude" || notok "Claude (pid $pid0) still runs after the grant was revoked"
 grep -q "claude ended: provider 'anthropic' is not granted" "$logf" && ok "and the log says why" || { notok "no reason in the log"; diag "$(grep -a 'peck live' "$logf" | tail -5)"; }
-cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; new_key "$old_key"; P config reload >/dev/null 2>&1
+cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; new_key "$old_key"; bounce
 run_ok "Claude starts again once granted"
 
 out="$(P hibernate "$inst" 2>&1)" && ok "hibernate" || { notok "hibernate"; diag "$out"; }
@@ -192,7 +193,7 @@ refused() { # label, then pelican arguments
   else notok "$label (got $rc)"; diag "$(cat "$work/ref.out")"; fi
 }
 for mode in allow host; do
-  P config set security.network "$mode" >/dev/null 2>&1; P config reload >/dev/null 2>&1
+  P config set security.network "$mode" >/dev/null 2>&1; bounce
   refused "network $mode: peck live" peck live "$id"
   refused "network $mode: peck open" peck open "$id"
   refused "network $mode: peck allow" peck allow "$id" more.invalid
@@ -200,16 +201,16 @@ for mode in allow host; do
   refused "network $mode: proc start" proc start "$inst" web -- sleep 5
   # `turn` names the instance "instance", `exec` names it "name".
   refused "network $mode: turn" turn "$inst" hi
-  cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
+  cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; bounce
 done
 run_ok "with the network locked again"
 locked "with the network locked again"
 
 # A peck program is refused at spawn, so no peck ever gets an open proxy.
-P config set security.network allow >/dev/null 2>&1; P config reload >/dev/null 2>&1
+P config set security.network allow >/dev/null 2>&1; bounce
 refused "a peck program on an open network" spawn peck-stale --image host --agent claude -- sleep 600
 [[ "$(P peck list --json)" != *stale* ]] && ok "and no peck was left behind" || notok "peck-stale was left behind"
-cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
+cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; bounce
 
 # A service that outlives the daemon, then a daemon that comes back with an
 # open network: it is stopped, never given the ordinary proxy.
@@ -228,9 +229,9 @@ run_ok "the stopped peck, on a locked network again"
 P spawn peck-bare --image host --agent claude >"$work/ref.out" 2>&1 || diag "$(cat "$work/ref.out")"
 P session close peck-bare default >"$work/ref.out" 2>&1 && ok "close the peck's session" || { notok "session close"; diag "$(cat "$work/ref.out")"; }
 [[ "$(P peck list --json)" == *'"bare"'* ]] && ok "it is still listed as a peck" || notok "it stopped being a peck"
-P config set security.network allow >/dev/null 2>&1; P config reload >/dev/null 2>&1
+P config set security.network allow >/dev/null 2>&1; bounce
 refused "a peck with no session: exec" exec peck-bare -- true
-cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
+cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; bounce
 P destroy peck-bare >/dev/null 2>&1
 
 echo "1..$n"

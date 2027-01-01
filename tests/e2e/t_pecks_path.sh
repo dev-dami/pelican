@@ -838,6 +838,8 @@ restart_daemon() {
   for _ in $(seq 150); do "$PELICAN" status >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
+# A config change is read at start only.
+bounce_daemon() { kill -TERM "$daemon_pid"; wait "$daemon_pid" 2>/dev/null; restart_daemon || diag "the daemon did not come back"; }
 # The laptop's record of peck $id: base, trees or pending.
 rec() { echo "$(state_of)/pecks/local-$id.$1"; }
 recorded() { cat "$(rec "$1")" 2>/dev/null || echo none; }
@@ -1057,7 +1059,7 @@ guards() {
       # shellcheck disable=SC2086
       out="$("$PELICAN" config set $set 2>&1)" || diag "$out"
     fi
-    out="$("$PELICAN" config reload 2>&1)" || diag "$out"
+    bounce_daemon
     refused "$set, new peck" open netcheck
     # The peck is made and then left: nothing ran in it, and `open` never
     # removes one, because another run may have filled it by then.
@@ -1066,13 +1068,13 @@ guards() {
     refused "$set, that peck again" open netcheck
     refused "$set, existing peck" open "$id"
     refused "$set, existing peck" get "$id"
-    cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
+    cp "$work/cfg.net" "$cfg"; bounce_daemon
     out="$(opened netcheck)"
     [[ $out == *'"new":true,'* ]] && ok "$set: the same peck opens once the setting is fixed" || { notok "$set: open after the fix"; diag "$out"; }
     "$PELICAN" peck rm netcheck >/dev/null 2>&1
   done
   # The same with the daemon restarted, as the refusal asks.
-  "$PELICAN" config set security.network host >/dev/null 2>&1; "$PELICAN" config reload >/dev/null 2>&1
+  "$PELICAN" config set security.network host >/dev/null 2>&1; bounce_daemon
   timeout 60 "$PELICAN" peck open netboot </dev/null >/dev/null 2>"$work/ref.err"; rc=$?
   [[ $rc -eq 1 && "$(cat "$work/ref.err")" == *'set the default network to "deny"'*"restart pelican"* ]] \
     && ok "the refusal tells the user what to change and to restart" || { notok "the network refusal (got $rc)"; diag "$(cat "$work/ref.err")"; }
@@ -1084,11 +1086,11 @@ guards() {
   "$PELICAN" peck rm netboot >/dev/null 2>&1
   # A peck program is refused at spawn on a shared network, so no peck is
   # ever left holding the host's.
-  "$PELICAN" config set security.network host >/dev/null 2>&1; "$PELICAN" config reload >/dev/null 2>&1
+  "$PELICAN" config set security.network host >/dev/null 2>&1; bounce_daemon
   timeout 60 "$PELICAN" spawn peck-hosted --image host --agent claude -- sleep 600 >"$work/spawn.out" 2>&1; rc=$?
   [[ $rc -ne 0 ]] && grep -q 'a peck must have none' "$work/spawn.out" && ok "a peck program on the host network is refused" || { notok "host network spawn (got $rc)"; diag "$(cat "$work/spawn.out")"; }
   [[ "$("$PELICAN" peck list --json)" != *hosted* ]] && ok "and no peck was left behind" || { notok "peck-hosted was left behind"; "$PELICAN" destroy peck-hosted >/dev/null 2>&1; }
-  cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
+  cp "$work/cfg.net" "$cfg"; bounce_daemon
   run_ok "run works again with the network off"
   C rm >/dev/null 2>&1
   cd "$work" || exit 1

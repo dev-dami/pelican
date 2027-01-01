@@ -293,10 +293,9 @@ fi
 if [[ $fired -eq 1 ]]; then ok "j1.completed awaited, then j2 wrote fired"
 else notok "j1.completed awaited, then j2 wrote fired"; diag "$(cat "$work/j1.out")"; diag "$(P list 2>&1)"; fi
 
-# --- g. checkpoint / hibernate / resume keeps the workspace ----------------------
+# --- g. hibernate / resume keeps the workspace ----------------------
 g_ok=1 g_why=""
 printf 'keep\n' | P write w1 note.txt >/dev/null 2>&1 || { g_ok=0; g_why+=" write"; }
-P checkpoint w1 >/dev/null 2>&1 || { g_ok=0; g_why+=" checkpoint"; }
 P hibernate w1 >/dev/null 2>&1 || { g_ok=0; g_why+=" hibernate"; }
 P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(evicted|hibernated)' || { g_ok=0; g_why+=" list-state"; }
 P resume w1 >/dev/null 2>&1 || { g_ok=0; g_why+=" resume"; }
@@ -375,6 +374,8 @@ start_daemon() {
     sleep 0.1
   done
 }
+# A config change is read at start only.
+bounce() { kill -TERM "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null; start_daemon; [[ $up -eq 1 ]]; }
 k_ok=1 k_why=""
 mark_running "$mark" || { k_ok=0; k_why+=" w1-not-running-before"; }
 kill -KILL "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
@@ -461,7 +462,7 @@ cat >>"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
 [hibernation]
 idle_timeout = "3s"
 EOF
-P config reload >/dev/null 2>&1 || { m_ok=0; m_why+=" reload"; }
+bounce || { m_ok=0; m_why+=" restart"; }
 m_t0=$SECONDS
 P spawn busy1 --image minimal -- /bin/sh -c "while :; do :; done; : $mark" >/dev/null 2>&1 || { m_ok=0; m_why+=" spawn-busy"; }
 P spawn nap1 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" >/dev/null 2>&1 || { m_ok=0; m_why+=" spawn-nap"; }
@@ -488,7 +489,7 @@ else notok "idle_timeout 3s: busy loop survives 10 s, sleeping instance hibernat
 # Back to the default idle timeout (step m's 3 s would evict w1 and fb1).
 sed -i '/^\[hibernation\]/,$d' "$PELICAN_CONFIG_DIR/pelican.toml"
 n_ok=1 n_why=""
-P config reload >/dev/null 2>&1 || { n_ok=0; n_why+=" reload"; }
+bounce || { n_ok=0; n_why+=" restart"; }
 P resume w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" resume-before"; }
 P exec w1 -- /bin/sh -c "sleep 120; : ${mark}-orph" >/dev/null 2>&1 &
 n_cli=$!
@@ -501,28 +502,6 @@ wait "$n_cli" 2>/dev/null
 P resume w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" resume"; }
 if [[ $n_ok -eq 1 ]]; then ok "exec in w1 is stopped with w1 on hibernate (no orphan)"
 else notok "exec in w1 is stopped with w1 on hibernate;$n_why"; diag "$(tail -n 6 "$logf")"; fi
-
-# --- q. a big invalid config is refused by reload; daemon and w1 live on ---------
-# Regression (B1): the refusal text was read from the freed parse arena, so a
-# reload of an invalid file of ~7 KB or more crashed the daemon and evicted
-# every instance. ~9 KB of comments, then a bad value on a known line (unknown
-# keys are warnings, not errors, so a bad value is what makes it invalid).
-q_ok=1 q_why=""
-cp "$PELICAN_CONFIG_DIR/pelican.toml" "$work/pelican.toml.good"
-{ for _ in $(seq 280); do echo "# padding padding padding padding"; done; printf '[host]\nmemory = "lots"\n'; } >"$PELICAN_CONFIG_DIR/pelican.toml"
-q_size=$(stat -c %s "$PELICAN_CONFIG_DIR/pelican.toml")
-[[ $q_size -ge 9000 ]] || { q_ok=0; q_why+=" file-only-${q_size}B"; }
-out="$(P config reload 2>&1)" && { q_ok=0; q_why+=" reload-accepted"; }
-grep -q "old config kept" <<<"$out" || { q_ok=0; q_why+=" no-refusal"; }
-grep -q "line 282" <<<"$out" || { q_ok=0; q_why+=" no-line"; }
-kill -0 "$daemon_pid" 2>/dev/null || { q_ok=0; q_why+=" daemon-died"; }
-P status >/dev/null 2>&1 || { q_ok=0; q_why+=" daemon-unresponsive"; }
-mark_running "$mark" || { q_ok=0; q_why+=" w1-not-running"; }
-P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active|idle)' || { q_ok=0; q_why+=" w1-list-state"; }
-cp "$work/pelican.toml.good" "$PELICAN_CONFIG_DIR/pelican.toml"
-P config reload >/dev/null 2>&1 || { q_ok=0; q_why+=" reload-good"; }
-if [[ $q_ok -eq 1 ]]; then ok "reload of a ${q_size}-byte invalid config refused at its line; daemon and w1 still running"
-else notok "reload of a big invalid config refused, daemon and w1 alive;$q_why"; diag "$out"; diag "$(tail -n 6 "$logf")"; fi
 
 # --- o. per-instance pids.max 4096 / swap 0; a fork bomb stays inside -------------
 if [[ $is_root -eq 1 ]]; then

@@ -206,14 +206,11 @@ step_disk() {
   local out st
   P spawn d1 --image minimal -- sh -c "sleep 100000; : $mark" >/dev/null 2>&1
   P spawn d2 --image minimal -- sh -c "sleep 100000; : $mark" >/dev/null 2>&1
-  P checkpoint d2 >/dev/null 2>&1
   fill_disk
   out="$(P hibernate d1 2>&1)"; st="$(state d1)"
   diag "hibernate on a full disk: $out"
   if [[ "$st" != active ]]; then ok "disk: a hibernate on a full disk leaves d1 $st, not active"; else notok "disk: d1 still active after a failed hibernate"; diag "$out"; fi
   if [[ "$out" == *evicted* || "$out" == *"no space left on device"* ]] && [[ "$out" != *WriteFailed* ]]; then ok "disk: hibernate says evicted or no space left on device"; else notok "disk: hibernate error text"; diag "$out"; fi
-  out="$(P checkpoint d2 2>&1)"
-  if [[ "$out" == *"no space left on device"* ]]; then ok "disk: checkpoint says no space left on device"; else notok "disk: checkpoint error text"; diag "$out"; fi
   # Small records land in the segment's last page until it is used up:
   # emit until the journal reports blocked.
   local seq_full="" js="" big; big="$(head -c 3000 /dev/zero | tr '\0' x)"
@@ -224,8 +221,7 @@ step_disk() {
   if [[ "$js" == *"blocked"*"no space left on device"* ]]; then ok "disk: status says journal blocked: no space left on device"; else notok "disk: journal status while full"; diag "$js"; fi
   rm -f "$PELICAN_DATA_DIR/fill"; sync
   # No restart: the next change retries the held journal batch.
-  out="$(P checkpoint d2 2>&1)"
-  if [[ "$out" == *checkpointed* ]]; then ok "disk: checkpoint works again once space is freed"; else notok "disk: checkpoint after freeing space"; diag "$out"; fi
+  P emit c8.retry >/dev/null 2>&1
   if P status 2>&1 | grep -q '^journal: ok'; then ok "disk: journal ok again without a restart"; else notok "disk: journal still not ok"; diag "$(P status 2>&1 | grep journal)"; fi
   out="$(P resume d1 2>&1)"
   if [[ "$out" == *"d1 active"* ]]; then ok "disk: d1 resumes"; else notok "disk: resume d1"; diag "$out"; fi
