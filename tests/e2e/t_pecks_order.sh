@@ -222,6 +222,8 @@ P spawn peck-bare --image host --agent claude >"$work/ref.out" 2>&1 || diag "$(c
 P session close peck-bare default >"$work/ref.out" 2>&1 && ok "close the peck's session" || { notok "session close"; diag "$(cat "$work/ref.out")"; }
 [[ "$(P peck list --json)" == *'"bare"'* ]] && ok "it is still listed as a peck" || notok "it stopped being a peck"
 P config set security.network allow >/dev/null 2>&1; bounce
+# The restart hibernated it; the network gate is what is under test.
+P resume peck-bare >/dev/null 2>&1
 refused "a peck with no session: exec" exec peck-bare -- true
 cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; bounce
 P destroy peck-bare >/dev/null 2>&1
