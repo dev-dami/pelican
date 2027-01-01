@@ -1576,7 +1576,6 @@ pub const Modules = struct {
     /// The refusal for a request on a broken instance (markBroken); null =
     /// not broken.
     fn brokenRefusal(self: *Modules, a: std.mem.Allocator, name: []const u8) ?protocol.ErrorBody {
-        // p6-store: an offload transfer holds the instance's trees.
         if (!self.broken.contains(name)) return null;
         return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance {s} is broken: its spawn was interrupted (daemon killed) and could not be rolled back at startup (see the daemon log); only `pelican destroy {s}` is accepted", .{ name, name }) catch "instance is broken (interrupted spawn not rolled back); only destroy is accepted" };
     }
@@ -1648,7 +1647,7 @@ pub const Modules = struct {
         return self.adopted.contains(name) and self.hasProgram(name);
     }
 
-    /// dx-lifecycle × dx-env: work that keeps an instance from being idle
+    /// dx-env: work that keeps an instance from being idle
     /// besides its program: a turn, a named process (a dev server), or an
     /// exec. The park ladder still freezes such an instance; idle
     /// hibernation and idle eviction leave it alone.
@@ -2012,9 +2011,8 @@ pub const Modules = struct {
             } else |_| {};
             // Just woken (park.zig): planned at its live size, not the
             // parked one, and its swap-in pressure is not "busy" growth.
-            // Park's own reclaim/read-back drives the parent PSI: no PSI-only
-            // eviction of the instance it is parking or waking (read before
-            // liveView clears its own PSI).
+            // The read-back drives the parent PSI: no PSI-only eviction of the
+            // instance just woken (read before liveView clears its own PSI).
             gi.park_grace = gi.state != .evicted and park_mod.inGrace(self, id, loop_mod.wallMs(), gi.psi.some_avg10);
             if (!in_turn and gi.state != .evicted and park_mod.justWoken(self, id, loop_mod.wallMs())) park_mod.liveView(self, id, &gi);
             // A named process, an exec or a turn keeps any instance from
@@ -3641,7 +3639,6 @@ pub const Modules = struct {
         const self = me(p);
         if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         _ = self.st.get(name) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
-        // p6-store: an offloaded workspace is on the backend (r211).
         const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
         defer fsx.closeFd(ws);
         return fsx.readIn(a, ws, path, offset, max);
@@ -3651,9 +3648,6 @@ pub const Modules = struct {
         const self = me(p);
         if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "write", e);
-        // p6-store: a write into the empty tree of an offloaded instance
-        // would be wiped by the resume (review r211): resume first. The
-        // agent home stays local (`--home`).
         // Soft quota: no growth while over, nor a write that would pass the
         // limit; an empty write (truncate) is how space comes back.
         if (data.len > 0) {
@@ -5027,8 +5021,7 @@ pub const Modules = struct {
         admission.sample(self);
         turn_mod.persistUsage(self, a, loop_mod.nowMs());
         turn_mod.settlePending(self);
-        // Park ladder before the plan: what reclaim frees is in the
-        // snapshot, so eviction covers only the rest.
+        // Park ladder before the plan: the snapshot shows what is parked.
         park_mod.tick(self, a);
         const snap = self.snapshot(a, null) catch return;
         const plan = self.gov.plan(a, snap) catch |e| {
@@ -5319,8 +5312,6 @@ pub fn validName(s: []const u8) bool {
     return true;
 }
 
-/// dx-sched: `priority` of the [profiles.<name>] an instance was launched
-/// with, read live from the current config; null = none set.
 fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?instance.Metadata {
     if (!validName(name)) return null;
     if (image.len > 0 and !validName(image)) return null;
