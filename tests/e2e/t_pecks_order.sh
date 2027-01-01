@@ -176,6 +176,14 @@ done
 run_ok "with the network locked again"
 locked "with the network locked again"
 
+# A peck still running with the open proxy of an older config.
+P config set security.network allow >/dev/null 2>&1; P config reload >/dev/null 2>&1
+P spawn peck-stale --image host --agent claude -- sleep 600 >"$work/ref.out" 2>&1 || diag "$(cat "$work/ref.out")"
+cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
+timeout 60 "$PELICAN" peck open stale >"$work/ref.out" 2>&1; rc=$?
+[[ $rc -eq 1 ]] && grep -q 'network of an older config' "$work/ref.out" && ok "a peck still behind an older config's proxy is refused" || { notok "older proxy (got $rc)"; diag "$(cat "$work/ref.out")"; }
+P destroy peck-stale >/dev/null 2>&1
+
 echo "1..$n"
 if [[ $failed -ne 0 ]]; then echo "# FAILED $failed of $n"; grep -a 'restart:\|net: \|peck' "$logf" | tail -30 | sed 's/^/# /'; exit 1; fi
 echo "# all $n checks passed"
