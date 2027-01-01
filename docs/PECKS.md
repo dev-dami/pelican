@@ -36,7 +36,8 @@ implementation. `pelican client` prints it, which is how a laptop installs it.
 | `pelican peck live <id> [-- "prompt"]` | the live Claude screen on this terminal; starts Claude, or reconnects if it is running | engine |
 | `pelican peck allow <id> <domain>` | let this peck reach one domain, without losing its files or conversation | engine |
 
-`<id>` is `[a-z0-9-]{1,32}`: the folder name plus a short hash of machine and path.
+`<id>` is `[a-z0-9-]{1,32}`: the folder name plus a short hash of machine and path. The machine is a random id made
+once in the state dir (`~/.local/state/pelican/machine-id`), not the host name, which changes on a Mac.
 
 **Wire contract:** `proc.start` accepts `"agent": true` with `"name": "claude"`, a `pty`, and `argv` holding only extra
 CLI arguments (it may be empty). The daemon picks the binary, environment, gateway and home files itself.

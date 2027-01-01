@@ -217,12 +217,10 @@ into each instance (no copy). Install the CLIs on the host, then:
 claude = ""        # "" = found in the daemon's PATH; symlinks are resolved
 codex = ""         # the native binary; an npm wrapper (codex.js) is resolved
 # max_tokens_per_day = 0    # per instance (all its sessions together), input + output tokens per UTC day (0 = no budget)
-
-[agents.creds]
-claude_api_key_file = "/etc/pelican/claude.key"
-openai_api_key_file = "/etc/pelican/openai.key"
-# claude_oauth_token_file = "/etc/pelican/claude.oauth"   # instead of the API key
-# codex_auth_json_file = "/etc/pelican/codex-auth.json"   # ChatGPT login: the instance CAN read it
+creds.claude_api_key_file = "/etc/pelican/claude.key"
+creds.openai_api_key_file = "/etc/pelican/openai.key"
+# creds.claude_oauth_token_file = "/etc/pelican/claude.oauth"   # instead of the API key
+# creds.codex_auth_json_file = "/etc/pelican/codex-auth.json"   # ChatGPT login: the instance CAN read it
 
 [agents.gateway]
 anthropic_upstream = ""     # "" = claude_base_url, else https://api.anthropic.com
