@@ -576,6 +576,16 @@ check "12: with stderr on a file there is no first connect and no check" \
   eval '[[ $rc -eq 0 && $(grep -c "^check: " "$keycalls") -eq 0 && $(grep -c "^connect: " "$keycalls") -eq 1 ]]'
 check "12: ...and ssh's ask never was for a file" \
   eval '[[ ! -s "$work/key.err" && "$(cat "$work/key.out")" == "[]" ]]'
+# A control directory that can't be used: ssh's request can't be shown.
+mkdir -p "$work/noidbin"; printf '#!/bin/sh\nexit 1\n' >"$work/noidbin/id"; chmod 755 "$work/noidbin/id"
+: >"$keycalls"; rm -f "$keyshared"
+out="$(L env CALLS="$keycalls" SHARED="$keyshared" PATH="$work/noidbin:$work/keybin:/usr/bin:/bin" \
+  script -qec "sh '$repo/src/client/pecks.sh' run" /dev/null 2>&1)"; rc=$?
+check "12: with nothing to share, a run says once that a key may need touches" \
+  eval '[[ $rc -eq 0 && $(grep -c "touch it whenever this waits" <<<"$out") -eq 1 && $(grep -c "^connect: " "$keycalls") -eq 2 ]]'
+L env CALLS="$keycalls" SHARED="$keyshared" PATH="$work/noidbin:$work/keybin:/usr/bin:/bin" \
+  sh "$repo/src/client/pecks.sh" list >"$work/key.out" 2>"$work/key.err" </dev/null; rc=$?
+check "12: ...and nothing of it in a file" eval '[[ $rc -eq 0 && ! -s "$work/key.err" ]]'
 cat >"$work/failbin/ssh" <<EOF
 #!/bin/sh
 if [ "\$1" = -O ]; then

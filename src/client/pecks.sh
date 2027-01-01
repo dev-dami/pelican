@@ -162,7 +162,8 @@ control_dir() {
 # through `relay`. So on a terminal, with a control directory and no shared
 # connection yet, one plain connect is made first with ssh's stderr left where
 # it is; the call after it reuses that connection. Without a control directory
-# nothing is shared, so a second connection would ask for a touch of its own.
+# nothing is shared, so a second connection would ask for a touch of its own:
+# ssh's request stays unseen, and we say it for ssh.
 # It is tried once per run: ssh's own error is on screen already when it fails,
 # and that status is the call's, so it is not tried again. `put` holds the
 # bundle on stdin, so the connect reads /dev/null; a prompt reads /dev/tty.
@@ -170,7 +171,10 @@ preconnect() {
 	[ -z "$probed" ] || return 0
 	probed=yes
 	[ -t 2 ] || return 0
-	[ -n "$control" ] || return 0
+	if [ -z "$control" ]; then
+		say 'if your ssh key needs a touch, touch it whenever this waits (ssh cannot ask: its folder in /tmp is not usable).'
+		return 0
+	fi
 	ssh -O check -o "ControlPath=$control" -- "$dest" </dev/null >/dev/null 2>&1 && return 0
 	# Nothing of it may reach the caller's stdout, which carries answers.
 	ssh -T "$@" -- "$dest" true </dev/null >/dev/null
@@ -573,6 +577,17 @@ settle_locked() {
 	[ -z "$found" ] || note_copy "$1" "$sent_tree"
 }
 
+# The server has the copy just sent, commit $snap with tree $tree. Its note may be
+# gone: an `rm` takes those it saw, and this copy can have reached the peck made
+# after that one. It is noted again then; for a peck that is gone it does no harm.
+settle_sent() {
+	lock
+	is_base "$snap" || grep -q "^$snap " "$pending_file" 2>/dev/null ||
+		printf '%s %s\n' "$snap" "$tree" >>"$pending_file" || die "cannot write $pending_file"
+	settle_locked "$snap"
+	unlock
+}
+
 settle() {
 	[ -n "$1" ] || return 0
 	lock
@@ -715,10 +730,7 @@ cmd_run() {
 		# ssh itself says is shown at once, on the user's stderr kept as 4.
 		exec 4>&2
 		if remote put "$id" <"$tmp/send.bundle" >/dev/null 2>"$tmp/put.err"; then
-			# Without its note the copy was already settled, or removed by `rm`.
-			lock
-			settle_locked "$snap"
-			unlock
+			settle_sent
 		else
 			# The server keeps two copies from mixing. If the peck now has
 			# work, another run (or this one, unanswered) finished the copy.
@@ -728,8 +740,12 @@ cmd_run() {
 				say 'copying the repo failed, so Claude was not started. Run `pelican run` to try again.'
 				exit 1
 			fi
-			settle "$peck_base"
-			[ "$peck_base" = "$snap" ] || drop_refused "$snap" "$peck_base"
+			if [ "$peck_base" = "$snap" ]; then
+				settle_sent
+			else
+				settle "$peck_base"
+				drop_refused "$snap" "$peck_base"
+			fi
 		fi
 	elif [ ! -e "$pending_file" ] && [ ! -e "$base_file" ]; then
 		say "no record of what was sent to peck $id; diff and apply will not work from here."
