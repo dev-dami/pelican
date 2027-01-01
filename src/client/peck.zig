@@ -97,11 +97,19 @@ pub fn writeListJson(w: *std.Io.Writer, rows: []const std.json.Value) !void {
     try w.writeAll("]\n");
 }
 
-/// `peck list` in words: the existing table columns, public ids as NAME.
+/// `peck list` in words: the existing table columns; a peck's NAME is its
+/// public id, any other instance keeps its own name.
 pub fn writeListTable(a: std.mem.Allocator, w: *std.Io.Writer, rows: []const std.json.Value, now_ms: i64) !void {
     const views = try a.alloc(std.json.Value, rows.len);
-    for (rows, 0..) |row, i| views[i] = try publicRow(a, row);
+    for (rows, 0..) |row, i| views[i] = if (isPeck(row)) try publicRow(a, row) else row;
     try client_mod.writeTable(w, views, now_ms);
+}
+
+/// What `peck list` prints from the daemon's rows. The table shows every
+/// instance, so nothing the user has seems to be gone. `--json` stays pecks
+/// only: the script's `login` and `rm` checks read it.
+pub fn writeList(a: std.mem.Allocator, w: *std.Io.Writer, all: []const std.json.Value, as_json: bool, now_ms: i64) !void {
+    if (as_json) try writeListJson(w, try peckRows(a, all)) else try writeListTable(a, w, all, now_ms);
 }
 
 fn nowMs() i64 {
@@ -617,7 +625,7 @@ pub fn remove(ctx: *Ctx, id: []const u8) anyerror!u8 {
     return exit.ok;
 }
 
-/// `peck list [--json]`: pecks only, public ids.
+/// `peck list [--json]`: see `writeList`.
 pub fn list(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var as_json = false;
     for (args) |x| {
@@ -632,8 +640,7 @@ pub fn list(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     defer c.close();
     const r = try callOk(ctx, &c, .list, null);
     const all = if (protocol.getField(r, "instances")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
-    const rows = try peckRows(ctx.arena, all);
-    if (as_json) try writeListJson(ctx.out, rows) else try writeListTable(ctx.arena, ctx.out, rows, nowMs());
+    try writeList(ctx.arena, ctx.out, all, as_json, nowMs());
     return exit.ok;
 }
 
@@ -879,7 +886,7 @@ test "peck: the human table keeps its columns and shows public ids" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"state\":\"active\",\"agent\":\"claude\",\"memory_current\":1048576,\"memory_max\":268435456,\"last_active_ms\":1000}]", .{});
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"image\":\"host\",\"state\":\"active\",\"agent\":\"claude\",\"memory_current\":1048576,\"memory_max\":268435456,\"last_active_ms\":1000}]", .{});
     var buf: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeListTable(a, &w, v.array.items, 6000);
@@ -889,6 +896,23 @@ test "peck: the human table keeps its columns and shows public ids" {
     try testing.expect(std.mem.indexOf(u8, out, "peck-web") == null);
     try testing.expect(std.mem.indexOf(u8, out, "web") != null);
     try testing.expect(std.mem.indexOf(u8, out, "1MiB/256MiB") != null);
+}
+
+test "peck: the human table shows every instance, and only pecks by public id" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"image\":\"host\",\"agent\":\"claude\",\"state\":\"active\"},{\"name\":\"w1\",\"image\":\"minimal\",\"state\":\"idle\"},{\"name\":\"peck-legacy\",\"image\":\"host\",\"state\":\"evicted\"}]", .{});
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeList(a, &w, v.array.items, false, 0);
+    var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
+    for ([_][]const u8{ "NAME ", "web ", "w1 ", "peck-legacy " }) |start|
+        try testing.expect(std.mem.startsWith(u8, lines.next().?, start));
+    try testing.expectEqualStrings("", lines.rest());
+    var w2: std.Io.Writer = .fixed(&buf);
+    try writeList(a, &w2, v.array.items, true, 0);
+    try testing.expectEqualStrings("[{\"id\":\"web\",\"state\":\"active\"}]\n", w2.buffered());
 }
 
 test "peck: a bundle may advertise nothing but refs/heads/pelican" {
