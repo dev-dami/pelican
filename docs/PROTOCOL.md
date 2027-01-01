@@ -465,15 +465,16 @@ result: the same object as the `source: "gateway"` usage event.
 `ok` is the CLI's own verdict. A CLI that exits without a result is
 `turn_failed` with the exit code or signal and the last 4 KiB of its stderr;
 one the kernel OOM-killed (the instance cgroup's `memory.events` oom_kill
-rose) says `killed: out of memory (memory_max <N> MiB)`; a full data dir
+rose) says `This peck reached its memory limit of <N> MiB and stopped. ...`;
+a full data dir
 (ENOSPC, EDQUOT) is `limit_reached` with `no space left on device (data dir
 <path>)`; a deadline is `timeout`. Once the CLI exits, its pipes get 2 s (tool
 children still writing); then whatever is left is killed and the turn
 completes normally. If the instance is hibernated, destroyed or stopped by
 a storage verdict during a turn, the turn's tree is killed and reaped first,
 a `result` event `{"ok":false,...}` is sent and the reply names the cause:
-`turn stopped: instance killed for running out of memory (memory_max <N>
-MiB); ...` (`turn_failed`) when the kernel OOM-killed it, `turn stopped:
+`This peck reached its memory limit of <N> MiB and stopped. ...`
+(`turn_failed`) when the kernel OOM-killed it, `turn stopped:
 instance over its storage limit ...` or `turn stopped: host.storage exceeded
 ...` for a storage verdict, else `turn stopped: instance stopped (hibernated,
 destroyed or evicted) during the turn; ...` (`invalid_state`); nothing is

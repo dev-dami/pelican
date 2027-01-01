@@ -16,7 +16,7 @@
 # CLI printed its session id never bricks the instance (session not saved
 # or healed); a stored session with no session file is dropped with a
 # notice; an evicted (not user-hibernated) instance is resumed by a turn;
-# an OOM-killed turn says "out of memory (memory_max ...)"; a full data dir
+# an OOM-killed turn says "This peck reached its memory limit"; a full data dir
 # says "no space left on device (data dir ...)"; a client cannot forge
 # `<i>.agent.*` events.
 # Creates: mktemp dir (a 512 MiB tmpfs mounted on its data dir), cgroup
@@ -257,7 +257,7 @@ check "emit of <name>.agent.* is refused even with no such instance" grep -qi "d
 P spawn d4 --agent claude --memory 160M >/dev/null 2>&1
 mockset "/__set?cmd=head%20-c%20600M%20%2Fdev%2Fzero%20%7C%20tail%20%3E%2Fdev%2Fnull"
 out="$(P turn d4 "oom-$$" 2>&1)"; rc=$?
-check "an OOM-killed turn says out of memory with memory_max" test $rc -ne 0 -a -n "$(grep 'out of memory (memory_max' <<<"$out")" || diag "rc=$rc ${out:0:600}"
+check "an OOM-killed turn names the memory limit" test $rc -ne 0 -a -n "$(grep 'This peck reached its memory limit of 160 MiB' <<<"$out")" || diag "rc=$rc ${out:0:600}"
 mockset "/__set?cmd=true"
 
 # --- full data dir -----------------------------------------------------------------
