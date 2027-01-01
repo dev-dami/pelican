@@ -97,6 +97,16 @@ const Token = [relay.token_hex_len]u8;
 const login_path = "/.pelican/login";
 const public_cookie = "__Host-pelican";
 const local_cookie = "pelican-local";
+/// A dev server's cookie `name` is held by the browser as `<prefix>name`, so
+/// whatever it calls one, it is never a session cookie, and only cookies
+/// with the prefix go back to it. `__Host-` also keeps parent domains out.
+const app_prefix_public = "__Host-pk-";
+const app_prefix_local = "pk-";
+/// What browsers take of one cookie's name and value, and of one attribute.
+const max_cookie_pair = 4096;
+const max_cookie_attribute = 1024;
+/// Room for any value `rewriteSetCookie` writes.
+pub const max_set_cookie = max_cookie_pair + max_cookie_attribute + 256;
 /// `<id>.preview.<domain>` at DNS's limit; a local name is far shorter.
 const max_name = 253;
 /// Hex characters of randomness in a local host name.
@@ -321,7 +331,7 @@ pub const Gate = struct {
             .ns = route.ns,
             .port = route.port,
             .family = route.family,
-            .head = try rewrite(a, head, req, route.port),
+            .head = try rewrite(a, head, req, route.port, route.public),
             .head_len = head.head_len,
             .body_len = req.body_len,
             .is_head = is_head,
@@ -444,6 +454,7 @@ const Request = struct {
         const body_len = if (content_length) |v| gateway.parseLength(v) orelse return error.Malformed else 0;
         if (body_len > max_body) return error.BodyTooLarge;
         // Repeats of these would let the dev server read another value.
+        _ = try one(hs, "authorization");
         _ = try one(hs, "content-type");
         _ = try one(hs, "content-encoding");
         const version = try one(hs, "sec-websocket-version");
@@ -569,14 +580,14 @@ fn credential(hs: []const gateway.Header, name: []const u8) error{Duplicate}!?[]
 
 // ---- upstream head -------------------------------------------------------------
 
-/// Never passed on: credentials, routing claims, hop-by-hop fields, and the
-/// ones written afresh.
+/// Never passed on: routing claims, hop-by-hop fields, and the ones written
+/// afresh. `Cookie` is one of those: see `appCookie`. `Authorization` is the
+/// dev server's own login and does pass.
 fn stripped(name: []const u8) bool {
     for ([_][]const u8{
-        "host",           "origin",     "cookie",    "cookie2",     "authorization",  "referer",
-        "forwarded",      "via",        "x-real-ip", "x-client-ip", "true-client-ip", "x-rewrite-url",
-        "connection",     "keep-alive", "te",        "trailer",     "upgrade",        "content-length",
-        "http2-settings",
+        "host",      "origin",      "cookie",         "cookie2",       "referer",    "forwarded",
+        "via",       "x-real-ip",   "x-client-ip",    "true-client-ip", "x-rewrite-url", "connection",
+        "keep-alive", "te",          "trailer",        "upgrade",       "content-length", "http2-settings",
     }) |n| if (is(name, n)) return true;
     for ([_][]const u8{ "proxy-", "x-forwarded-", "x-original-", "cf-" }) |p|
         if (std.ascii.startsWithIgnoreCase(name, p)) return true;
@@ -593,7 +604,7 @@ fn nominated(hs: []const gateway.Header, name: []const u8) bool {
 }
 
 /// A fresh head for the dev server, which sees only its own localhost.
-fn rewrite(a: std.mem.Allocator, head: gateway.Head, req: Request, port: u16) error{OutOfMemory}![]const u8 {
+fn rewrite(a: std.mem.Allocator, head: gateway.Head, req: Request, port: u16, public: bool) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     try out.print(a, "{s} {s} HTTP/1.1\r\nHost: localhost:{d}\r\n", .{ head.method, head.target, port });
@@ -602,9 +613,117 @@ fn rewrite(a: std.mem.Allocator, head: gateway.Head, req: Request, port: u16) er
         if (stripped(h.name) or nominated(head.headers, h.name)) continue;
         try out.print(a, "{s}: {s}\r\n", .{ h.name, h.value });
     }
+    var cookies = false;
+    for (head.headers) |h| {
+        if (!is(h.name, "cookie")) continue;
+        var it = std.mem.splitScalar(u8, h.value, ';');
+        while (it.next()) |part| {
+            const pair = appCookie(std.mem.trim(u8, part, " \t"), public) orelse continue;
+            try out.appendSlice(a, if (cookies) "; " else "Cookie: ");
+            try out.appendSlice(a, pair);
+            cookies = true;
+        }
+    }
+    if (cookies) try out.appendSlice(a, "\r\n");
     if (req.content_length != null) try out.print(a, "Content-Length: {d}\r\n", .{req.body_len});
     try out.appendSlice(a, if (req.ws_key != null) "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n" else "Connection: close\r\n\r\n");
     return out.toOwnedSlice(a);
+}
+
+// ---- the dev server's cookies --------------------------------------------------
+
+/// Printable ASCII: no control byte gets into a head.
+fn printable(s: []const u8) bool {
+    for (s) |c| if (c < 0x20 or c > 0x7e) return false;
+    return true;
+}
+
+/// The dev server's own `name=value` in one pair a browser sent, or null for
+/// every other cookie, the session's included.
+fn appCookie(pair: []const u8, public: bool) ?[]const u8 {
+    const prefix = if (public) app_prefix_public else app_prefix_local;
+    if (!std.mem.startsWith(u8, pair, prefix)) return null;
+    const own = pair[prefix.len..];
+    const eq = std.mem.indexOfScalar(u8, own, '=') orelse return null;
+    return if (isToken(own[0..eq]) and printable(own[eq + 1 ..])) own else null;
+}
+
+/// Whether the request that begins with `head` asked for a local preview,
+/// whose name is one label under `.localhost`; a public one has two more.
+pub fn isLocalRequest(head: []const u8) bool {
+    var store: [gateway.max_headers]gateway.Header = undefined;
+    const parsed = switch (gateway.parseHead(head, &store)) {
+        .ok => |h| h,
+        else => return false,
+    };
+    const host = (one(parsed.headers, "host") catch return false) orelse return false;
+    const name = host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len];
+    return std.ascii.endsWithIgnoreCase(name, ".localhost") and std.mem.count(u8, name, ".") == 1;
+}
+
+/// A dev server's `Set-Cookie` value as the browser may have it, written into
+/// `out`; null drops the cookie. The name gets the reserved prefix, `Domain`
+/// goes, and of the other attributes only well formed ones stay.
+pub fn rewriteSetCookie(value: []const u8, public: bool, out: *[max_set_cookie]u8) ?[]const u8 {
+    var parts = std.mem.splitScalar(u8, value, ';');
+    const pair = parts.next().?;
+    const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return null;
+    const name = std.mem.trim(u8, pair[0..eq], " \t");
+    const data = std.mem.trim(u8, pair[eq + 1 ..], " \t");
+    const prefix = if (public) app_prefix_public else app_prefix_local;
+    if (!isToken(name) or !printable(data) or prefix.len + name.len + data.len > max_cookie_pair) return null;
+
+    var path: ?[]const u8 = null;
+    var max_age: ?[]const u8 = null;
+    var expires: ?[]const u8 = null;
+    var same_site: ?[]const u8 = null;
+    // `__Host-` requires Secure.
+    var secure = public;
+    var http_only = false;
+    var partitioned = false;
+    while (parts.next()) |part| {
+        const at = std.mem.indexOfScalar(u8, part, '=') orelse part.len;
+        const key = std.mem.trim(u8, part[0..at], " \t");
+        const v = std.mem.trim(u8, part[@min(at + 1, part.len)..], " \t");
+        if (v.len > max_cookie_attribute or !printable(v)) continue;
+        if (is(key, "secure")) {
+            secure = true;
+        } else if (is(key, "httponly")) {
+            http_only = true;
+        } else if (is(key, "partitioned")) {
+            partitioned = true;
+        } else if (is(key, "path")) {
+            if (std.mem.startsWith(u8, v, "/")) path = v;
+        } else if (is(key, "max-age")) {
+            const digits = v[@intFromBool(std.mem.startsWith(u8, v, "-"))..];
+            if (digits.len > 0 and digits.len <= 18 and for (digits) |c| {
+                if (!std.ascii.isDigit(c)) break false;
+            } else true) max_age = v;
+        } else if (is(key, "expires")) {
+            if (v.len > 0 and v.len <= 64 and for (v) |c| {
+                if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, " ,:-+", c) == null) break false;
+            } else true) expires = v;
+        } else if (is(key, "samesite")) {
+            for ([_][]const u8{ "Strict", "Lax", "None" }) |known| {
+                if (is(v, known)) same_site = known;
+            }
+        }
+    }
+    // `__Host-` allows no Path but `/`, so with a domain the app's own Path is
+    // widened to the whole preview: two of its cookies that differ only by
+    // Path become one. Locally its Path stays.
+    if (public) path = "/";
+
+    var w: std.Io.Writer = .fixed(out);
+    w.print("{s}{s}={s}", .{ prefix, name, data }) catch return null;
+    if (path) |v| w.print("; Path={s}", .{v}) catch return null;
+    if (secure) w.writeAll("; Secure") catch return null;
+    if (http_only) w.writeAll("; HttpOnly") catch return null;
+    if (same_site) |v| w.print("; SameSite={s}", .{v}) catch return null;
+    if (max_age) |v| w.print("; Max-Age={s}", .{v}) catch return null;
+    if (expires) |v| w.print("; Expires={s}", .{v}) catch return null;
+    if (partitioned and secure) w.writeAll("; Partitioned") catch return null;
+    return w.buffered();
 }
 
 // ---- replies -------------------------------------------------------------------
@@ -1038,14 +1157,14 @@ test "preview auth: the upstream bytes are exact and carry neither secret" {
     const secret = b.cookie["__Host-pelican=".len..];
 
     const sent = t.fmt("POST /api/x?q=1&r=%20 HTTP/1.1\r\nHost: {s}:443\r\nOrigin: {s}\r\n" ++
-        "Sec-Fetch-Site: same-origin\r\nCookie: theme=dark; {s}\r\nAuthorization: Bearer {s}\r\nProxy-Authorization: Basic eDp5\r\n" ++
+        "Sec-Fetch-Site: same-origin\r\nCookie: theme=dark; {s}\r\nAuthorization: Bearer app-token\r\nProxy-Authorization: Basic eDp5\r\n" ++
         "Referer: {s}/page\r\nForwarded: for=1.2.3.4\r\nX-Forwarded-For: 1.2.3.4\r\nX-Forwarded-Host: evil.test\r\nX-Real-IP: 1.2.3.4\r\n" ++
         "Via: 1.1 edge\r\nX-Original-URL: /admin\r\nX-Rewrite-URL: /admin\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nTrailer: X\r\n" ++
         "Connection: keep-alive, X-Hop\r\nX-Hop: 1\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n" ++
-        "Next-Action: abc123\r\nRSC: 1\r\nAccept: */*\r\n\r\n{{}}", .{ b.host, b.origin, b.cookie, secret, b.origin });
+        "Next-Action: abc123\r\nRSC: 1\r\nAccept: */*\r\n\r\n{{}}", .{ b.host, b.origin, b.cookie, b.origin });
     const f = (try t.send(sent, 2000)).forward;
     try testing.expectEqualStrings("POST /api/x?q=1&r=%20 HTTP/1.1\r\nHost: localhost:5173\r\nOrigin: http://localhost:5173\r\n" ++
-        "Sec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n" ++
+        "Sec-Fetch-Site: same-origin\r\nAuthorization: Bearer app-token\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n" ++
         "Next-Action: abc123\r\nRSC: 1\r\nAccept: */*\r\nContent-Length: 2\r\nConnection: close\r\n\r\n", f.head);
     try testing.expectEqual(sent.len - 2, f.head_len);
     try testing.expectEqual(2, f.body_len);
@@ -1226,4 +1345,60 @@ test "preview auth: a link followed from another site opens the login page only"
     const u = try t.url(web, 2000);
     for ([_][]const u8{ "cross-site", "same-site", "none" }) |site|
         try testing.expectEqual(403, try t.status(t.fmt("POST /.pelican/login HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nSec-Fetch-Site: {s}\r\n{s}Content-Length: 64\r\n\r\n{s}", .{ b.host, b.origin, site, nav, u[u.len - 64 ..] }), 2000));
+}
+
+test "preview auth: only the dev server's own cookies reach it, never the session's" {
+    var t = T.init();
+    defer t.deinit();
+    const b = try t.signIn(web, 1000);
+    const secret = b.cookie["__Host-pelican=".len..];
+    const same = "Sec-Fetch-Site: same-origin\r\n";
+
+    const f = (try t.send(t.fmt("GET / HTTP/1.1\r\nHost: {s}\r\n{s}Cookie: theme=dark; {s}; __Host-pk-sid=a=1; pk-local=2; __host-pk-case=3\r\n" ++
+        "Cookie:  __Host-pk-__Host-pelican=mine ; __Host-pk-=empty; __Host-pk-a b=1; __Host-pk-bare; __Host-pk-q=\"x y\"\r\n\r\n", .{ b.host, same, b.cookie }), 2000)).forward;
+    try testing.expect(std.mem.indexOf(u8, f.head, "\r\nCookie: sid=a=1; __Host-pelican=mine; q=\"x y\"\r\n") != null);
+    try testing.expectEqual(1, std.mem.count(u8, f.head, "Cookie"));
+    try testing.expect(std.mem.indexOf(u8, f.head, secret) == null);
+
+    const p = try t.signIn(api, 1000);
+    const g = (try t.send(t.fmt("GET / HTTP/1.1\r\nHost: {s}\r\n{s}Cookie: {s}; pk-sid=1; __Host-pk-no=2; other=3; pk-pelican-local=app\r\n\r\n", .{ p.host, same, p.cookie }), 2000)).forward;
+    try testing.expect(std.mem.indexOf(u8, g.head, "\r\nCookie: sid=1; pelican-local=app\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, g.head, p.cookie["pelican-local=".len..]) == null);
+
+    // One Authorization, as the dev server would read it.
+    try testing.expectEqual(400, try t.status(t.with(b, "GET /", same ++ "Authorization: a\r\nAuthorization: b\r\n"), 2000));
+}
+
+test "preview auth: a dev server's Set-Cookie is moved out of the session's way" {
+    var buf: [max_set_cookie]u8 = undefined;
+    const public = [_][2][]const u8{
+        .{ "sid=abc; Path=/; HttpOnly; SameSite=lax", "__Host-pk-sid=abc; Path=/; Secure; HttpOnly; SameSite=Lax" },
+        // `__Host-` allows no other Path and no Domain.
+        .{ "sid=abc; Domain=example.com; Path=/app; Max-Age=60", "__Host-pk-sid=abc; Path=/; Secure; Max-Age=60" },
+        .{ "sid=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=-1", "__Host-pk-sid=; Path=/; Secure; Max-Age=-1; Expires=Thu, 01 Jan 1970 00:00:00 GMT" },
+        .{ "__Host-pelican=evil; Secure; Path=/", "__Host-pk-__Host-pelican=evil; Path=/; Secure" },
+        .{ "  __HOST-PELICAN \t = evil ", "__Host-pk-__HOST-PELICAN=evil; Path=/; Secure" },
+        .{ "pelican-local=evil", "__Host-pk-pelican-local=evil; Path=/; Secure" },
+        .{ "__Host-pk-sid=1", "__Host-pk-__Host-pk-sid=1; Path=/; Secure" },
+        .{ "a=__Host-pelican=x; Partitioned", "__Host-pk-a=__Host-pelican=x; Path=/; Secure; Partitioned" },
+        // Bad attributes are left out.
+        .{ "a=1; Max-Age=1x; SameSite=Nope; Expires=<script>; Priority=High; Bogus; Path=nope", "__Host-pk-a=1; Path=/; Secure" },
+    };
+    for (public) |c| try testing.expectEqualStrings(c[1], rewriteSetCookie(c[0], true, &buf).?);
+    try testing.expectEqualStrings("pk-sid=1; Path=/app; HttpOnly", rewriteSetCookie("sid=1; Domain=localhost; Path=/app; HttpOnly", false, &buf).?);
+    try testing.expectEqualStrings("pk-sid=1", rewriteSetCookie("sid=1", false, &buf).?);
+    try testing.expectEqualStrings("pk-sid=1; Secure; SameSite=None", rewriteSetCookie("sid=1; samesite=NONE; secure", false, &buf).?);
+
+    for ([_][]const u8{
+        "",                      "=",                  "=__Host-pelican=x",  "__Host-pelican",
+        " =x",                   "a b=1",              "a\tb=1",             "a\x00=1",
+        "a=1\r\nSet-Cookie: b=2", "a=\x01",             "a=\t1\t2",           "a=caf\xc3\xa9",
+        "a(=1",                  "a,b=1",              "\"a\"=1",            "a=" ++ "v" ** 4096,
+        "n" ** 4096 ++ "=1",
+    }) |bad| for ([_]bool{ true, false }) |is_public|
+        try testing.expectEqual(null, rewriteSetCookie(bad, is_public, &buf));
+    // The longest that a browser still takes, prefix included.
+    const longest = "a=" ++ "v" ** (4096 - "__Host-pk-a".len);
+    try testing.expect(rewriteSetCookie(longest ++ "; Path=/" ++ "x" ** 4000 ++ "; SameSite=Strict; HttpOnly; Max-Age=999999999; Expires=Thu, 01 Jan 1970 00:00:00 GMT", false, &buf) != null);
+    try testing.expectEqual(null, rewriteSetCookie(longest ++ "v", true, &buf));
 }

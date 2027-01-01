@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const proxy = @import("proxy.zig");
 const gateway = @import("gateway.zig");
+const preview_auth = @import("preview_auth.zig");
 const fd_t = linux.fd_t;
 
 pub const Family = enum { ip4, ip6 };
@@ -74,6 +75,8 @@ const head_max = gateway.max_head;
 /// A buffered request: the head limit plus room for the login body.
 const request_max = head_max + 1024;
 const id_max = 32;
+/// `Set-Cookie` fields passed on from one response.
+const max_cookies = 32;
 const reply_max = 64 * 1024;
 const accepts_per_pump = 32;
 const reply_ms = 5000;
@@ -144,6 +147,8 @@ const Stream = struct {
     family: Family = .ip4,
     body_len: u64 = 0,
     head_only: bool = false,
+    /// Reached under the preview domain, not on `.localhost`.
+    public: bool = true,
     limits: Limits = .{},
     /// One allocation behind `id`, `head`, `early` and `ws_key`.
     mem: []u8 = &.{},
@@ -279,7 +284,7 @@ const Stream = struct {
             var none: NullSink = .{};
             _ = probe.feed(early, &none) catch return st.fail(bad_gateway);
         }
-        writeResponseHead(&w, buf[0..rh.head_len], rh, headers, st.head_only, st.port) catch return st.fail(bad_gateway);
+        writeResponseHead(&w, buf[0..rh.head_len], rh, headers, st.head_only, st.port, st.public) catch return st.fail(bad_gateway);
         if (!st.write(st.client, w.buffered())) return;
         switch (rh.framing) {
             .none => {},
@@ -565,8 +570,9 @@ fn nominated(hs: []const gateway.Header, name: []const u8) bool {
     return false;
 }
 
-/// Response headers that never reach the browser: hop-by-hop, framing,
-/// state and grants a peck may not set, and those we set ourselves.
+/// Response headers that never reach the browser as they are: hop-by-hop,
+/// framing, state and grants a peck may not set, and those we set ourselves.
+/// `Set-Cookie` is passed on only rewritten.
 const dropped = [_][]const u8{
     "connection",                   "keep-alive",                 "proxy-connection",
     "proxy-authenticate",           "proxy-authorization",        "proxy-authentication-info",
@@ -607,10 +613,19 @@ fn localRedirect(value: []const u8, port: u16, buf: *[64]u8) struct { []const u8
     return .{ "", value };
 }
 
-fn writeResponseHead(w: *std.Io.Writer, head: []const u8, rh: gateway.RespHead, hs: []const gateway.Header, head_only: bool, port: u16) std.Io.Writer.Error!void {
+fn writeResponseHead(w: *std.Io.Writer, head: []const u8, rh: gateway.RespHead, hs: []const gateway.Header, head_only: bool, port: u16, public: bool) std.Io.Writer.Error!void {
     const reason = head[9..std.mem.indexOf(u8, head, "\r\n").?];
     try w.print("HTTP/1.1 {s}{s}\r\n", .{ reason, if (reason.len == 3) " " else "" });
+    var cookies: usize = 0;
     for (hs) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "set-cookie")) {
+            if (cookies == max_cookies or nominated(hs, h.name)) continue;
+            var line: [preview_auth.max_set_cookie]u8 = undefined;
+            const value = preview_auth.rewriteSetCookie(h.value, public, &line) orelse continue;
+            try w.print("Set-Cookie: {s}\r\n", .{value});
+            cookies += 1;
+            continue;
+        }
         if (!forwarded(hs, h.name)) continue;
         var buf: [64]u8 = undefined;
         const prefix, const value = if (std.ascii.eqlIgnoreCase(h.name, "location")) localRedirect(h.value, port, &buf) else .{ "", h.value };
@@ -988,6 +1003,7 @@ pub const Service = struct {
             .family = job.family,
             .body_len = job.body_len,
             .head_only = job.head_only,
+            .public = !preview_auth.isLocalRequest(c.buf[0..job.original_head_len]),
             .limits = s.limits,
             .mem = mem,
             .id = mem[0..head_at],
@@ -1213,7 +1229,8 @@ test "preview io: the declared body goes up exactly, a pipelined request never d
     try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 200 OK\r\n"));
     try testing.expect(std.mem.endsWith(u8, res, "\r\n\r\nok"));
     for ([_][]const u8{ "Content-Type: text/plain", "Content-Length: 2\r\n", "ETag: \"a\"", "X-Powered-By: vite", "Cache-Control: no-store", "Referrer-Policy: same-origin", "Cross-Origin-Resource-Policy: same-origin", "Cross-Origin-Opener-Policy: same-origin", "Origin-Agent-Cluster: ?1", "document-domain=()", "Connection: close" }) |want| try has(res, want);
-    for ([_][]const u8{ "Set-Cookie", "Access-Control", "X-Nominated", "Clear-Site-Data", "Alt-Svc", "X-Accel-Redirect", "Service-Worker", "Report-To", "public", "EXTRA" }) |bad| try lacks(res, bad);
+    try has(res, "Set-Cookie: __Host-pk-a=1; Path=/; Secure\r\n");
+    for ([_][]const u8{ "Access-Control", "X-Nominated", "Clear-Site-Data", "Alt-Svc", "X-Accel-Redirect", "Service-Worker", "Report-To", "public", "EXTRA" }) |bad| try lacks(res, bad);
     // The upstream connection is closed, with nothing more sent on it.
     try testing.expectEqualStrings("", try r.read(s, &in, null));
 }
@@ -1566,4 +1583,38 @@ test "preview io: a request over the stream cap waits for a slot, and 503 only a
     for (0..20) |_| r.pump();
     r.svc.drop("a");
     try testing.expectEqual(@as(usize, 0), (try r.read(c4, &out, null)).len);
+}
+
+test "preview io: a dev server's cookies come back prefixed, by the host asked for, and bounded" {
+    var r = try Rig.init();
+    defer r.deinit();
+    const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: sid=1; Domain=example.com\r\n" ++
+        "set-cookie: __Host-pelican=evil; Path=/; Secure\r\nSet-Cookie: =__Host-pelican=x\r\nSet-Cookie2: old=1\r\n\r\nok";
+    var out: [16 * 1024]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "web.preview.example.com", "__Host-pk-" },
+        .{ "web-0123456789abcdef.localhost:41000", "pk-" },
+        // Only a local host name is two labels.
+        .{ "web.preview.localhost", "__Host-pk-" },
+    }) |case| {
+        var req: [128]u8 = undefined;
+        const c = try r.client(try std.fmt.bufPrint(&req, "GET / HTTP/1.1\r\nHost: {s}\r\n\r\n", .{case[0]}));
+        defer proxy.closeFd(c);
+        const s = try r.accept(r.up.fd);
+        var in: [1024]u8 = undefined;
+        _ = try r.read(s, &in, "\r\n\r\n");
+        try send(s, response);
+        _ = linux.shutdown(s, linux.SHUT.WR);
+        defer proxy.closeFd(s);
+        const res = try r.read(c, &out, null);
+        var want: [64]u8 = undefined;
+        try has(res, try std.fmt.bufPrint(&want, "\r\nSet-Cookie: {s}sid=1", .{case[1]}));
+        try has(res, try std.fmt.bufPrint(&want, "\r\nSet-Cookie: {s}__Host-pelican=evil", .{case[1]}));
+        try testing.expectEqual(2, std.mem.count(u8, res, "Set-Cookie"));
+        try lacks(res, "Domain");
+    }
+    // Very many are cut off, and the response still arrives.
+    const res = try r.exchange("GET", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" ++ "Set-Cookie: a=1\r\n" ** 90 ++ "\r\nok", &out);
+    try testing.expectEqual(max_cookies, std.mem.count(u8, res, "Set-Cookie: __Host-pk-a=1"));
+    try testing.expect(std.mem.endsWith(u8, res, "\r\n\r\nok"));
 }
