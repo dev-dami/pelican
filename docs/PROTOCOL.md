@@ -288,7 +288,7 @@ or `hard`), `storage_scanned_ms` (wall ms of the measurement, 0 = not yet)
 `storage_inodes`, `storage_exceeded` (bool), and when over `storage_reason`
 (`storage_max`, `inodes_max`, `scan failed: ...`, `host.storage exceeded`)
 and `storage_action` (`frozen`, `evicted`, `refused`). An agent instance's
-row also has `agent` (`claude` or `codex`), `turn` (`running`, `finishing`
+row also has `agent` (`claude`), `turn` (`running`, `finishing`
 (its result is out, its process tree is exiting) or `idle`; `pelican list` shows `idle`/`running` as its STATE for an
 agent instance whose `state` is `created` or `active`, plus an AGENT
 column) and `agent_usage`: `requests`,
@@ -306,23 +306,29 @@ non-empty `write` of a stopped instance fail with `limit_reached`; so do
 | `memory_max` | int | bytes; default `instance.memory_default`, must lie within `instance.memory_min`..`instance.memory_max` |
 | `cpu_weight` | int | 1..10000; default `instance.cpu_weight` |
 | `argv` | string[] | optional; when given, the instance is launched and its state becomes `active` |
-| `agent` | string | optional, an adapter name: `claude`, `codex` or an `[agents.<name>]` table of the daemon's config (dx-harness); a per-turn agent instance (see `turn`); refused together with `argv`; an unknown name is `bad_params` naming the configured adapters |
+| `agent` | string | optional; exactly `claude`, a per-turn agent instance (see `turn`); refused together with `argv`; any other value is `bad_params` |
 | `model` | string | with `agent`: the model passed to the CLI (default: the CLI's own) |
-| `tools` | string[] | with `agent`: claude `--allowedTools` (default `Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch`; codex ignores it) |
-| `mcp` | string[] | with `agent` (d5-mcp): MCP servers, each `<name>=<spec>`; spec = a command line (stdio, split on whitespace), an `http(s)://` URL (remote streamable HTTP), or a JSON object `{"command","args","env"}` / `{"url","headers"}`. Name `[A-Za-z0-9_-]{1,64}`, at most 32 |
-| `hooks` | string | with `agent`: hooks JSON in the Claude Code schema, bare (`{"PostToolUse":[...]}`) or `{"hooks":{...}}`; at most 16 KiB |
-| `settings` | string | with `agent`: a settings fragment, a JSON object merged into claude's `settings.json` / rendered into codex's `config.toml`; security keys are refused (`bad_params`, the message names the key); at most 16 KiB |
+| `tools` | string[] | with `agent`: claude `--allowedTools` (default `Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch`) |
+
+The params `mcp`, `hooks` and `settings` were removed: `spawn` and
+`session.open` answer a request that has one of them (with any value, null
+included) with `bad_params` naming it.
 
 `spawn {project}` (dx-secrets) joins a `[projects.<name>]` table: `bad_params` for an unknown
 project, `permission_denied` unless the caller's uid (or user name) is a listed owner. Rows
 carry `"instance_id"` (16 hex digits, fresh per spawn; what `instance:` grants name) and
 `"project"` (absent = none).
 
-`agent`, `model`, `tools`, `mcp` (parsed), `hooks` (normalized) and
-`settings` are recorded in the instance's `agent.json` (daemon-owned, next
-to its workspace) before the reply; the whole record is capped at 60 KiB.
-`pelican spawn --instructions FILE` is client sugar: after the spawn it sends
-a `write` of the file to `CLAUDE.md` (claude) or `AGENTS.md` (codex).
+`agent`, `model` and `tools` are recorded in the instance's `agent.json`
+(daemon-owned, next to its workspace) before the reply; the whole record is
+capped at 60 KiB. `pelican spawn --instructions FILE` is client sugar: after
+the spawn it sends a `write` of the file to `CLAUDE.md`.
+
+A record (v1 `agent.json` or a v2 session file) that names another agent,
+carries `mcp`, `hooks` or `settings`, or is a fork that never ran is not run:
+a `turn` or an interactive start on it is refused (`invalid_state`, naming
+what was removed), and the record is not rewritten. `pelican diff`, `apply`
+and `rm` still work.
 
 ```
 > {"v":1,"id":5,"method":"spawn","params":{"name":"web","memory_max":268435456,"argv":["sleep","600"]}}
@@ -362,8 +368,7 @@ daemon stops), the process is killed through its pidfd and reaped.
 ### turn (streamed)
 
 One agent turn in an instance spawned with `agent` (card a2-turn). The
-daemon runs the instance's CLI once, headless (`claude -p --resume <id>` /
-`codex exec resume <id>`), inside the instance with the same isolation as a
+daemon runs Claude Code once, headless (`claude -p --resume <id>`), inside the instance with the same isolation as a
 launch (rung, cgroup, Landlock, seccomp), stdin `/dev/null`, cwd the
 workspace. Between turns the instance runs no process.
 
@@ -371,7 +376,7 @@ workspace. Between turns the instance runs no process.
 | --- | --- | --- |
 | `instance` | string | required (`name` is accepted too) |
 | `prompt` | string | required unless `prompt_upload`; 1 byte .. `limits.max_prompt` (default 124 KiB = 126976 bytes: one argv element, under the kernel's 128 KiB MAX_ARG_STRLEN), no NUL |
-| `prompt_upload` | string | instead of `prompt`: a committed prompt upload (see `upload.*`), up to `limits.max_prompt_upload`; claude and codex get it on stdin, an `[agents.<name>]` adapter per its `prompt` mode (an argv adapter takes at most 124 KiB: `too_large`) |
+| `prompt_upload` | string | instead of `prompt`: a committed prompt upload (see `upload.*`), up to `limits.max_prompt_upload`; claude gets it on stdin |
 | `wake` | bool | optional; resume a hibernated instance first (see Auto-wake) |
 | `timeout_s` | int | optional, at most `limits.max_turn_timeout` (6 h; more is `bad_params`); default the connection's `hello.limits.turn_timeout_ms`, else `limits.turn_timeout` / `agents.turn_timeout` (10 min). At the deadline the turn's whole process tree is killed (`cgroup.kill` on the instance cgroup) |
 | `detach` | bool | optional. The reply comes once the turn has started: `{"instance","detached":true,"state":"running"}`; the turn runs on with no client (events still reach `await`s) |
@@ -414,24 +419,16 @@ and `agent`:
 | kind | payload |
 | --- | --- |
 | `session` | `session` (the CLI session id), `resumed` (bool) |
-| `text_delta` | `text` (claude only: every turn runs `--include-partial-messages`, so the reply arrives as it is written; codex `exec --json` prints whole messages only, so codex turns send no `text_delta`) |
+| `text_delta` | `text` (every turn runs `--include-partial-messages`, so the reply arrives as it is written) |
 | `text` | `text` (a whole assistant message; after claude's deltas it repeats them) |
-| `tool_use` | `id`, `name`, `input`: always a JSON object. Claude: the tool's input (a non-object is wrapped as `{"value":...}`). Codex: `{"command":"..."}` for a shell command, else the whole item. Over 64 KiB: `{"pelican_truncated":"<first 64 KiB>"}` |
+| `tool_use` | `id`, `name`, `input`: always a JSON object. The tool's input (a non-object is wrapped as `{"value":...}`). Over 64 KiB: `{"pelican_truncated":"<first 64 KiB>"}` |
 | `tool_result` | `id`, `output`, `is_error` |
 | `usage` | from the CLI: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude). Once more at the end of a turn that used the credential gateway, with `source: "gateway"`: this turn's `requests`, `input_tokens`, `output_tokens`, `refused`, the instance's `total_requests`, `total_input_tokens`, `total_output_tokens`, today's `day_tokens` (the instance's, all sessions), `session_day_tokens` (this session's) and `max_tokens_per_day` (when set) |
-| `result` | `ok`, `message` (the CLI's end of turn: claude's final text; codex prints none, so its last agent message is used). A turn the credential gateway refused for the daily budget: `ok` false and `message` `pelican: daily token budget for instance X reached (max_tokens_per_day=N); resets at 00:00 UTC (the agent said: ...)`. dx-secrets scope budgets answer the agent's HTTP call itself with 429 and `daily token budget for <scope> reached (N tokens per day)` or `daily request budget for <scope> reached (N requests per day)`, `<scope>` being `provider P`, `project J on P` or `instance I on P` |
-| `progress` | `data` (any JSON, at most 64 KiB serialised): a pelican-jsonl harness's `progress` line (dx-harness; never sent by claude or codex) |
-| `notice` | `message` (retries, codex errors, dropped over-long lines, a stored session dropped or a lost one retried fresh, the instance resumed for this turn, events dropped for a slow client: then also `dropped`) |
+| `result` | `ok`, `message` (the CLI's end of turn: claude's final text). A turn the credential gateway refused for the daily budget: `ok` false and `message` `pelican: daily token budget for instance X reached (max_tokens_per_day=N); resets at 00:00 UTC (the agent said: ...)`. dx-secrets scope budgets answer the agent's HTTP call itself with 429 and `daily token budget for <scope> reached (N tokens per day)` or `daily request budget for <scope> reached (N requests per day)`, `<scope>` being `provider P`, `project J on P` or `instance I on P` |
+| `notice` | `message` (retries, dropped over-long lines, a stored session dropped or a lost one retried fresh, the instance resumed for this turn, events dropped for a slow client: then also `dropped`) |
 | `error` | `reason`, `message` (the turn failed; sent before the error reply) |
 
-`agent` is the adapter name (identical to the v0.2 kind for claude and
-codex). A custom adapter's harness prints pelican-jsonl v1 (one JSON object
-per line with field `t`: `hello` (`pelican: 1`), `session` (`id`), `text`
-(`text`, `delta?`), `tool_use` (`id`, `name`, `input`), `tool_result` (`id`,
-`output`, `is_error?`), `usage`, `notice` (`message`), `progress` (`data`),
-`result` (`ok`, `message?`); see ADR 0002 §2) or plain text (each line is a
-`text_delta`; with `result = "exit-code"` the turn's `result` is `ok` when
-the process exits 0 and its `message` is the last 64 KiB of stdout).
+`agent` is always `claude`.
 
 Strings are cut at 64 KiB and the instance's gateway placeholder token is
 replaced by `[REDACTED]` (the real key never reaches the instance). The CLI's stdout is parsed line by line with a 256 KiB line
@@ -451,7 +448,7 @@ next non-droppable event or its final reply it gets the coalesced
 its topic pattern matches.
 
 Compatibility (jf2-author): `tool_use.input` changed from a string to a
-JSON object (codex: `{"command":"..."}`); a client that printed it as a
+JSON object; a client that printed it as a
 string must serialise the object. `list` rows of agent instances gained
 `turn` and `last_result`.
 
@@ -491,12 +488,11 @@ is not `[A-Za-z0-9._:-]{1,128}` (no leading `-`) fails the turn
 (`turn_failed`) and is never saved. A cancelled turn (client gone, daemon stopping) is
 killed. The CLI session id is saved in `agent.json` only when the CLI can
 resume it: the turn reached a result, or the CLI's session file exists in
-the agent home (claude `.claude/projects/<cwd-key>/<id>.jsonl`, codex
-`.codex/sessions/<Y>/<M>/<D>/rollout-<time>-<id>.jsonl`); otherwise a
+the agent home (`.claude/projects/<cwd-key>/<id>.jsonl`); otherwise a
 `notice` says it was not saved. A stored session whose file is gone is
 dropped when the next turn starts (`notice`; that turn starts fresh). If the
 CLI still answers that it has no record of the session ("No conversation
-found" and the codex equivalents), it is cleared and the same turn is retried
+found"), it is cleared and the same turn is retried
 once with a fresh session (`notice`), the reply being the retry's. During a
 turn the gateway usage is saved to `agent.json` every 5 s, so a daemon crash
 cannot refund the day's token budget. Hibernate and resume keep the session. `pelican turn` exits 0 when `ok`, 1 otherwise, 124 on a
@@ -527,7 +523,7 @@ argv element) or a workspace file larger than one `write`.
 - A prompt upload is held in daemon memory (≤ `limits.max_prompt_upload`,
   all uploads together at most `limits.max_queued_prompts`), then used
   once by `turn {"instance": .., "prompt_upload": "<id>"}` instead of
-  `prompt`. The daemon gives such a prompt to claude or codex on stdin (to an adapter by its `prompt` mode).
+  `prompt`. The daemon gives such a prompt to claude on stdin.
 - A disconnect parks the connection's uploads (an `upload.raw` body cut
   short is discarded; the offset stays at the last whole chunk). The same
   user resumes from any connection with `upload.begin {resume}` within
@@ -699,7 +695,7 @@ cgroup leaf of the instance group: `p-<name>` (named processes), `x-<seq>`
 | `proc.attach` (streamed) | `instance`, `proc`, `since?` (byte offset in the output ring) | `chunk`s (`stdout`; stdout and stderr interleaved), then `{exit_code, signal?, offset}` once the process exited and its output went out. Closing the connection detaches; the process runs on. A durable exec of that name (feature `durable`) is attached first. The attach is bound to the process it found: ownership is checked again on every output pump (`permission_denied` ends it), a process re-created under the same name is never streamed to it (`not_found` ends it), and destroying or hibernating the instance ends it with `{ended: "destroyed"\|"hibernated", offset}`. |
 | `proc.input` | `instance`, `proc`, `data` (base64, ≤ `max_data`), `eof?` | `{written}` (what the pipe or pty took now; `eof` on a terminal sends ^D) |
 | `proc.signal` | `instance`, `proc`, `signal` (`TERM`, `KILL`, `INT`, `HUP`, `STOP`, `CONT`) | `{}`; `KILL` takes the process's whole leaf; `TERM`/`KILL` cancel a restart |
-| `session.open` | `instance`, `session` (`[a-z0-9-]{1,32}`), `agent`, `model?`, `tools?` | `{instance, session}` |
+| `session.open` | `instance`, `session` (`[a-z0-9-]{1,32}`), `agent` (`claude`), `model?`, `tools?` | `{instance, session}` |
 | `session.list` | `instance` | `{sessions:[{session, agent, model?, harness_session?, turn}]}` |
 | `session.close` | `instance`, `session` | `{}` (busy while a turn runs in it) |
 | `turn` | + `session?` (default `default`, or the instance's only session) | as before |
