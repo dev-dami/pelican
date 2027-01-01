@@ -363,6 +363,11 @@ def wait_for(cond, secs):
 
 results, exit_code = [], None
 
+# Diagnostics such as "Detached from Claude." go to the client's stderr.
+def client_err():
+    with open(err_path, errors="replace") as f:
+        return f.read()
+
 def publish(done):
     with open(screen_path, "w", errors="replace") as f:
         f.write(view()[-400000:])
@@ -386,8 +391,9 @@ for step in plan["steps"]:
         ok = wait_for(ready, step.get("secs", 120))
     elif op == "expect":
         want, least = step["text"], step.get("min", 1)
-        ok = wait_for(lambda: view().count(want) >= least, step.get("secs", 180))
-        res["count"] = view().count(want)
+        seen = lambda: view().count(want) + client_err().count(want)
+        ok = wait_for(lambda: seen() >= least, step.get("secs", 180))
+        res["count"] = seen()
     elif op == "send":
         os.write(fd, step["text"].encode() + b"\r")
         pump(step.get("settle", 1.0))
@@ -482,6 +488,13 @@ req_key_with() { # marker: the upstream key of the last request carrying it
 reqoff() { wc -l <"$reqlog" 2>/dev/null | tr -d ' '; }
 reqs_have()  { grep -qF -- "$1" <<<"$(reqs_after "${2:-0}")"; }
 reqs_since_have() { grep -qF -- "$2" <<<"$(reqs_after "$1")"; }
+# The conversation's own requests: Claude's side requests (the title) offer
+# no tools and never carry CLAUDE.md.
+main_reqs_after() { # line offset
+  tail -n "+$(( $1 + 1 ))" "$reqlog" 2>/dev/null \
+    | jq -r 'select(.url | test("/v1/messages")) | (.body | fromjson) | select((.tools | length) > 0) | tostring' 2>/dev/null
+}
+main_req_has() { grep -qF -- "$2" <<<"$(main_reqs_after "$1")"; }
 scan_quiet() { scan_files "$@" >/dev/null 2>&1; }
 
 # ---- the shared framework, each part asserted -----------------------------
@@ -712,7 +725,8 @@ printf '%s\n' "$question" >"$qfile"
 check "the neutral question (neither marker in it) gets a reply in the same session" driver_step_ok live5 4 200 \
   || { diag "$(driver_step live5 3)"; diag "$(driver_step live5 4)"; driver_diag live5; }
 check "no Claude PID change across the late-file experiment" test "$(claude_pid "$inst")" = "$cp2"
-first_after="$(reqs_after "$off" | head -1)"
+check "the neutral question is in a conversation request after the write" poll 60 main_req_has "$off" "$question"
+first_after="$(head -1 <<<"$(main_reqs_after "$off")")"
 if grep -qF -- "$cmd_marker" <<<"$first_after"; then
   ok "late files: the next request after writing CLAUDE.md includes it automatically"
 else
@@ -727,7 +741,7 @@ printf '%s\n' "show me the notes file" >"$qfile2"
 check "the tool-asking exchange completes in the same session" driver_step_ok live5 6 240 \
   || { diag "$(driver_step live5 5)"; diag "$(driver_step live5 6)"; driver_diag live5; }
 check "the plain file's marker reached the model in a later request (tool-visible files)" \
-  reqs_since_have "$off2" "$plain_marker" \
+  poll 60 reqs_since_have "$off2" "$plain_marker" \
   || diag "later requests: $(reqs_after "$off2" | wc -l); $(reqs_after "$off2" | tail -c 600 | sed "s/$plain_marker/<plain>/g")"
 check "the late files never changed the live Claude process" test "$(claude_pid "$inst")" = "$cp2"
 kill_client live5; driver_done live5 60
@@ -749,7 +763,8 @@ snapshot_id="$id"; id=late2
 driver_start live7 24 80 "$plan7"
 id="$snapshot_id"
 driver_step_ok live7 2 200 || { diag "$(driver_step live7 2)"; driver_diag live7; }
-first_fresh="$(reqs_after "$off3" | head -1)"
+check "the fresh launch's question is in a conversation request" poll 60 main_req_has "$off3" "$question"
+first_fresh="$(head -1 <<<"$(main_reqs_after "$off3")")"
 if grep -qF -- "$cmd_marker" <<<"$first_fresh"; then
   ok "comparison: a fresh launch with CLAUDE.md present includes it in the first request"
 else
