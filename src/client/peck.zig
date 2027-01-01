@@ -371,11 +371,12 @@ fn runVerb(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     if (std.mem.eql(u8, verb, "list")) return list(ctx, rest);
     if (std.mem.eql(u8, verb, "live")) return client_mod.term.live.cmdLive(ctx, rest);
     if (std.mem.eql(u8, verb, "allow")) return client_mod.term.live.cmdAllow(ctx, rest);
+    if (std.mem.eql(u8, verb, "preview")) return preview(ctx, rest);
     return usage(ctx);
 }
 
 fn usage(ctx: *Ctx) anyerror!u8 {
-    try ctx.err.writeAll("usage: pelican peck open|put|get|list|rm|live|allow <id>\n");
+    try ctx.err.writeAll("usage: pelican peck open|put|get|list|rm|live|allow|preview <id>\n");
     return exit.usage;
 }
 
@@ -384,6 +385,32 @@ fn idArg(ctx: *Ctx, rest: []const []const u8) anyerror![]const u8 {
     const id = rest[0];
     if (!validId(id)) return dieText(ctx, bad_id_msg);
     return id;
+}
+
+/// A port as a person types it: digits only, 1 to 65535.
+pub fn parsePort(text: []const u8) ?u16 {
+    for (text) |c| if (!std.ascii.isDigit(c)) return null;
+    const port = std.fmt.parseInt(u16, text, 10) catch return null;
+    return if (port == 0) null else port;
+}
+
+/// `preview <id> [port]`: one line, a login link to the dev server in the
+/// peck. The link holds a token, so it goes to stdout and nowhere else.
+fn preview(ctx: *Ctx, rest: []const []const u8) anyerror!u8 {
+    if (rest.len < 1 or rest.len > 2) return usage(ctx);
+    const id = rest[0];
+    if (!validId(id)) return dieText(ctx, bad_id_msg);
+    const port: ?u16 = if (rest.len == 2) parsePort(rest[1]) orelse return usage(ctx) else null;
+    const a = ctx.arena;
+    var c = try connect(ctx);
+    defer c.close();
+    var p = protocol.Obj.init(a);
+    try p.str(a, "instance", try daemonName(a, id));
+    if (port) |n| try p.put(a, "port", .{ .integer = n });
+    const r = try callOk(ctx, &c, .peck_preview, p.value());
+    const url = protocol.getStr(r, "url") orelse return die(ctx, "the daemon sent no preview link", .{});
+    try ctx.out.print("{s}\n", .{url});
+    return exit.ok;
 }
 
 /// Create the peck if it is missing, wake it if asleep. `open` is the only
@@ -1106,4 +1133,29 @@ test "peck: client prints the embedded script unchanged" {
     try testing.expectEqualStrings(script, out.buffered());
     out.end = 0;
     try testing.expectEqual(exit.usage, try cmdClient(&ctx, &.{"x"}));
+}
+
+test "preview: a port is plain digits from 1 to 65535" {
+    try std.testing.expectEqual(@as(?u16, 1), parsePort("1"));
+    try std.testing.expectEqual(@as(?u16, 65535), parsePort("65535"));
+    for ([_][]const u8{ "", "0", "65536", "99999999999999999999", "+80", "-80", "8_0", "0x50", "80 ", "80a" }) |bad|
+        try std.testing.expectEqual(@as(?u16, null), parsePort(bad));
+}
+
+test "preview: a bad id or port is refused before the daemon is asked" {
+    var out_buf: [512]u8 = undefined;
+    var err_buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var ctx = @import("../ctx.zig").testing(&out, &err, &env);
+    for ([_][]const []const u8{
+        &.{"preview"},
+        &.{ "preview", "web", "0" },
+        &.{ "preview", "web", "+80" },
+        &.{ "preview", "web", "80", "81" },
+    }) |argv| try std.testing.expectEqual(exit.usage, try cmd(&ctx, argv));
+    try std.testing.expectEqual(exit.failure, try cmd(&ctx, &.{ "preview", "-web" }));
+    try std.testing.expectEqualStrings("", out.buffered());
 }

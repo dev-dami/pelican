@@ -345,12 +345,28 @@ pub const commands = [_]Command{
     .{ .name = "diff", .group = .instances, .summary = "show what Claude changed in this repo's peck", .usage = "diff" },
     .{ .name = "apply", .group = .instances, .summary = "bring the peck's work back as branch pelican/<peck>", .usage = "apply" },
     .{ .name = "allow", .group = .instances, .summary = "let this repo's peck reach one domain, or list them", .usage = "allow [domain]" },
+    .{ .name = "preview", .group = .instances, .summary = "open the dev server running in this repo's peck", .usage = "preview [port]", .body =
+    \\Prints one link to the dev server Claude started in this repo's peck.
+    \\Open it in a browser within 2 minutes; it works once. Run the command
+    \\again for another browser or device. Give the port when several
+    \\servers are running.
+    \\
+    \\If the server has PELICAN_PREVIEW_DOMAIN set, the link is an https
+    \\address that also works on a phone (`pelican setup` shows how). If not,
+    \\it is a localhost address: over ssh, leave the command running while
+    \\you look, and press Ctrl-C to close it.
+    \\
+    \\For PELICAN_PREVIEW_DOMAIN, use a separate domain that hosts nothing
+    \\else (for example one bought just for this), not a subdomain of your
+    \\site: a peck's pages there could get past your sites' cookie protection.
+    \\
+    },
     .{ .name = "rm", .group = .instances, .summary = "remove this repo's peck", .usage = "rm" },
     .{ .name = "login", .group = .host, .summary = "use a pelican server over ssh", .usage = "login <destination>" },
     .{ .name = "logout", .group = .host, .summary = "forget the saved server", .usage = "logout" },
     .{ .name = "client", .group = .host, .summary = "print the laptop script", .usage = "client" },
     .{ .name = "setup", .group = .host, .summary = "check this server and install the Claude key", .usage = "setup [--key-file PATH]" },
-    .{ .name = "peck", .group = .host, .summary = "server verbs the laptop script calls", .usage = "peck open|put|get|list|rm|live|allow <id>", .hidden = true },
+    .{ .name = "peck", .group = .host, .summary = "server verbs the laptop script calls", .usage = "peck open|put|get|list|rm|live|allow|preview <id>", .hidden = true },
     // Info.
     .{ .name = "version", .group = .info, .summary = "print the version", .usage = "version [--verbose]", .body =
     \\  -v, --verbose   also print commit, target and build mode
