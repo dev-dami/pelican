@@ -6569,7 +6569,7 @@ test "speed birth: a plain peck reopens with its launch identity and no initial 
     var m = try testModules(a, "", settings);
     const paths = m.paths;
     defer std.Io.Dir.cwd().deleteTree(std.testing.io, std.fs.path.dirname(paths.data_dir).?) catch {};
-    const marker = [_]store.Store.NewFile{.{ .name = spawn_incomplete_file, .data = "" }};
+    const marker = [_]store.Store.NewFile{ .{ .name = spawn_incomplete_file, .data = "" }, .{ .name = net_mod.record_file, .data = "deny" } };
     const meta = makeMeta("peck-a", "host", 64 << 20, 100).?;
 
     // A persistence failure leaves nothing behind.
@@ -6595,6 +6595,8 @@ test "speed birth: a plain peck reopens with its launch identity and no initial 
         // A lost empty dir is put back by the next open.
         try d.deleteDir(std.testing.io, "work");
     }
+    // A birth interrupted while still staged.
+    try m.st.inst.createDirPath(std.testing.io, ".new-peck-c/workspace");
     m.deinit();
     m = try Modules.init(std.testing.allocator, std.testing.io, paths, .rootless, null, settings);
     defer m.deinit();
@@ -6605,7 +6607,10 @@ test "speed birth: a plain peck reopens with its launch identity and no initial 
         var d = try m.st.openInstance("peck-a");
         defer d.close(std.testing.io);
         _ = try d.statFile(std.testing.io, "work", .{});
+        var nb: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("deny", try d.readFile(std.testing.io, net_mod.record_file, &nb));
     }
+    try std.testing.expectError(error.FileNotFound, m.st.inst.statFile(std.testing.io, ".new-peck-c", .{}));
     _ = m.rollbackIncompleteSpawn("peck-b");
     try std.testing.expect(if (m.st.get("peck-b")) |_| false else |_| true);
 
