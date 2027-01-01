@@ -531,7 +531,7 @@ note_tree() {
 # The peck has the copy sent as commit $1 with tree $2. $tmp/pending.left holds
 # every other noted copy. They stay, and so does the base this one replaces:
 # answers come in any order, and after an `rm` whose answer was lost one of them
-# may be what a new peck of this name holds. Only `rm` forgets. The lock is held.
+# may be what a new peck of this name holds. The lock is held.
 note_copy() {
 	sent=
 	[ ! -e "$base_file" ] || IFS= read -r sent <"$base_file" || sent=
@@ -577,23 +577,6 @@ settle_locked() {
 	[ -z "$found" ] || note_copy "$1" "$sent_tree"
 }
 
-# The server may have the copy just sent, commit $snap with tree $tree. Its note can
-# be gone: an `rm` takes those it saw, and this copy can have reached the peck made
-# after that one. It is noted again then; for a peck that is gone it does no harm.
-# The lock is held.
-note_sent() {
-	is_base "$snap" || grep -q "^$snap " "$pending_file" 2>/dev/null ||
-		printf '%s %s\n' "$snap" "$tree" >>"$pending_file" || die "cannot write $pending_file"
-}
-
-# The server has the copy just sent.
-settle_sent() {
-	lock
-	note_sent
-	settle_locked "$snap"
-	unlock
-}
-
 settle() {
 	[ -n "$1" ] || return 0
 	lock
@@ -607,12 +590,17 @@ settle() {
 drop_refused() {
 	lock
 	if [ -n "$2" ] && [ -e "$pending_file" ] && is_base "$2"; then
-		found=0
-		grep -v "^$1 " "$pending_file" >"$tmp/pending.left" || found=$?
-		[ "$found" -le 1 ] || die "cannot read $pending_file"
-		save_pending
+		drop_note "$1"
 	fi
 	unlock
+}
+
+# Takes the note of commit $1 out of the pending file. The lock is held.
+drop_note() {
+	found=0
+	grep -v "^$1 " "$pending_file" >"$tmp/pending.left" || found=$?
+	[ "$found" -le 1 ] || die "cannot read $pending_file"
+	save_pending
 }
 
 # Succeeds when commit $1 is still the recorded copy: `rm`, or another copy,
@@ -625,50 +613,26 @@ is_base() {
 
 # `rm` deletes the peck on the server first and the records here after, with no
 # lock across the ssh. A `run` that starts meanwhile makes another peck and
-# writes records of its own, so only what this `rm` saw ages out.
+# settles a base of its own, so only the base this `rm` saw goes. The notes of
+# unanswered copies stay: one still on its way can reach the next peck of this
+# name, and for a peck that is gone a note does no harm.
 forget_records() {
 	make_tmp
-	: >"$tmp/saw.base" && : >"$tmp/saw.pending" || die 'cannot write a temporary file'
 	lock
-	[ ! -e "$base_file" ] || cat -- "$base_file" >"$tmp/saw.base" || die "cannot read $base_file"
-	[ ! -e "$pending_file" ] || cat -- "$pending_file" >"$tmp/saw.pending" ||
-		die "cannot read $pending_file"
+	saw=
+	[ ! -e "$base_file" ] || IFS= read -r saw <"$base_file" || die "cannot read $base_file"
 	unlock
 
 	remote rm "$id" </dev/null || remote_failed $?
 
 	lock
-	forget_locked
-	unlock
-}
-
-# What forget_records keeps once the peck is gone on the server: every copy noted
-# since, as that is another peck's. The lock is held.
-forget_locked() {
-	added=
-	if [ -e "$pending_file" ]; then
-		: >"$tmp/pending.left" || die 'cannot write a temporary file'
-		while IFS=' ' read -r sent tree_sent; do
-			[ -n "$sent" ] || continue
-			cat -- "$tmp/saw.base" "$tmp/saw.pending" | grep -q "^$sent" && continue
-			added=yes
-			printf '%s %s\n' "$sent" "$tree_sent" >>"$tmp/pending.left" || die 'cannot write a temporary file'
-		done <"$pending_file"
-		save_pending
+	if [ -n "$saw" ] && [ -e "$pending_file" ]; then
+		drop_note "$saw"
 	fi
-
-	: >"$tmp/now.base" || die 'cannot write a temporary file'
-	[ ! -e "$base_file" ] || cat -- "$base_file" >"$tmp/now.base" || die "cannot read $base_file"
-	if ! cmp -s "$tmp/saw.base" "$tmp/now.base"; then
-		# A newer run settled: its base, trees and applied are its own.
-		return 0
-	fi
-	if [ -s "$tmp/saw.base" ]; then
+	if is_base "$saw"; then
 		rm -f -- "$base_file" "$trees_file" "$applied_file" || die "cannot remove $base_file"
-	elif [ -z "$added" ]; then
-		# No base before or now, and no copy on its way.
-		rm -f -- "$trees_file" "$applied_file" || die "cannot remove $trees_file"
 	fi
+	unlock
 }
 
 # Sets is_new and peck_base from the one-line answer of `peck open`, or fails.
@@ -736,31 +700,25 @@ cmd_run() {
 		# ssh itself says is shown at once, on the user's stderr kept as 4.
 		exec 4>&2
 		if remote put "$id" <"$tmp/send.bundle" >/dev/null 2>"$tmp/put.err"; then
-			settle_sent
+			settle "$snap"
 		else
 			# The server keeps two copies from mixing. If the peck now has
 			# work, another run (or this one, unanswered) finished the copy.
-			# Noted first, as this look can be lost too.
-			lock
-			note_sent
-			unlock
 			open_peck
 			if [ "$is_new" = true ]; then
 				plain <"$tmp/put.err" >&2
 				say 'copying the repo failed, so Claude was not started. Run `pelican run` to try again.'
 				exit 1
 			fi
-			if [ "$peck_base" = "$snap" ]; then
-				settle_sent
-			else
-				settle "$peck_base"
-				drop_refused "$snap" "$peck_base"
-			fi
+			settle "$peck_base"
+			[ "$peck_base" = "$snap" ] || drop_refused "$snap" "$peck_base"
 		fi
-	elif [ ! -e "$pending_file" ] && [ ! -e "$base_file" ]; then
-		say "no record of what was sent to peck $id; diff and apply will not work from here."
 	else
 		settle "$peck_base"
+		if [ ! -e "$pending_file" ] && [ ! -e "$base_file" ] ||
+			{ [ -n "$peck_base" ] && ! is_base "$peck_base"; }; then
+			say "no record of what was sent to peck $id; diff and apply will not work from here."
+		fi
 		note_older_copy
 	fi
 	cleanup

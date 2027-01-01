@@ -1193,9 +1193,9 @@ forgetting() {
     wait "$p1"; rc=$?
     [[ $rc -eq 0 && "$(cat "$work/rm.out")" == "removed peck $id, "* ]] && ok "$1" || { notok "$1 (got $rc)"; diag "$(cat "$work/rm.out" "$work/rm.err")"; }
   }
-  gone_records() { # label: none of the four records is left
+  gone_records() { # label: none of the records of a settled peck is left
     local f left=""
-    for f in base pending trees applied; do [[ -e $(rec "$f") ]] && left+="$(rec "$f") "; done
+    for f in base trees applied; do [[ -e $(rec "$f") ]] && left+="$(rec "$f") "; done
     same "$1" "" "$left"
   }
 
@@ -1341,24 +1341,30 @@ forgetting() {
     cd "$work" || exit 1
   done
 
-  # e. The same copy, but the `rm` is answered and forgets its note before it
-  # lands in the peck made after it. Then once more with the connection lost as
-  # it lands: a later run finds it.
-  local how want
-  for how in answered lost; do
-    want=0; [[ $how == lost ]] && want=1
+  # e. The same copy, but the `rm` is answered before it lands in the peck made
+  # after it. Then once more with the connection lost as it lands, and once with
+  # the `rm` answered only after that: a later run finds it.
+  local how want p_rm
+  for how in answered lost late-rm; do
+    want=0; [[ $how == answered ]] || want=1
     new_repo "$work/forget-landed-$how"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
     claude_idle; id="$(id_of .)"
     rm -f "$standin/held" "$standin/go"; : >"$standin/hold-put"
     C run >/dev/null 2>"$work/early.err" </dev/null & pa=$!
     for _ in $(seq 600); do [[ -f $standin/held ]] && break; sleep 0.05; done
-    C rm >/dev/null 2>"$work/rm.err" </dev/null; rc=$?
-    [[ $rc -eq 0 && ! -e $(rec pending) ]] && ok "rm forgets a copy that is held before it is sent" || { notok "rm beside a held copy (got $rc)"; diag "$(cat "$work/rm.err")"; }
-    [[ $how == lost ]] && : >"$standin/lose-all"
+    if [[ $how == late-rm ]]; then
+      held_rm && ok "rm is held while a copy is held before it is sent" || notok "rm is held beside a held copy"
+      p_rm=$p1
+    else
+      C rm >/dev/null 2>"$work/rm.err" </dev/null; rc=$?
+      [[ $rc -eq 0 && -s $(rec pending) ]] && ok "rm keeps the note of a copy that is held before it is sent ($how)" || { notok "rm beside a held copy, $how (got $rc)"; diag "$(cat "$work/rm.err")"; }
+    fi
+    [[ $how == answered ]] || : >"$standin/lose-all"
     "$PELICAN" peck open "$id" >/dev/null 2>"$work/open.err" </dev/null || diag "$(cat "$work/open.err")"
     : >"$standin/go"; wait "$pa"; pc=$?
     [[ $pc -eq $want ]] && ok "the held copy fills the peck made after the rm ($how)" || { notok "the held copy, $how (got $pc)"; diag "$(cat "$work/early.err")"; }
-    [[ $how == lost ]] && run_ok "a run once the connection is back"
+    if [[ $how == late-rm ]]; then p1=$p_rm; released_rm "the held rm goes on after the copy landed"; fi
+    [[ $how == answered ]] || run_ok "a run once the connection is back ($how)"
     settled "after a copy outlived an rm ($how)"
     P 'echo late work >/workspace/n.txt'
     out="$(C apply 2>&1)"; rc=$?
@@ -1368,14 +1374,15 @@ forgetting() {
     cd "$work" || exit 1
   done
 
-  # f. A plain rm forgets everything, settled or not.
+  # f. A plain rm forgets a settled peck. The note of an unanswered copy stays.
   new_repo "$work/forget-c"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
   claude_idle; run_ok "run for the peck a plain rm removes"
   id="$(id_of .)"
   [[ -e $(rec base) && -e $(rec trees) ]] && ok "a settled run left a base and a tree" || notok "a settled run left a base and a tree"
   C rm >"$work/rm.out" 2>"$work/rm.err"; rc=$?
   [[ $rc -eq 0 ]] && ok "a plain rm of a settled peck" || { notok "a plain rm (got $rc)"; diag "$(cat "$work/rm.err")"; }
-  gone_records "a plain rm leaves none of the four records"
+  gone_records "a plain rm leaves no record"
+  same "a plain rm of a settled peck leaves no note" none "$(recorded pending)"
   cd "$work" || exit 1
   new_repo "$work/forget-d"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
   : >"$standin/lose-all"
@@ -1386,8 +1393,14 @@ forgetting() {
   "$git_bin" rev-parse 'HEAD^{tree}' >"$(rec trees)"
   C rm >"$work/rm.out" 2>"$work/rm.err"; rc=$?
   [[ $rc -eq 0 ]] && ok "a plain rm of a peck with only a pending line" || { notok "a plain rm with a pending line (got $rc)"; diag "$(cat "$work/rm.err")"; }
-  gone_records "a plain rm leaves none of the four records of an unsettled peck"
+  gone_records "a plain rm leaves only the note of an unsettled peck"
   same "a plain rm of an unsettled peck prints no error" "" "$(cat "$work/rm.err")"
+  out="$(C diff 2>&1)"; rc=$?
+  [[ $rc -ne 0 && "$out" == *"peck not found"* ]] && ok "diff says that the peck is gone" || { notok "diff after rm of an unsettled peck (got $rc)"; diag "$out"; }
+  run_ok "the next run starts anew beside the old note"
+  out="$(C apply 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] && ok "and apply works" || { notok "apply beside an old note (got $rc)"; diag "$out"; }
+  C rm >/dev/null 2>&1
   cd "$work" || exit 1
 }
 
