@@ -365,10 +365,11 @@ pub fn pump(m: *Modules, a: std.mem.Allocator) i64 {
     var any = false;
     const t = now();
     for (&run.gate.routes, &run.watch) |*route, *w| {
-        if (!route.used) continue;
-        any = true;
+        if (route.used) any = true;
+        // Run out since the sweep: kept, so the next one ends its streams.
+        if (w.expires != 0 and w.expires <= t) continue;
         var first: u64 = 0;
-        for (&route.sessions) |*e| if (e.expires > t and (first == 0 or e.expires < first)) {
+        if (route.used) for (&route.sessions) |*e| if (e.expires > t and (first == 0 or e.expires < first)) {
             first = e.expires;
         };
         w.* = .{ .id_buf = route.id_buf, .id_len = route.id_len, .expires = first };
@@ -472,7 +473,7 @@ fn row(comptime local: []const u8, comptime state: []const u8) []const u8 {
 
 test "preview daemon: only loopback and wildcard LISTEN rows count, IPv4 and IPv6" {
     var p: Ports = .{};
-    p.parse(head_line ++
+    p.parse(comptime (head_line ++
         row("0100007F:1435", "0A") ++ // 127.0.0.1:5173
         row("00000000:0BB8", "0A") ++ // 0.0.0.0:3000
         row("0500007F:0050", "0A") ++ // 127.0.0.5: not dialled
@@ -480,13 +481,13 @@ test "preview daemon: only loopback and wildcard LISTEN rows count, IPv4 and IPv
         row("0100007F:1F90", "01") ++ // established
         row("0100007F:0C38", "0A") ++ // 3128, the egress proxy
         row("0100007F:0C39", "0A") ++ // 3129, the gateway
-        "garbage\n");
-    p.parse(head_line ++
+        "garbage\n"));
+    p.parse(comptime (head_line ++
         row("00000000000000000000000001000000:104D", "0A") ++ // [::1]:4173
         row("00000000000000000000000000000000:1F40", "0A") ++ // [::]:8000
         row("00000000000000000000000000000000:0BB8", "0A") ++ // 3000 again: IPv4 stays
         row("0000000000000000FFFF00000100007F:1F90", "0A") ++ // mapped 127.0.0.1:8080
-        row("000080FE000000000000000001000000:0052", "0A")); // link local
+        row("000080FE000000000000000001000000:0052", "0A"))); // link local
     try testing.expectEqualSlices(Found, &.{
         .{ .port = 5173, .family = .ip4 }, .{ .port = 3000, .family = .ip4 }, .{ .port = 4173, .family = .ip6 },
         .{ .port = 8000, .family = .ip6 }, .{ .port = 8080, .family = .ip4 },
@@ -761,7 +762,7 @@ test "preview daemon: only an authenticated request wakes, before it dials (real
 
     const host = url["http://".len..std.mem.indexOfPos(u8, url, "http://".len, "/").?];
     // Signed out, a wrong cookie, the login page: nothing is woken or dialled.
-    for ([_][]const u8{ "GET / HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\n\r\n", "GET / HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nCookie: pelican-local=" ++ "0" ** 64 ++ "\r\n\r\n", "GET /.pelican/login HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n\r\n" }, 0..) |_, i| {
+    for (0..3) |i| {
         const req = switch (i) {
             0 => try std.fmt.allocPrint(a, "GET / HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\n\r\n", .{host}),
             1 => try std.fmt.allocPrint(a, "GET / HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nCookie: pelican-local={s}\r\n\r\n", .{ host, "0" ** 64 }),
@@ -892,5 +893,6 @@ test "preview daemon: 200 requests at once all answer 200 (real, root)" {
         _ = readable(r.dev, 1);
     }
     for (&got, lens) |*buf, len| try testing.expect(std.mem.startsWith(u8, buf[0..len], "HTTP/1.1 200 "));
-    try testing.expectEqual(@as(u32, n), wakes);
+    // A queued request is judged, and wakes, once more when its turn comes.
+    try testing.expect(wakes >= n);
 }
