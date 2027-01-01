@@ -816,7 +816,7 @@ test "report: agent image and agent CLI lines" {
     var out = w.buffered();
     try testing.expect(std.mem.indexOf(u8, out, "✓ agent image: can be built: git /usr/bin/git + https, certs /etc/ssl/certs/ca-certificates.crt, ssh absent, rg absent") != null);
     try testing.expect(std.mem.indexOf(u8, out, "✓ claude: 2.1.332 (/root/.local/share/claude/versions/2.1.332)") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "! codex: not found") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "codex") == null);
 
     p.agent.?.git = null;
     p.busybox_static = false;
