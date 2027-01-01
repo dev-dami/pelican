@@ -301,14 +301,12 @@ mv "$work/wt-away" "$work/wt-unplugged"
 out="$(C apply 2>&1)"; rc=$?
 check "3: a branch a missing worktree is rebasing is not moved" \
   eval '[[ $rc -eq 1 && $(git rev-parse "$branch") == "$held" ]] && has "checked out"'
-git branch -q -f "$branch" "$held"
 mv "$work/wt-unplugged" "$work/wt-away"
 # What cannot be read might be using the branch.
 rm "$adm/rebase-merge/head-name"; mkdir "$adm/rebase-merge/head-name"
 out="$(C apply 2>&1)"; rc=$?
 check "3: a worktree whose state cannot be read stops the move" \
   eval '[[ $rc -eq 1 && $(git rev-parse "$branch") == "$held" ]] && has "cannot tell"'
-git branch -q -f "$branch" "$held"
 rmdir "$adm/rebase-merge/head-name"
 git worktree remove -f -f "$work/wt-away"
 
