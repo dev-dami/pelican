@@ -307,7 +307,8 @@ test "pecks live: usage errors exit 64 before touching a daemon" {
     var ctx = @import("../ctx.zig").testing(&out.writer, &out.writer, &env);
     try testing.expectEqual(@as(u8, 64), try cmdLive(&ctx, &.{"Not Valid"}));
     try testing.expectEqual(@as(u8, 64), try cmdLive(&ctx, &.{ "x", "--", "\xff" }));
-    try testing.expectEqual(@as(u8, 64), try cmdAllow(&ctx, &.{"x"}));
+    try testing.expectEqual(@as(u8, 64), try cmdAllow(&ctx, &.{}));
+    try testing.expectEqual(@as(u8, 64), try cmdAllow(&ctx, &.{ "x", "" }));
     try testing.expectEqual(@as(u8, 64), try cmdAllow(&ctx, &.{ "Bad", "example.com" }));
 }
 
