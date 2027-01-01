@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # b3-journal: the journal against a real daemon, on a full disk and under
 # kill -9.
 #
@@ -43,7 +45,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       find "$rl_cg" -depth -type d -exec rmdir {} \; 2>/dev/null || echo "t_b3_journal: could not remove $rl_cg" >&2
     fi
     if [[ $rl_created -eq 1 ]]; then
-      pkill -KILL -u "$rl_user" 2>/dev/null || true
+      kill_uid "$rl_user"
       sleep 0.2
       userdel "$rl_user" 2>/dev/null || echo "t_b3_journal: could not delete user $rl_user" >&2
     fi
@@ -59,7 +61,8 @@ if [[ "${1:-}" == "--rootless" ]]; then
   mkdir -p "$rl_work/bin" "$rl_work/full"
   cp "$PELICAN" "$rl_work/bin/pelican"
   cp "${BASH_SOURCE[0]}" "$rl_work/bin/t_b3_journal.sh"
-  chmod 755 "$rl_work/bin" "$rl_work/bin/pelican" "$rl_work/bin/t_b3_journal.sh"
+  cp "$E2E_SAFE" "$rl_work/bin/safe.sh"
+  chmod 755 "$rl_work/bin" "$rl_work/bin/pelican" "$rl_work/bin/t_b3_journal.sh" "$rl_work/bin/safe.sh"
   if mount -t tmpfs -o size=8m,mode=0700 pelican-b3 "$rl_work/full"; then rl_mnt="$rl_work/full"; fi
   chown "$rl_user:" "$rl_home" "$rl_work" "$rl_work/full"
   chmod 700 "$rl_home"; chmod 755 "$rl_work"
@@ -207,7 +210,11 @@ step_full() {
   if dstart; then notok "full: a brand-new data dir on a full disk started (expected a clear refusal)"
   else
     out="$(tail -n 5 "$work/daemon.log")"
-    if [[ "$out" == *"no space left on device"*"$PELICAN_DATA_DIR"*"KiB free"* ]]; then ok "full: a brand-new data dir on a full disk is refused naming the dir and the space needed"
+    # The data dir is opened by writing FORMAT before the journal exists, so
+    # this refusal is the store's, not the journal's: it names the dir and the
+    # cause but has no free-space figure (that one is the journal's).
+    if [[ "$out" == *"$PELICAN_DATA_DIR"* ]] && [[ "$out" == *"no space left on device"* || "$out" == *NoSpaceLeft* ]]; then
+      ok "full: a brand-new data dir on a full disk is refused naming the dir and the cause"
     else notok "full: refusal text for a brand-new data dir on a full disk"; fi
     diag "$out"
   fi

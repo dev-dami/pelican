@@ -852,7 +852,7 @@ EOF
   # Teardown: unit file, links and loaded unit gone; no process survived;
   # the live pelican dirs are exactly as before.
   waitfor '! kill -0 "$pid2" 2>/dev/null' || fail "systemd: uninstall left the daemon stand-in running (pid $pid2)"
-  ! pgrep -f "$T/sd-bin" >/dev/null || fail "systemd: stand-in processes survived: $(pgrep -af "$T/sd-bin")"
+  ! mark_running "$T/sd-bin" || fail "systemd: stand-in processes survived: $(mark_pids "$T/sd-bin")"
   [[ ! -e "/run/systemd/system/$SDNAME.service" ]] || fail "systemd: uninstall left the runtime unit"
   rm -rf "/run/systemd/system/$SDNAME.service.d"
   systemctl daemon-reload

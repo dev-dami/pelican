@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # c4-gc: disk GC of agent session transcripts, against a real daemon and the
 # local mock LLM (Claude Code through the credential gateway).
 #
@@ -63,7 +65,7 @@ cleanup() {
   [[ -n $mock_pid ]] && kill "$mock_pid" 2>/dev/null
   kill_cgroup_tree "$cg"
   rm -rf "$work"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null; fi
   if [[ $st_created -eq 1 ]]; then userdel "$st" 2>/dev/null; fi
   if [[ $sg_created -eq 1 ]]; then groupdel "$sg" 2>/dev/null; fi
 }

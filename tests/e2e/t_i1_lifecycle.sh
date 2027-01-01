@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # i1: full instance lifecycle against a real daemon, end to end.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh             # as root (full rung)
@@ -6,7 +10,7 @@
 #   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh             # as any non-root user (light rung)
 #
 # Steps (TAP-style "ok N - what" / "not ok N - what"; exit 1 if any fail):
-#   a image  b daemon up  c spawn+list  d exec  e emit/await  f action chain
+#   a image  b daemon up  c spawn+list  d exec  e emit/await  f spawn after completed
 #   g checkpoint/hibernate/resume  h sandbox->socket rejected  i destroy
 #   j stop daemon, nothing left behind (processes, cgroups, mounts)
 #
@@ -21,7 +25,6 @@
 #   pelican write NAME PATH < data | read NAME PATH (instance can read/rm what write made)
 #   pelican checkpoint|hibernate|resume|destroy NAME
 #   daemon stops on SIGTERM; pid in $PELICAN_RUN_DIR/pelican.pid
-#   [actions.X] on/instance/command in $PELICAN_CONFIG_DIR/pelican.toml
 #   daemon emits "<instance>.completed" when an instance's process exits 0
 set -uo pipefail
 
@@ -45,7 +48,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       rmdir "$rl_cg" 2>/dev/null || echo "t_i1: could not remove $rl_cg" >&2
     fi
     if [[ $rl_created -eq 1 ]]; then
-      pkill -KILL -u "$rl_user" 2>/dev/null || true
+      kill_uid "$rl_user"
       sleep 0.2
       userdel "$rl_user" 2>/dev/null || echo "t_i1: could not delete user $rl_user" >&2
     fi
@@ -139,12 +142,12 @@ cleanup() {
     kill -KILL "$daemon_pid" 2>/dev/null || true
   fi
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
-  pkill -KILL -f "$mark" 2>/dev/null || true
+  kill_mark "$mark"
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(leftover_mounts | sort -r)
   if [[ $own_work -eq 1 ]]; then rm -rf "$work"; fi
   if [[ $sb_created -eq 1 ]]; then
-    pkill -KILL -u "$sb" 2>/dev/null || true
+    kill_uid "$sb"
     sleep 0.2
     userdel "$sb" 2>/dev/null || echo "t_i1: could not delete user $sb" >&2
   fi
@@ -169,33 +172,9 @@ else
   notok "image create minimal"; diag "$out"
 fi
 
-# --- f (setup). action chain config, written before the daemon starts ---------
-# Relative path: cwd is the workspace on both rungs (/workspace only exists in
-# the full rung's private rootfs).
-cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
-[actions.chain]
-on = "j1.completed"
-instance = "j2"
-command = ["/bin/sh", "-c", "echo fired > fired"]
-
-[actions.hiber]
-on = "t.ha"
-instance = "ha1"
-command = ["/bin/sh", "-c", "echo done > out.txt"]
-hibernate_after = true
-EOF
+# --- config, written before the daemon starts ----------------------------------
+: >"$PELICAN_CONFIG_DIR/pelican.toml"
 if [[ $is_root -eq 1 ]]; then
-  # p (setup): an action-spawned instance with a 48 MiB cap that eats memory
-  # until the OOM killer ends it (root only: rootless without a cgroup has
-  # no memory cap, so this never runs there).
-  cat >>"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
-
-[actions.oomer]
-on = "t.oom"
-instance = "oom1"
-memory_max = "48M"
-command = ["/bin/sh", "-c", "x=aaaaaaaaaaaaaaaa; while :; do x=\"$x$x\"; done"]
-EOF
   printf '\n[security]\nsandbox_user = "%s"\n' "$sb" >>"$PELICAN_CONFIG_DIR/pelican.toml"
 fi
 
@@ -242,7 +221,7 @@ if [[ $is_root -eq 1 ]]; then
   sbu="$(id -u "$sb")" sbg="$(id -g "$sb")"
   core_before="$(cat /proc/sys/kernel/core_pattern)"
   [[ "$(P exec w1 -- id -u 2>&1)" == 0 ]] || { d_ok=0; d_why+=" id-u-inside"; }
-  w1pid="$(pgrep -f -- "$mark" | head -1)"
+  w1pid="$(mark_pids "$mark" | head -1)"
   st="$(cat "/proc/$w1pid/status" 2>/dev/null)"
   grep -Eq "^Uid:[[:space:]]+$sbu[[:space:]]+$sbu[[:space:]]+$sbu[[:space:]]+$sbu\$" <<<"$st" || { d_ok=0; d_why+=" host-uid($(grep ^Uid <<<"$st"))"; }
   grep -Eq "^Gid:[[:space:]]+$sbg[[:space:]]+$sbg[[:space:]]+$sbg[[:space:]]+$sbg\$" <<<"$st" || { d_ok=0; d_why+=" host-gid($(grep ^Gid <<<"$st"))"; }
@@ -296,37 +275,23 @@ else
   notok "emit t.ping wakes await"; diag "emit rc=$erc: $eo"; diag "await rc=$arc: $(cat "$work/await.out")"
 fi
 
-# --- f. action chain: j1 exits 0 -> j1.completed -> [actions.chain] runs in j2 ---
+# --- f. spawn after completed: j1 exits 0 -> j1.completed, then j2 runs --------
+# Relative path: cwd is the workspace on both rungs (/workspace only exists in
+# the full rung's private rootfs).
+P await j1.completed --timeout 10s >"$work/j1.out" 2>&1 &
+aw=$!
+sleep 0.3
 out="$(P spawn j1 --image minimal -- /bin/true 2>&1)" || diag "spawn j1: $out"
 fired=0
-for _ in $(seq 50); do
-  if P read j2 fired 2>/dev/null | grep -q fired; then fired=1; break; fi
-  sleep 0.2
-done
-if [[ $fired -eq 1 ]]; then ok "action chain j1.completed -> j2 wrote fired"
-else notok "action chain j1.completed -> j2 wrote fired (10s)"; diag "$(P list 2>&1)"; fi
-
-# --- h2. hibernate_after: the action's instance hibernates once its program exits
-# ha1.completed is published first, then ha1 is hibernated with its workspace.
-h2_ok=1 h2_why=""
-P await ha1.completed --timeout 20s >"$work/ha.out" 2>&1 &
-h2_aw=$!
-for _ in $(seq 50); do pgrep -f "await ha1.completed" >/dev/null && break; sleep 0.1; done
-sleep 0.5
-P emit t.ha >/dev/null 2>&1 || { h2_ok=0; h2_why+=" emit"; }
-wait "$h2_aw" || { h2_ok=0; h2_why+=" no-completed($(cat "$work/ha.out"))"; }
-h2_state=""
-for _ in $(seq 50); do
-  h2_state="$(P list 2>/dev/null | awk '$1=="ha1"{print $2}')"
-  [[ "$h2_state" == evicted || "$h2_state" == hibernated ]] && break
-  sleep 0.2
-done
-[[ "$h2_state" == evicted || "$h2_state" == hibernated ]] || { h2_ok=0; h2_why+=" state=$h2_state"; }
-grep -q "hibernated after its action program exited" "$logf" || { h2_ok=0; h2_why+=" no-log"; }
-P read ha1 out.txt 2>/dev/null | grep -q done || { h2_ok=0; h2_why+=" workspace-lost"; }
-P destroy ha1 >/dev/null 2>&1 || { h2_ok=0; h2_why+=" destroy"; }
-if [[ $h2_ok -eq 1 ]]; then ok "hibernate_after: ha1.completed, then ha1 $h2_state with its workspace kept"
-else notok "hibernate_after hibernates the action instance after it exits;$h2_why"; diag "$(grep -E 'ha1|hiber' "$logf" | tail -n 5)"; fi
+if wait "$aw"; then
+  out="$(P spawn j2 --image minimal -- /bin/sh -c "echo fired > fired" 2>&1)" || diag "spawn j2: $out"
+  for _ in $(seq 50); do
+    if P read j2 fired 2>/dev/null | grep -q fired; then fired=1; break; fi
+    sleep 0.2
+  done
+fi
+if [[ $fired -eq 1 ]]; then ok "j1.completed awaited, then j2 wrote fired"
+else notok "j1.completed awaited, then j2 wrote fired"; diag "$(cat "$work/j1.out")"; diag "$(P list 2>&1)"; fi
 
 # --- g. checkpoint / hibernate / resume keeps the workspace ----------------------
 g_ok=1 g_why=""
@@ -411,13 +376,13 @@ start_daemon() {
   done
 }
 k_ok=1 k_why=""
-pgrep -f "$mark" >/dev/null || { k_ok=0; k_why+=" w1-not-running-before"; }
+mark_running "$mark" || { k_ok=0; k_why+=" w1-not-running-before"; }
 kill -KILL "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
 start_daemon
 [[ $up -eq 1 ]] || { k_ok=0; k_why+=" restart"; }
 if grep -q "re-adopted running instance w1" "$logf"; then
   k_mode="re-adopted"
-  pgrep -f "$mark" >/dev/null || { k_ok=0; k_why+=" adopted-but-not-running"; }
+  mark_running "$mark" || { k_ok=0; k_why+=" adopted-but-not-running"; }
   P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active|idle)' || { k_ok=0; k_why+=" adopted-not-listed-running"; }
   out="$(P exec w1 -- true 2>&1)" && { k_ok=0; k_why+=" exec-on-adopted-accepted"; }
   grep -q "re-adopted" <<<"$out" || { k_ok=0; k_why+=" exec-refusal($out)"; }
@@ -426,8 +391,8 @@ if grep -q "re-adopted running instance w1" "$logf"; then
 else
   k_mode="killed"
 fi
-for _ in $(seq 50); do pgrep -f "$mark" >/dev/null || break; sleep 0.1; done
-if pgrep -f "$mark" >/dev/null; then k_ok=0; k_why+=" stranded:$(pgrep -f "$mark" | tr '\n' ,)"; fi
+for _ in $(seq 50); do mark_running "$mark" || break; sleep 0.1; done
+if mark_running "$mark"; then k_ok=0; k_why+=" stranded:$(mark_pids "$mark" | tr '\n' ,)"; fi
 if [[ $is_root -eq 1 ]]; then
   [[ ! -e "$cg/i-w1" ]] || { k_ok=0; k_why+=" cgroup-i-w1-left"; }
 fi
@@ -444,12 +409,12 @@ kill -TERM "$daemon_pid" 2>/dev/null
 for _ in $(seq 100); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$daemon_pid" 2>/dev/null && { l_ok=0; l_why+=" daemon-alive-after-SIGTERM"; }
 wait "$daemon_pid" 2>/dev/null
-pgrep -f "$mark" >/dev/null && { l_ok=0; l_why+=" running-while-hibernated"; }
+mark_running "$mark" && { l_ok=0; l_why+=" running-while-hibernated"; }
 start_daemon
 [[ $up -eq 1 ]] || { l_ok=0; l_why+=" restart"; }
 out="$(P resume w1 2>&1)" || { l_ok=0; l_why+=" resume($out)"; }
 running=0
-for _ in $(seq 50); do if pgrep -f "$mark" >/dev/null; then running=1; break; fi; sleep 0.1; done
+for _ in $(seq 50); do if mark_running "$mark"; then running=1; break; fi; sleep 0.1; done
 [[ $running -eq 1 ]] || { l_ok=0; l_why+=" process-not-relaunched"; }
 P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active)' || { l_ok=0; l_why+=" list-state"; }
 out="$(P exec w1 -- cat note.txt 2>&1)"
@@ -469,7 +434,7 @@ if [[ $is_root -eq 1 ]]; then
   if [[ -d "$cg/i-w1" ]]; then
     bash -c 'echo $$ > "$1/cgroup.procs"; exec -a "$2" sleep 300' _ "$cg/i-w1" "sleep-$mark2" &
     sleep 0.3
-    pgrep -f "sleep-$mark2" >/dev/null || { k2_ok=0; k2_why+=" fake-legacy-not-started"; }
+    mark_running "sleep-$mark2" || { k2_ok=0; k2_why+=" fake-legacy-not-started"; }
   else
     k2_ok=0; k2_why+=" no-cgroup-i-w1"
   fi
@@ -477,9 +442,9 @@ if [[ $is_root -eq 1 ]]; then
   [[ $up -eq 1 ]] || { k2_ok=0; k2_why+=" restart"; }
   grep -q "restart: w1: pid [0-9]* does not run as host uid" "$logf" || { k2_ok=0; k2_why+=" no-reason-logged"; }
   grep -q "re-adopt w1: IdentityMismatch; killing it" "$logf" || { k2_ok=0; k2_why+=" not-killed"; }
-  for _ in $(seq 50); do pgrep -f "sleep-$mark2|$mark" >/dev/null || break; sleep 0.1; done
-  pgrep -f "sleep-$mark2" >/dev/null && { k2_ok=0; k2_why+=" host-root-process-survived"; pkill -KILL -f "sleep-$mark2"; }
-  pgrep -f "$mark" >/dev/null && { k2_ok=0; k2_why+=" w1-survived"; }
+  for _ in $(seq 50); do mark_running "sleep-$mark2|$mark" || break; sleep 0.1; done
+  mark_running "sleep-$mark2" && { k2_ok=0; k2_why+=" host-root-process-survived"; kill_mark "sleep-$mark2"; }
+  mark_running "$mark" && { k2_ok=0; k2_why+=" w1-survived"; }
   P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(evicted|hibernated)' || { k2_ok=0; k2_why+=" w1-not-hibernated"; }
   P resume w1 >/dev/null 2>&1 || { k2_ok=0; k2_why+=" resume"; }
   [[ "$(P exec w1 -- cat note.txt 2>&1)" == keep ]] || { k2_ok=0; k2_why+=" relaunch"; }
@@ -527,11 +492,11 @@ P config reload >/dev/null 2>&1 || { n_ok=0; n_why+=" reload"; }
 P resume w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" resume-before"; }
 P exec w1 -- /bin/sh -c "sleep 120; : ${mark}-orph" >/dev/null 2>&1 &
 n_cli=$!
-for _ in $(seq 50); do pgrep -f "${mark}-orph" >/dev/null && break; sleep 0.1; done
-pgrep -f "${mark}-orph" >/dev/null || { n_ok=0; n_why+=" exec-not-running"; }
+for _ in $(seq 50); do mark_running "${mark}-orph" && break; sleep 0.1; done
+mark_running "${mark}-orph" || { n_ok=0; n_why+=" exec-not-running"; }
 P hibernate w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" hibernate"; }
-for _ in $(seq 30); do pgrep -f "${mark}-orph" >/dev/null || break; sleep 0.1; done
-pgrep -f "${mark}-orph" >/dev/null && { n_ok=0; n_why+=" orphan:$(pgrep -f "${mark}-orph" | tr '\n' ,)"; }
+for _ in $(seq 30); do mark_running "${mark}-orph" || break; sleep 0.1; done
+mark_running "${mark}-orph" && { n_ok=0; n_why+=" orphan:$(mark_pids "${mark}-orph" | tr '\n' ,)"; }
 wait "$n_cli" 2>/dev/null
 P resume w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" resume"; }
 if [[ $n_ok -eq 1 ]]; then ok "exec in w1 is stopped with w1 on hibernate (no orphan)"
@@ -552,7 +517,7 @@ grep -q "old config kept" <<<"$out" || { q_ok=0; q_why+=" no-refusal"; }
 grep -q "line 282" <<<"$out" || { q_ok=0; q_why+=" no-line"; }
 kill -0 "$daemon_pid" 2>/dev/null || { q_ok=0; q_why+=" daemon-died"; }
 P status >/dev/null 2>&1 || { q_ok=0; q_why+=" daemon-unresponsive"; }
-pgrep -f "$mark" >/dev/null || { q_ok=0; q_why+=" w1-not-running"; }
+mark_running "$mark" || { q_ok=0; q_why+=" w1-not-running"; }
 P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active|idle)' || { q_ok=0; q_why+=" w1-list-state"; }
 cp "$work/pelican.toml.good" "$PELICAN_CONFIG_DIR/pelican.toml"
 P config reload >/dev/null 2>&1 || { q_ok=0; q_why+=" reload-good"; }
@@ -589,12 +554,12 @@ if [[ $is_root -eq 1 ]]; then
   # before the trigger, however loaded the host is.
   P await oom1.failed --timeout 25s >"$work/oom.out" 2>&1 &
   aw=$!
-  for _ in $(seq 50); do pgrep -f "await oom1.failed" >/dev/null && break; sleep 0.1; done
+  for _ in $(seq 50); do mark_running "await oom1.failed" && break; sleep 0.1; done
   sleep 1
-  P emit t.oom >/dev/null 2>&1
+  out="$(P spawn oom1 --image minimal --memory 48M -- /bin/sh -c 'x=aaaaaaaaaaaaaaaa; while :; do x="$x$x"; done' 2>&1)" || diag "spawn oom1: $out"
   wait "$aw"; arc=$?
   if [[ $arc -eq 0 ]] && grep -q '"reason":"oom"' "$work/oom.out"; then ok "OOM-killed instance: oom1.failed with reason oom"
-  else notok "OOM-killed instance: oom1.failed with reason oom"; diag "await rc=$arc: $(cat "$work/oom.out")"; diag "$(grep -E 'oom1|oomer' "$logf" | tail -n 5)"; fi
+  else notok "OOM-killed instance: oom1.failed with reason oom"; diag "await rc=$arc: $(cat "$work/oom.out")"; diag "$(grep -E 'oom1' "$logf" | tail -n 5)"; fi
   P destroy oom1 >/dev/null 2>&1
 else
   ok "skipped: OOM reason needs an instance cgroup with a memory cap (rootless light has none)"
@@ -662,7 +627,7 @@ else
 fi
 [[ "$pid" == "$daemon_pid" ]] && ! kill -0 "$daemon_pid" 2>/dev/null && daemon_pid=""
 sleep 0.3
-if pgrep -f "$mark" >/dev/null; then j_ok=0; j_why+=" processes:$(pgrep -f "$mark" | tr '\n' ,)"; fi
+if mark_running "$mark"; then j_ok=0; j_why+=" processes:$(mark_pids "$mark" | tr '\n' ,)"; fi
 if [[ $is_root -eq 1 && -d "$cg" ]]; then
   # The daemon's own runtime/ cgroup outlives it (it cannot rmdir the
   # cgroup it sits in); it must be empty. Instance cgroups must be gone.

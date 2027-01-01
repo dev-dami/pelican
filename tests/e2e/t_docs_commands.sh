@@ -1,193 +1,119 @@
 #!/usr/bin/env bash
-# docs: the `pelican ...` command lines in the README "Quick start" section
-# and the docs/INSTALL.md "Quick install" section are real commands.
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
+# docs: every `pelican ...` command line in a code block of README.md,
+# docs/INSTALL.md and docs/GUIDE.md names a command this binary has.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_docs_commands.sh
 #
-# A documented line is never handed to a shell. Only lines that start with
-# `pelican ` are taken, each is split on blanks into an argv, and a line with
-# any shell metacharacter (quotes, $, pipes, redirects, globs, ...) fails the
-# test, as does `pelican` used inside some other shell line. The argv runs
-# only if its subcommand is on an allowlist.
-# 1. Every line parses: `pelican <command> --help` (two words for config and
-#    image) exits 0 and does not say "unknown command".
-# 2. As root, the lines run in order (INSTALL first, then README), each with
-#    exit 0 and "hello" on stdin, against a temp daemon: temp config, data and
-#    run dirs, and a test cgroup root this run creates with mkdir (it must not
-#    exist yet). `pelican daemon ...` lines are not run, and neither are
-#    `config set|init` (they write the live config file). Afterwards the
-#    daemon is reaped, the cgroup is gone, and the live /etc/pelican,
-#    /var/lib/pelican, /run/pelican and /sys/fs/cgroup/pelican look exactly
-#    as before.
+# Nothing here is handed to a shell and nothing is run against a daemon: the
+# docs describe pecks, whose commands need a laptop login, a repo or a server,
+# so what this checks is that each documented command exists. Every line of a
+# code block (``` and ```sh alike) is read, with a leading "$ " prompt and a
+# trailing "# comment" taken off. `pelican` must be a command there: the first
+# word, or the word after an `ssh [opts] <destination>` (a line the laptop
+# runs). A line that only uses the name -- `cd pelican`,
+# `systemctl enable --now pelican`, `rm ~/.local/bin/pelican`,
+# `git switch pelican/<peck>` -- is not a command and is skipped.
+#
+# A documented line's command path is its first word, plus the second when the
+# first is a group (proc, session, port, config, image, checkpoint). The path
+# is real when `pelican help <path>` prints a usage line, or when the group's
+# own usage names the subcommand; a flag in command position must be a usage
+# request. Two commands that do not exist are put through the same checker
+# first: a checker that accepts everything fails the test.
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PELICAN="${PELICAN:-$repo/zig-out/bin/pelican}"
 [[ -x "$PELICAN" ]] || { echo "t_docs: no binary at $PELICAN" >&2; exit 2; }
 
-# Cleanup state first, and the trap before anything is created.
-T= DPID= CG= CG_CREATED=0
-kill_cg_tree() { # $1 = a cgroup dir this run created: kill everything in it, rmdir depth first
-  local d
-  [[ -d "$1" ]] || return 0
-  while IFS= read -r d; do echo 1 >"$d/cgroup.kill" 2>/dev/null || true; done < <(find "$1" -depth -type d 2>/dev/null)
-  while IFS= read -r d; do
-    for _ in $(seq 50); do [[ -s "$d/cgroup.procs" ]] || break; sleep 0.1; done
-    rmdir "$d" 2>/dev/null || true
-  done < <(find "$1" -depth -type d 2>/dev/null)
-}
-stop_daemon() {
-  [[ -n "$DPID" ]] || return 0
-  if kill -0 "$DPID" 2>/dev/null; then
-    kill -TERM "$DPID" 2>/dev/null || true
-    for _ in $(seq 100); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.1; done
-    kill -KILL "$DPID" 2>/dev/null || true
+# fail WHY: report the line and stop.
+fail() { echo "FAIL: $*"; exit 1; }
+
+# ---- the documented lines: FILE<TAB>LINE, from code blocks only ----
+lines="$(awk '
+  FNR == 1 { blk = 0 }
+  /^[[:space:]]*```/ { blk = !blk; next }
+  !blk { next }
+  {
+    line = $0
+    sub(/[ \t]+#.*$/, "", line)
+    sub(/^[ \t]+/, "", line)
+    sub(/[ \t]+$/, "", line)
+    if (line != "") print FILENAME ":" FNR "\t" line
+  }' "$repo/README.md" "$repo/docs/INSTALL.md" "$repo/docs/GUIDE.md")"
+
+groups=" proc session port config image checkpoint "
+
+# real PATH...: this binary's help or usage names the command.
+real() {
+  local w1="$1" w2="${2:-}" out
+  if [[ -n "$w2" && "$groups" == *" $w1 "* ]]; then
+    if out="$("$PELICAN" help "$w1" "$w2" 2>&1)" && grep -q '^Usage: pelican' <<<"$out"; then return 0; fi
+    out="$("$PELICAN" help "$w1" 2>&1)" || return 1
+    grep -qE "(^|[^a-z0-9_-])$w2([^a-z0-9_-]|$)" <<<"$out"
+    return
   fi
-  wait "$DPID" 2>/dev/null || true
-  DPID=
+  out="$("$PELICAN" help "$w1" 2>&1)" && grep -q '^Usage: pelican' <<<"$out"
 }
-cleanup() {
-  stop_daemon
-  if [[ "$CG_CREATED" == 1 ]]; then kill_cg_tree "$CG"; fi
-  if [[ -n "$T" ]]; then rm -rf "$T"; fi
-}
-trap cleanup EXIT
 
-fail() { echo "FAIL: $*"; [[ -n "$T" && -f "$T/log" ]] && sed 's/^/  | /' "$T/log"; exit 1; }
+# The checker must reject what the binary does not have, and accept what it
+# does: otherwise "every line is real" below would mean nothing.
+real run || fail "the checker does not accept 'pelican run', which exists"
+real frobnicate && fail "the checker accepts 'pelican frobnicate', which does not exist"
+real image bogus && fail "the checker accepts 'pelican image bogus', which does not exist"
+real proc bogus && fail "the checker accepts 'pelican proc bogus', which does not exist"
 
-# extract FILE HEADING_RE: the lines in the code blocks of the "## " section
-# whose heading matches HEADING_RE (subsections included) that use pelican,
-# with trailing "# comments" cut off.
-extract() {
-  awk -v re="$2" '
-    /^## / { insec = ($0 ~ re); inblk = 0; next }
-    insec && /^```/ { inblk = !inblk; next }
-    insec && inblk {
-      line = $0; sub(/[ \t]+#.*$/, "", line); sub(/^[ \t]+/, "", line)
-      if (line ~ /^pelican( |$)/ || line ~ /(^|[|;&(`]|\$\() *pelican( |$)/) print line
-    }' "$1"
-}
-readme="$(extract "$repo/README.md" '^## Quick start')"
-install="$(extract "$repo/docs/INSTALL.md" '^## Quick install')"
-[[ "$(printf '%s\n' "$readme" | grep -c .)" -ge 5 ]] || fail "README quick start: found too few pelican lines: $readme"
-[[ "$(printf '%s\n' "$install" | grep -c .)" -ge 1 ]] || fail "INSTALL quick install: found no pelican lines"
-lines="$(printf '%s\n%s\n' "$install" "$readme")"
-
-# argv LINE: LINE split on blanks into array W, or fail. Only plain
-# `pelican word word ...` lines pass.
-meta='[|&;<>()$`\\"'"'"'*?{}~!]|\[|\]'
-argv() {
-  [[ "$1" == "pelican" || "$1" == "pelican "* ]] || fail "documented line uses pelican inside a shell construct (not runnable as argv): $1"
-  if [[ "$1" =~ $meta ]]; then fail "documented line has a shell metacharacter (${BASH_REMATCH[0]}): $1"; fi
+# cmdwords LINE: set CW to the argv after `pelican`, or return 1 when the line
+# does not use pelican as a command.
+CW=()
+cmdwords() {
+  local IFS=$' \t' i w
+  local -a W
   read -r -a W <<<"$1"
-}
-# allowed: the subcommands this test may run. Anything else fails.
-allowed() {
-  case "${W[1]:-} ${W[2]:-}" in
-  "--help "* | "help "* | "version "* | "doctor "* | "status "* | "list "*) return 0 ;;
-  "spawn "* | "exec "* | "write "* | "read "* | "hibernate "* | "resume "* | "destroy "* | "checkpoint "*) return 0 ;;
-  "image create" | "image list" | "config get" | "config reload") return 0 ;;
-  esac
+  ((${#W[@]})) || return 1
+  [[ ${W[0]} == '$' ]] && W=("${W[@]:1}")
+  for ((i = 0; i < ${#W[@]}; i++)); do
+    w="${W[i]##*/}"
+    [[ "$w" == pelican ]] || continue
+    if [[ $i -eq 0 ]]; then CW=("${W[@]:1}"); return 0; fi
+    # A laptop line: `ssh [-t] root@vps pelican ...`, the host at W[i-1].
+    if [[ "${W[0]##*/}" == ssh && $i -ge 2 && "${W[i - 1]}" != -* ]]; then CW=("${W[@]:i+1}"); return 0; fi
+    return 1
+  done
   return 1
 }
 
-# ---- 1. every line parses ----
-n=0
-while IFS= read -r line; do
-  [[ -n "$line" ]] || continue
-  argv "$line"
-  sub="${W[1]:-}"
-  case "$sub" in
-  "" | -*) cmd=("$PELICAN" "${W[@]:1}") ;;
-  config | image) cmd=("$PELICAN" "$sub" "${W[2]:-}" --help) ;;
-  *) cmd=("$PELICAN" "$sub" --help) ;;
+# ---- every documented command line names a real command ----
+total=0
+for doc in README.md docs/INSTALL.md docs/GUIDE.md; do
+  n=0
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    where="${entry%%$'\t'*}"
+    text="${entry#*$'\t'}"
+    [[ "$where" == "$repo/$doc:"* ]] || continue
+    cmdwords "$text" || continue
+    ((${#CW[@]})) || fail "$where: 'pelican' with no command after it: $text"
+    w1="${CW[0]}" w2="${CW[1]:-}"
+    w2="${w2%%[=]*}"   # `--model=x` and `--model x` are the same flag
+    if [[ "$w1" == -* ]]; then
+      # A flag in command position asks for usage, and nothing else.
+      out="$("$PELICAN" "$w1" 2>&1)" || fail "$where: 'pelican $w1' exits non-zero: $out"
+      grep -q '^Usage: pelican' <<<"$out" || fail "$where: 'pelican $w1' prints no usage: $out"
+    else
+      [[ "$w2" == -* ]] && w2=""
+      real "$w1" "$w2" || fail "$where: 'pelican $w1${w2:+ $w2}' is not a command of this binary: $text"
+    fi
+    n=$((n + 1))
+  done <<<"$lines"
+  case "$doc" in
+  README.md) min=5 ;;
+  docs/INSTALL.md) min=20 ;;
+  docs/GUIDE.md) min=1 ;;
   esac
-  if ! out="$("${cmd[@]}" 2>&1)"; then fail "does not parse: '$line' (${cmd[*]##*/} exited non-zero): $out"; fi
-  if grep -qi 'unknown command' <<<"$out"; then fail "unknown command in '$line': $out"; fi
-  n=$((n + 1))
-done <<<"$lines"
-echo "ok - $n documented pelican lines parse"
-
-# ---- 2. as root, they run against a temp daemon ----
-if [[ "$(id -u)" != 0 ]]; then echo "[untested] running the quick start: needs root (test cgroup)"; echo "docs commands: ok"; exit 0; fi
-"$PELICAN" daemon --help 2>&1 | grep -q -- '--cgroup-root' || fail "daemon has no --cgroup-root; refusing to run it as root"
-
-T="$(mktemp -d /tmp/pelican-docs-XXXXXX)"
-chmod 755 "$T"
-live_host() { local d; for d in /sys/fs/cgroup/pelican /etc/pelican /var/lib/pelican /run/pelican; do
-  if [[ -e "$d" ]]; then stat -c "%n %i %U:%G %a %Y" "$d"; else echo "$d absent"; fi; done; }
-host_before="$(live_host)"
-
-mkdir -m 0700 "$T/cfg" "$T/data" "$T/run"
-export PELICAN_CONFIG_DIR="$T/cfg" PELICAN_DATA_DIR="$T/data" PELICAN_RUN_DIR="$T/run"
-# Root: instance root maps onto security.sandbox_user; run.sh provides a temp one.
-[[ -n "${PELICAN_TEST_SANDBOX_USER:-}" ]] && printf '[security]\nsandbox_user = "%s"\n' "$PELICAN_TEST_SANDBOX_USER" >"$PELICAN_CONFIG_DIR/pelican.toml"
-unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE
-# run_argv: run W (with our binary for argv[0]) with "hello" on stdin.
-run_argv() {
-  if ! timeout 60 "$PELICAN" "${W[@]:1}" >"$T/log" 2>&1 <<<"hello"; then
-    [[ -f "$T/daemon.log" ]] && cat "$T/daemon.log" >>"$T/log"
-    fail "documented command failed: ${W[*]}"
-  fi
-}
-# `doctor` lines run before the daemon starts. Against a running root daemon
-# doctor fails its own run-dir check (it wants exactly 0700; the daemon makes
-# the run dir 0755). The fix is in flight in the CLI; the docs already assume
-# it, so move doctor after the daemon start once it lands.
-ran=0
-while IFS= read -r line; do
-  [[ -n "$line" ]] || continue
-  argv "$line"
-  [[ "${W[1]:-}" == doctor ]] || continue
-  run_argv
-  ran=$((ran + 1))
-done <<<"$lines"
-
-# The test cgroup: mkdir fails if it already exists, so whatever is in it
-# afterwards is this run's. The daemon only adopts a root it creates, so it
-# gets a fresh child, with the controllers delegated to it.
-CG="/sys/fs/cgroup/pelican-test-docs-$$"
-mkdir "$CG" || fail "cannot create test cgroup $CG (it must not exist yet)"
-CG_CREATED=1
-for c in cpu memory pids; do
-  if grep -qw "$c" /sys/fs/cgroup/cgroup.subtree_control; then echo "+$c" >"$CG/cgroup.subtree_control"; fi
+  [[ $n -ge $min ]] || fail "$doc: found $n pelican command lines, expected at least $min"
+  echo "ok - $doc: $n documented pelican command lines, all real"
+  total=$((total + n))
 done
-"$PELICAN" daemon --foreground --config-dir "$T/cfg" --data-dir "$T/data" --run-dir "$T/run" \
-  --cgroup-root "$CG/root" >"$T/daemon.log" 2>&1 </dev/null &
-DPID=$!
-up=0
-for _ in $(seq 100); do
-  if timeout 10 "$PELICAN" status >/dev/null 2>&1; then up=1; break; fi
-  kill -0 "$DPID" 2>/dev/null || break
-  sleep 0.1
-done
-[[ "$up" == 1 ]] || { cp "$T/daemon.log" "$T/log"; fail "temp daemon not answering status within 10s"; }
-
-while IFS= read -r line; do
-  [[ -n "$line" ]] || continue
-  argv "$line"
-  case "${W[1]:-} ${W[2]:-}" in
-  "doctor "*) continue ;;
-  "daemon "*) echo "skip - $line (the test runs its own daemon)"; continue ;;
-  "config set" | "config init") echo "skip - $line (writes the live config)"; continue ;;
-  esac
-  allowed || fail "documented line is not on the test's allowlist: $line"
-  run_argv
-  # What `write` got on stdin, `read` prints back.
-  if [[ "${W[1]}" == read ]]; then grep -qx hello "$T/log" || fail "'$line' did not print what write stored: $(cat "$T/log")"; fi
-  ran=$((ran + 1))
-done <<<"$lines"
-echo "ok - $ran documented pelican lines ran against a temp daemon"
-
-# Reap the daemon and verify: it exited on SIGTERM, nothing is left in the
-# test cgroup, the cgroup is gone, no process still runs from $T.
-kill -TERM "$DPID"
-for _ in $(seq 100); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.1; done
-if kill -0 "$DPID" 2>/dev/null; then cp "$T/daemon.log" "$T/log"; fail "temp daemon still running 10s after SIGTERM"; fi
-wait "$DPID" 2>/dev/null || true
-DPID=
-kill_cg_tree "$CG"
-[[ ! -e "$CG" ]] || fail "cannot remove test cgroup $CG: $(find "$CG" -name cgroup.procs -exec cat {} + 2>/dev/null | tr '\n' ' ')"
-CG_CREATED=0
-! pgrep -f -- "$T" >/dev/null || fail "processes from this run survived: $(pgrep -af -- "$T")"
-[[ "$(live_host)" == "$host_before" ]] || fail "live pelican paths changed: before: $host_before after: $(live_host)"
-echo "docs commands: ok"
+echo "docs commands: ok ($total lines)"

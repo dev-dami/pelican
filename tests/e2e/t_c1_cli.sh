@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # CLI messages against a real daemon (root, own cgroup root under
 # /sys/fs/cgroup/pelican-test-c1cli-*):
 #   help:       `help spawn` shows `-- <command>`, `help await` the real form,
@@ -46,7 +48,7 @@ cleanup() {
     kill -KILL "$daemon_pid" 2>/dev/null || true
   fi
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
-  pkill -KILL -f "$mark" 2>/dev/null || true
+  kill_mark "$mark" "$sb"
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"

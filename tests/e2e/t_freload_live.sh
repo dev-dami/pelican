@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # f-reload: `config set` and `config reload` apply host cpu/pids limits to
 # the running daemon's cgroup without a restart, and a setting that cannot
 # take effect live is a non-zero exit that names it.
@@ -197,7 +199,7 @@ cleanup() {
   [[ $O_created -eq 1 ]] && rmtree "$O"
   [[ $D_created -eq 1 ]] && rmtree "$D"
   if [[ $rl_created -eq 1 ]]; then
-    pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2
+    kill_uid "$rl_user"; sleep 0.2
     userdel "$rl_user" 2>/dev/null || echo "# t_freload: could not delete user $rl_user" >&2
   fi
   [[ -n "$rl_work" ]] && rm -rf "$rl_work"
@@ -240,8 +242,8 @@ else
     chown "$rl_user:" "$D" "$D/cgroup.procs" "$D/cgroup.subtree_control" "$D/cgroup.threads"
     rl_home="$(mktemp -d /tmp/pelican-freload-home-XXXX)"
     rl_work="$(mktemp -d /tmp/pelican-freload-rl-XXXX)"
-    cp "$PELICAN" "$rl_work/pelican"; cp "${BASH_SOURCE[0]}" "$rl_work/t.sh"
-    chmod 755 "$rl_work" "$rl_work/pelican" "$rl_work/t.sh"
+    cp "$PELICAN" "$rl_work/pelican"; cp "${BASH_SOURCE[0]}" "$rl_work/t.sh"; cp "$E2E_SAFE" "$rl_work/safe.sh"
+    chmod 755 "$rl_work" "$rl_work/pelican" "$rl_work/t.sh" "$rl_work/safe.sh"
     chown "$rl_user:" "$rl_home"; chmod 700 "$rl_home"
     echo "# rootless run as $rl_user in $D"
     # shellcheck disable=SC2016

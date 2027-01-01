@@ -21,7 +21,7 @@ pub const Value = union(enum) {
 };
 
 pub const Entry = struct {
-    /// Full dotted path: table path + key path, e.g. "actions.review.on".
+    /// Full dotted path: table path + key path, e.g. "scheduler.cooldown".
     path: []const u8,
     value: Value,
     /// Position of the key.

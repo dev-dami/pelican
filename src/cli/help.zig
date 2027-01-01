@@ -14,12 +14,14 @@ pub const Command = struct {
     usage: []const u8,
     /// Longer text: arguments, flags, examples. Ends with '\n' or is empty.
     body: []const u8 = "",
+    /// Plumbing: `help <cmd>` answers, the overview does not list it.
+    hidden: bool = false,
 };
 
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--network NAME] [--lifecycle NAME] [--project NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--network NAME] [--project NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -30,18 +32,11 @@ pub const commands = [_]Command{
     \\  --image NAME      rootfs image to use (default: host, else minimal;
     \\                    with --agent: agent, else host)
     \\  --memory SIZE     memory cap (memory.max), e.g. 512M, 1G, 1.5GiB;
-    \\                    within instance.memory_min..memory_max (or the
-    \\                    profile's memory_min..memory_max)
+    \\                    within instance.memory_min..memory_max
     \\  --cpu-weight N    cgroup cpu.weight, 1..10000
-    \\  --profile NAME    a [profiles.NAME] from the config: memory, cpu,
-    \\                    pids, swap and storage limits, evictable or not
-    \\                    (default: instance.profile, if set)
     \\  --network NAME    a [networks.NAME] policy (outbound, ports, forward
-    \\                    endpoints, project, unix sockets); default: the
-    \\                    profile's network, else [instance.network]
-    \\  --lifecycle NAME  a [lifecycle.NAME] or a mode: ephemeral, persistent,
-    \\                    reactive, resident, scheduled, manual (default: the
-    \\                    profile's lifecycle, else instance.lifecycle)
+    \\                    endpoints, project, unix sockets); default:
+    \\                    [instance.network]
     \\  --project NAME    join [projects.NAME] (only its listed owners may);
     \\                    project: grants for providers and secrets match it
     \\  --agent KIND      a per-turn agent instance (claude or codex): no
@@ -135,7 +130,7 @@ pub const commands = [_]Command{
     \\  pelican upload helper ./dataset.tar data/dataset.tar
     \\
     },
-    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--prompt-file FILE] [--session S] [--timeout DURATION] [--deadline DURATION|RFC3339] [--wake] [--detach] [--json]", .body =
+    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--prompt-file FILE] [--session S] [--timeout DURATION] [--wake] [--detach] [--json]", .body =
     \\Runs the instance's agent CLI (claude or codex) once, headless, on
     \\<prompt>, resuming the agent's session from the previous turn. The
     \\reply streams to stdout; tool calls and usage go to stderr. Between
@@ -153,9 +148,6 @@ pub const commands = [_]Command{
     \\                    agent on stdin
     \\  --timeout D       kill the turn (its whole process tree) after D,
     \\                    e.g. 90s, 10m (default: agents.turn_timeout)
-    \\  --deadline D|T    start the turn within D (90s, 5m) or by the RFC 3339
-    \\                    instant T (2026-12-01T10:00:00Z); only the
-    \\                    `deadline` scheduler policy orders by it
     \\  --wake            resume a hibernated instance first
     \\  --detach          return once the turn is queued or started; it
     \\                    runs on after the client exits (follow it to
@@ -263,9 +255,9 @@ pub const commands = [_]Command{
     \\
     },
     .{ .name = "emit", .group = .instances, .summary = "deliver an event", .usage = "emit <topic> [<json>|@<file>]", .body =
-    \\Publishes an event on <topic>. Matching [actions] in pelican.toml fire
-    \\and clients waiting in `await` on <topic> wake up. The daemon records
-    \\the event's source itself (uid:<n> of the caller).
+    \\Publishes an event on <topic>. Clients waiting in `await` on <topic>
+    \\wake up. The daemon records the event's source itself (uid:<n> of the
+    \\caller).
     \\
     \\Example:
     \\  pelican emit review.failed '{"pr": 42}'
@@ -293,7 +285,7 @@ pub const commands = [_]Command{
     \\  pelican await --until result helper
     \\
     },
-    .{ .name = "checkpoint", .group = .instances, .summary = "snapshot an instance's writable state", .usage = "checkpoint <name> [<checkpoint>] | checkpoint create <name> [<checkpoint>] | checkpoint list <name> [--json] | checkpoint rm <name> <checkpoint> | checkpoint export|import <name> <checkpoint>", .body =
+    .{ .name = "checkpoint", .group = .instances, .summary = "snapshot an instance's writable state", .usage = "checkpoint <name> [<checkpoint>] | checkpoint create <name> [<checkpoint>] | checkpoint list <name> [--json] | checkpoint rm <name> <checkpoint>", .body =
     \\Copies the instance's writable state (overlay upper, workspace, agent
     \\home with the CLI session) into a named checkpoint (default c1, c2,
     \\...), reflinked where the filesystem allows. Only between turns; a
@@ -302,12 +294,10 @@ pub const commands = [_]Command{
     \\host.storage. `destroy` removes an instance's checkpoints.
     \\
     \\  create <name> [<ck>]    the explicit create form (an instance named
-    \\                          list, ls, rm or create needs it)
-    \\  list|ls <name>          the instance's checkpoints
+    \\                          list, rm or create needs it); with no
+    \\                          operation this is what runs
+    \\  list <name>             the instance's checkpoints
     \\  rm <name> <checkpoint>  remove one
-    \\  export <name> <ck>      copy it to the [storage] backend, as
-    \\                          instances/<name>/checkpoints/<ck>.tar.zst
-    \\  import <name> <ck>      fetch that archive back as checkpoint <ck>
     \\  --json                  JSON output
     \\
     \\Example:
@@ -448,32 +438,17 @@ pub const commands = [_]Command{
     \\           platform default; refused as the daemon refuses it)
     \\
     },
-    .{ .name = "migrate", .group = .host, .summary = "report the data dir format and pending migrations; rewrite deprecated config keys", .usage = "migrate [--check | --dry-run | --prune] [--data-dir DIR] [--config-dir DIR]\n       migrate --config [--dry-run] [--config-dir DIR]", .body =
-    \\The daemon migrates the data dir itself at start, before it opens
-    \\anything (FORMAT names the format; see INSTALL "Upgrading"). It never
-    \\rewrites your config file. This command reports, removes the backups a
-    \\migration kept, or (--config) rewrites deprecated config keys on request.
-    \\
-    \\  --dry-run   (default) list every step and file the next start changes
-    \\  --check     exit 0 when current, 3 when a migration is pending, 1 when
-    \\              the daemon would refuse the dir (newer format, bad FORMAT)
-    \\  --prune     remove <data dir>/migrate-backup now (the next start that
-    \\              migrates nothing removes it anyway). Needs the daemon
-    \\              stopped; refused while a migration step is pending
-    \\  --config    rewrite pelican.toml: agents.turn_timeout -> limits.turn_timeout,
-    \\              agents.claude / agents.codex = "..." -> [agents.<name>] command.
-    \\              Prints the diff and the backup path (<file>.pelican-bak, beside
-    \\              the file). With --dry-run only prints the diff. Takes the config
-    \\              lock and replaces the file only while it still holds the bytes
-    \\              it read; an editor that ignores the lock and saves in the few
-    \\              microseconds before the rename is overwritten (the backup holds
-    \\              what was migrated), so run it while nobody edits the file. Exits
-    \\              non-zero if the file was replaced but the directory fsync failed
-    \\              (the change may not be durable). The old keys keep working
-    \\              until you run it; the daemon logs a deprecation warning.
-    \\  --data-dir DIR, --config-dir DIR   as for `pelican daemon`
-    \\
-    },
+    // Pecks (docs/PECKS.md).
+    .{ .name = "run", .group = .instances, .summary = "run Claude Code on this repo, in its own peck", .usage = "run [\"prompt\"]" },
+    .{ .name = "diff", .group = .instances, .summary = "show what Claude changed in this repo's peck", .usage = "diff" },
+    .{ .name = "apply", .group = .instances, .summary = "bring the peck's work back as branch pelican/<peck>", .usage = "apply" },
+    .{ .name = "allow", .group = .instances, .summary = "let this repo's peck reach one domain, or list them", .usage = "allow [domain]" },
+    .{ .name = "rm", .group = .instances, .summary = "remove this repo's peck", .usage = "rm" },
+    .{ .name = "login", .group = .host, .summary = "use a pelican server over ssh", .usage = "login <destination>" },
+    .{ .name = "logout", .group = .host, .summary = "forget the saved server", .usage = "logout" },
+    .{ .name = "client", .group = .host, .summary = "print the laptop script", .usage = "client" },
+    .{ .name = "setup", .group = .host, .summary = "check this server and install the Claude key", .usage = "setup [--key-file PATH]" },
+    .{ .name = "peck", .group = .host, .summary = "server verbs the laptop script calls", .usage = "peck open|put|get|list|rm|live|allow <id>", .hidden = true },
     // Info.
     .{ .name = "version", .group = .info, .summary = "print the version", .usage = "version [--verbose]", .body =
     \\  -v, --verbose   also print commit, target and build mode
@@ -526,7 +501,7 @@ pub fn writeOverview(w: *std.Io.Writer, version: []const u8) !void {
     for (group_titles) |g| {
         try w.print("\n{s}:\n", .{g[1]});
         for (commands) |c| {
-            if (c.group != g[0]) continue;
+            if (c.group != g[0] or c.hidden) continue;
             try w.print("  {s}", .{c.name});
             try w.splatByteAll(' ', 16 -| c.name.len);
             try w.print("{s}\n", .{c.summary});

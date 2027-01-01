@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # dx-limits: configurable protocol limits within operator ceilings (ADR 0002
 # §7), against a real daemon and the local mock LLM with real claude/codex.
 #
@@ -52,7 +54,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       for _ in $(seq 50); do [[ -s $rl_cg/cgroup.procs ]] || break; sleep 0.1; done
       rmdir "$rl_cg" 2>/dev/null || echo "t_dx_limits: could not remove $rl_cg" >&2
     fi
-    if [[ $rl_created -eq 1 ]]; then pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2; userdel "$rl_user" 2>/dev/null; fi
+    if [[ $rl_created -eq 1 ]]; then kill_uid "$rl_user"; sleep 0.2; userdel "$rl_user" 2>/dev/null; fi
     rm -rf "$rl_work"
   }
   trap rl_cleanup EXIT
@@ -114,7 +116,7 @@ cleanup() {
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null; fi
 }
 trap cleanup EXIT
 
@@ -177,7 +179,7 @@ diag "rung: $(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
 # --- 1. negotiation: defaults, raised, clamped (python: the CLI asks nothing) --
 h="$(D hello '{}')"
 check "hello: features listed; no ask = v0.2 values (max_execs 16, max_prompt 126976, turn_timeout 120s alias)" \
-  test "$(J "$h" 'sorted(d["result"]["features"])==["durable","gc","lifecycle","limits","ports","proc","profiles","pty","scheduler","sessions","uploads","wake"] and d["result"]["limits"]["max_execs"]==16 and d["result"]["limits"]["max_prompt"]==126976 and d["result"]["limits"]["turn_timeout_ms"]==120000')" = True || diag "$h"
+  test "$(J "$h" 'sorted(d["result"]["features"])==["durable","gc","limits","ports","proc","pty","sessions","uploads","wake"] and d["result"]["limits"]["max_execs"]==16 and d["result"]["limits"]["max_prompt"]==126976 and d["result"]["limits"]["turn_timeout_ms"]==120000')" = True || diag "$h"
 h="$(D hello '{"max_execs":20}')"
 check "hello: an ask under the ceiling is granted (20 of 24)" test "$(J "$h" 'd["result"]["limits"]["max_execs"]')" = 20 || diag "$h"
 h="$(D hello '{"max_execs":1000,"turn_timeout_ms":99999999999}')"

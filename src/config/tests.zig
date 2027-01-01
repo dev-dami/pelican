@@ -8,11 +8,11 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     var f = Fx.init();
     defer f.deinit();
     const cfg = try f.ok("[agents]\nclaude = \"/opt/claude\"\nturn_timeout = \"90s\"\n[agents.creds]\nclaude_api_key_file = \"/etc/pelican/claude.key\"\n");
-    // d5-migrate r2: the deprecated spellings load, with a warning that
+    // d5-migrate r2: the deprecated spelling loads, with a warning that
     // names the new key (the file itself is never rewritten by the daemon).
-    try t.expectEqual(@as(usize, 2), f.d.warnings.len);
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "agents.claude is deprecated, use [agents.claude] command") != null);
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[1], "agents.turn_timeout is deprecated, use limits.turn_timeout") != null);
+    // `agents.claude` is what `config set` and `setup` write: no warning.
+    try t.expectEqual(@as(usize, 1), f.d.warnings.len);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "agents.turn_timeout is deprecated, use limits.turn_timeout") != null);
     try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
     try t.expectEqual(@as(u64, 90_000), cfg.agents.turn_timeout_ms);
     try t.expectEqualStrings("/etc/pelican/claude.key", cfg.agents.@"creds.claude_api_key_file");
@@ -195,7 +195,6 @@ const arch_example =
     \\storage_max = "5GiB"
     \\
     \\[scheduler]
-    \\policy = "fair-share"
     \\memory_high_watermark = 0.85
     \\memory_low_watermark = 0.65
     \\preemption = true
@@ -211,35 +210,19 @@ const arch_example =
     \\network = "deny"
     \\privileged = false
     \\
-    \\[actions.review]
-    \\on = "github.pull_request.opened"
-    \\instance = "review-agent"
-    \\command = ["agent", "review"]
-    \\hibernate_after = true
-    \\
-    \\[actions.fix]
-    \\on = "review.failed"
-    \\instance = "coding-agent"
-    \\command = ["agent", "fix"]
-    \\memory_max = "3GiB"
-    \\cpu_weight = 200
-    \\
-    \\[actions.test]
-    \\on = "coding.completed"
-    \\instance = "test-agent"
-    \\command = ["make", "test"]
-    \\
 ;
 
-test "defaults match ARCHITECTURE.md §2" {
+test "defaults are the documented ones" {
     const d: c.Config = .{};
     try t.expectEqual(6 * GiB, d.host.memory);
     try t.expectEqual(@as(u32, 1000), d.runtime.max_instances);
     try t.expectEqual(c.Network.deny, d.security.network);
-    try t.expectEqual(@as(usize, 0), d.actions.len);
+    try t.expectEqual(@as(u64, 0), d.governor.park_after_ms);
+    try t.expectEqual(@as(u64, 300_000), d.hibernation.idle_timeout_ms);
+    try t.expect(!d.limits.auto_wake);
 }
 
-test "every §2 and §5 key parses" {
+test "every documented key parses" {
     var f = Fx.init();
     defer f.deinit();
     const cfg = try f.ok(arch_example);
@@ -250,19 +233,11 @@ test "every §2 and §5 key parses" {
     try t.expectEqual(32 * MiB, cfg.instance.memory_min);
     try t.expectEqual(@as(u64, 15_000), cfg.hibernation.idle_timeout_ms);
     try t.expectEqual(c.Compression.lz4, cfg.hibernation.compression);
-    try t.expectEqual(@as(usize, 3), cfg.actions.len);
-    try t.expectEqualStrings("review", cfg.actions[0].name);
-    try t.expect(cfg.actions[0].hibernate_after);
-    try t.expectEqual(@as(?u64, null), cfg.actions[0].memory_max);
-    try t.expectEqual(@as(?u64, 3 * GiB), cfg.actions[1].memory_max);
-    try t.expectEqual(@as(?u32, 200), cfg.actions[1].cpu_weight);
-    try t.expectEqualStrings("test", cfg.actions[2].command[1]);
-    // Same values as the defaults apart from data_dir and actions.
+    // Same values as the defaults apart from data_dir.
     var want: c.Config = .{};
     want.runtime.data_dir = "/var/lib/sail";
     want.scheduler.preemption = true; // the §2 example predates the default change
     want.hibernation.idle_timeout_ms = 15_000; // so does its idle_timeout (default now 5m)
-    want.actions = cfg.actions;
     try t.expect(!c.diff(&want, &cfg).any());
 }
 
@@ -298,11 +273,6 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
         \\allow_host_exec = true
         \\sandbox_user = "agents"
         \\socket_group = "pelican"
-        \\[actions.a]
-        \\on = "e"
-        \\instance = "i"
-        \\command = ["x", "${event.payload.v}"]
-        \\allow_unsafe_operands = true
         \\
     ;
     const cfg = try f.ok(text);
@@ -317,7 +287,6 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     try t.expect(cfg.security.allow_host_exec);
     try t.expectEqualStrings("agents", cfg.security.sandbox_user);
     try t.expectEqualStrings("pelican", cfg.security.socket_group.?);
-    try t.expect(cfg.actions[0].allow_unsafe_operands);
 
     // Dump: a null socket_group is left out; a set one round-trips.
     var aw: std.Io.Writer.Allocating = .init(f.a());
@@ -378,11 +347,11 @@ test "dump round-trips" {
 test "unknown keys warn, do not fail" {
     var f = Fx.init();
     defer f.deinit();
-    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[actions.a]\non = \"e\"\ninstance = \"i\"\ncommand = [\"x\"]\nextra = true\n");
+    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[providers.p]\nupstream = \"https://x.example\"\nauth = \"none\"\nextra = true\n");
     try t.expectEqual(6 * GiB, cfg.host.memory);
     try t.expectEqual(@as(usize, 3), f.d.warnings.len);
     try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "2:1: unknown key 'host.memroy'") != null);
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[2], "actions.a.extra") != null);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[2], "providers.p.extra") != null);
 }
 
 test "type errors carry the key position" {
@@ -396,8 +365,7 @@ test "type errors carry the key position" {
     try f.bad("[runtime]\nmax_instances = 4294967296\n", 2, "fits in u32");
     try f.bad("[security]\nnetwork = \"open\"\n", 2, "one of: \"deny\" \"allow\" \"host\"");
     try f.bad("[host]\ncpu = \"3\"\n", 2, "a number");
-    try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\n", 1, "missing required key 'command'");
-    try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = \"make\"\n", 4, "array of strings");
+    try f.bad("[providers.p]\nextra_calls = \"POST /x\"\n", 2, "array of strings");
     try f.bad("[host]\nmemory = \"6GiB\" junk\n", 2, "expected end of line");
 }
 
@@ -427,26 +395,12 @@ test "validation rules" {
     try f.bad("[host]\ncpu = nan\n", 2, "host.cpu");
     try f.bad("[instance]\nstorage_max = \"100GiB\"\n", 2, "exceeds host.storage");
     try f.bad("[hibernation]\nidle_timeout = \"0s\"\n", 2, "idle_timeout must be greater");
-    try f.bad("[actions.x]\non = \"\"\ninstance = \"i\"\ncommand = [\"a\"]\n", 2, "must not be empty");
-    try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = []\n", 4, "must name a program");
-    try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = [\"a\"]\nmemory_max = \"7GiB\"\n", 5, "between instance.memory_min");
-    try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = [\"a\"]\ncpu_weight = 20000\n", 5, "1..10000");
     // c4-top r1: per-instance series over HTTP need a token.
     try f.bad("[metrics]\nlisten = \"127.0.0.1:9464\"\nper_instance = true\n", 3, "set metrics.token_file");
     try f.bad("[metrics]\ntoken_file = \"rel/tok\"\n", 2, "absolute path");
     try f.bad("[metrics]\nlisten = \"127.0.0.1:9_464\"\n", 2, "numeric host:port");
     _ = try f.ok("[metrics]\nlisten = \"127.0.0.1:9464\"\nper_instance = true\ntoken_file = \"/etc/pelican/metrics.token\"\n");
     _ = try f.ok("[metrics]\nper_instance = true\nhost_totals_for_owners = false\n");
-    // p6-api: loopback or unix only; a TLS proxy for anything else.
-    _ = try f.ok("[api]\nlisten = \"127.0.0.1:7070\"\n");
-    _ = try f.ok("[api]\nlisten = \"[::1]:7070\"\ntokens_file = \"/etc/pelican/t\"\nmax_connections = 8\n");
-    _ = try f.ok("[api]\nlisten = \"unix:/run/pelican/api.sock\"\n");
-    try f.bad("[api]\nlisten = \"0.0.0.0:7070\"\n", 2, "TLS-terminating");
-    try f.bad("[api]\nlisten = \"10.0.0.5:7070\"\n", 2, "not a loopback address");
-    try f.bad("[api]\nlisten = \"localhost:7070\"\n", 2, "api.listen must be");
-    try f.bad("[api]\nlisten = \"unix:rel\"\n", 2, "api.listen must be");
-    try f.bad("[api]\ntokens_file = \"rel\"\n", 2, "absolute path");
-    try f.bad("[api]\nmax_connections = 0\n", 2, "1..4096");
     // Disabled hibernation may have a zero timeout.
     _ = try f.ok("[hibernation]\nenabled = false\nidle_timeout = \"0ms\"\n");
 }
@@ -458,10 +412,10 @@ test "getKey formats human values" {
     const cases = [_][2][]const u8{
         .{ "host.memory", "6GiB" },                        .{ "host.cpu", "3.0" },
         .{ "host.network_bandwidth", "100Mbps" },          .{ "hibernation.idle_timeout", "15s" },
-        .{ "security.network", "deny" },                   .{ "scheduler.policy", "fair-share" },
+        .{ "security.network", "deny" },                   .{ "scheduler.cooldown", "10s" },
         .{ "runtime.data_dir", "/var/lib/sail" },          .{ "scheduler.memory_high_watermark", "0.85" },
-        .{ "actions.fix.command", "[\"agent\", \"fix\"]" }, .{ "actions.fix.memory_max", "3GiB" },
-        .{ "actions.review.memory_max", "" },              .{ "actions.review.hibernate_after", "true" },
+        .{ "governor.park_after", "0ns" },                  .{ "limits.auto_wake", "false" },
+        .{ "instance.swap_max", "0B" },                     .{ "hibernation.idle_timeout", "15s" },
     };
     for (cases) |cs| {
         var buf: [128]u8 = undefined;
@@ -474,10 +428,10 @@ test "getKey formats human values" {
     try t.expectError(error.UnknownKey, c.getKey(&cfg, "host.nope", &w));
     try t.expectError(error.UnknownKey, c.getKey(&cfg, "host", &w));
     try t.expectError(error.UnknownKey, c.getKey(&cfg, "hibernation.idle_timeout_ms", &w));
-    try t.expectError(error.UnknownKey, c.getKey(&cfg, "actions.nope.on", &w));
+    try t.expectError(error.UnknownKey, c.getKey(&cfg, "profiles.p.memory_max", &w));
 }
 
-test "setKey parses each type; does not alias the source actions" {
+test "setKey parses each type" {
     var f = Fx.init();
     defer f.deinit();
     const orig = try f.ok(arch_example);
@@ -489,17 +443,10 @@ test "setKey parses each type; does not alias the source actions" {
     try t.expectEqual(@as(u64, 100), cfg.hibernation.idle_timeout_ms);
     try c.setKey(f.a(), &cfg, "security.network", "allow");
     try c.setKey(f.a(), &cfg, "instance.memory_elastic", "false");
-    try c.setKey(f.a(), &cfg, "actions.test.command", "[\"make\", \"check\"]");
-    try c.setKey(f.a(), &cfg, "actions.test.cpu_weight", "50");
-    try t.expectEqualStrings("check", cfg.actions[2].command[1]);
-    try t.expectEqual(@as(?u32, 50), cfg.actions[2].cpu_weight);
-    try t.expectEqualStrings("test", orig.actions[2].command[1]);
-    try t.expectEqual(@as(?u32, null), orig.actions[2].cpu_weight);
     try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "host.memory", "lots"));
     try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "instance.memory_elastic", "yes"));
-    try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "actions.test.command", "make"));
     try t.expectError(error.UnknownKey, c.setKey(f.a(), &cfg, "host.colour", "red"));
-    try t.expectError(error.UnknownKey, c.setKey(f.a(), &cfg, "actions.new.on", "x"));
+    try t.expectError(error.UnknownKey, c.setKey(f.a(), &cfg, "profiles.new.memory_max", "1GiB"));
 }
 
 test "setText edits one value and keeps comments" {
@@ -593,21 +540,17 @@ test "setText refuses invalid results and invalid files" {
     try t.expectError(error.UnknownKey, c.setText(f.a(), "", "nope.key", "1", &f.d));
 }
 
-test "setText on a quoted action name keeps the file valid" {
+test "setText on a quoted table name keeps the file valid" {
     var f = Fx.init();
     defer f.deinit();
-    // Action defined by dotted keys under [actions]: the new key goes there too.
-    const dotted = "[actions]\n\"fix]\".on = \"a\"\n\"fix]\".instance = \"i\"\n\"fix]\".command = [\"x\"]\n";
-    const out = try c.setText(f.a(), dotted, "actions.fix].cpu_weight", "200", &f.d);
-    try t.expectEqualStrings(dotted ++ "\"fix]\".cpu_weight = 200\n", out);
-    // Same at the root.
-    const root = "actions.\"fix]\".on = \"a\"\nactions.\"fix]\".instance = \"i\"\nactions.\"fix]\".command = [\"x\"]\n[host]\ncpu = 2.0\n";
-    const out2 = try c.setText(f.a(), root, "actions.fix].cpu_weight", "200", &f.d);
-    try t.expect(std.mem.indexOf(u8, out2, "\nactions.\"fix]\".cpu_weight = 200\n[host]") != null);
+    // Dotted keys under a quoted name at the root: the new key goes there too.
+    const root = "\"host\".cpu = 2.0\n[instance]\nswap_max = 0\n";
+    const out = try c.setText(f.a(), root, "host.memory", "8GiB", &f.d);
+    try t.expectEqualStrings("\"host\".cpu = 2.0\nhost.memory = \"8GiB\"\n[instance]\nswap_max = 0\n", out);
     // Quoted [header] table: plain insert.
-    const hdr = "[actions.\"fix]\"]\non = \"a\"\ninstance = \"i\"\ncommand = [\"x\"]\n";
-    const out3 = try c.setText(f.a(), hdr, "actions.fix].cpu_weight", "200", &f.d);
-    try t.expectEqualStrings(hdr ++ "cpu_weight = 200\n", out3);
+    const hdr = "[\"host\"]\ncpu = 2.0\n";
+    const out2 = try c.setText(f.a(), hdr, "host.memory", "8GiB", &f.d);
+    try t.expectEqualStrings(hdr ++ "memory = \"8GiB\"\n", out2);
 }
 
 test "setText: [host.future] alone makes host implicit; set host.cpu adds a [host] header" {
@@ -627,69 +570,15 @@ test "setText: [host.future] alone makes host implicit; set host.cpu adds a [hos
 test "inline tables load through the schema; set edits in place, never adds inside" {
     var f = Fx.init();
     defer f.deinit();
-    const text = "host = { cpu = 2, memory = \"8GiB\" }\nactions = { fix = { on = \"e\", instance = \"i\", command = [\"x\"] } }\n";
+    const text = "host = { cpu = 2, memory = \"8GiB\" }\nproviders = { fix = { upstream = \"https://x.example\", auth = \"none\" } }\n";
     const cfg = try f.ok(text);
     try t.expectEqual(@as(f64, 2.0), cfg.host.cpu);
     try t.expectEqual(8 * GiB, cfg.host.memory);
-    try t.expectEqualStrings("e", cfg.actions[0].on);
+    try t.expectEqualStrings("https://x.example", cfg.providers[0].upstream);
     const out = try c.setText(f.a(), text, "host.cpu", "3", &f.d);
     try t.expect(std.mem.startsWith(u8, out, "host = { cpu = 3.0, memory"));
     try t.expectError(error.InvalidConfig, c.setText(f.a(), text, "host.swap", "1GiB", &f.d));
     try t.expect(std.mem.indexOf(u8, f.d.msg, "inline table") != null);
-}
-
-test "5000 actions parse in bounded CPU time (no quadratic lookups)" {
-    var f = Fx.init();
-    defer f.deinit();
-    const n = 5000;
-    var aw: std.Io.Writer.Allocating = .init(f.a());
-    for (0..n) |k| try aw.writer.print("[actions.a{d}]\non = \"e\"\ninstance = \"i\"\ncommand = [\"x\"]\ncpu_weight = 7\n", .{k});
-    const text = aw.written();
-    try t.expect(text.len < c.max_file_bytes);
-    const linux = std.os.linux;
-    var t0: linux.timespec = undefined;
-    var t1: linux.timespec = undefined;
-    _ = linux.clock_gettime(.THREAD_CPUTIME_ID, &t0);
-    const cfg = try f.ok(text);
-    _ = linux.clock_gettime(.THREAD_CPUTIME_ID, &t1);
-    try t.expectEqual(@as(usize, n), cfg.actions.len);
-    try t.expectEqual(@as(?u32, 7), cfg.actions[n - 1].cpu_weight);
-    const ms = (@as(i64, t1.sec) - t0.sec) * 1000 + @divTrunc(@as(i64, t1.nsec) - t0.nsec, std.time.ns_per_ms);
-    // CPU time, not wall clock: the host is shared and loaded. The quadratic
-    // version took ~5.9 s of CPU in a Debug build; the hashed one ~0.26 s.
-    if (ms >= 1000) {
-        std.debug.print("5000 actions took {d} ms of CPU\n", .{ms});
-        return error.TestUnexpectedResult;
-    }
-}
-
-test "keys under a dotted action name miss the index: unknown, no linear scan" {
-    var f = Fx.init();
-    defer f.deinit();
-    const n = 5000;
-    const misses = 40000;
-    var aw: std.Io.Writer.Allocating = .init(f.a());
-    // Top-level dotted keys whose action name ("q.000001") has a dot, so it
-    // is never indexed. They come first: later keys belong to the headers.
-    for (0..misses) |k| try aw.writer.print("actions.q.{d:0>6}.on = 1\n", .{k});
-    // Action names the same length as the missed names, so a scan cannot
-    // reject them by length alone.
-    for (0..n) |k| try aw.writer.print("[actions.a{d:0>7}]\non = \"e\"\ninstance = \"i\"\ncommand = [\"x\"]\n", .{k});
-    const linux = std.os.linux;
-    var t0: linux.timespec = undefined;
-    var t1: linux.timespec = undefined;
-    _ = linux.clock_gettime(.THREAD_CPUTIME_ID, &t0);
-    const cfg = try f.ok(aw.written());
-    _ = linux.clock_gettime(.THREAD_CPUTIME_ID, &t1);
-    try t.expectEqual(@as(usize, n), cfg.actions.len);
-    try t.expectEqual(@as(usize, misses), f.d.warnings.len);
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "unknown key 'actions.q.000000.on'") != null);
-    const ms = (@as(i64, t1.sec) - t0.sec) * 1000 + @divTrunc(@as(i64, t1.nsec) - t0.nsec, std.time.ns_per_ms);
-    // The scanning version did misses x actions string compares (2e8).
-    if (ms >= 1500) {
-        std.debug.print("{d} index misses took {d} ms of CPU\n", .{ misses, ms });
-        return error.TestUnexpectedResult;
-    }
 }
 
 test "set never writes a file the reader would reject (1 MiB cap)" {
@@ -1015,9 +904,9 @@ test "diff names changed sections" {
     var new = old;
     try t.expect(!c.diff(&old, &new).any());
     try c.setKey(f.a(), &new, "host.memory", "8GiB");
-    try c.setKey(f.a(), &new, "actions.fix.on", "other");
+    try c.setKey(f.a(), &new, "governor.park_after", "30s");
     const ch = c.diff(&old, &new);
-    try t.expect(ch.host and ch.actions and ch.any());
+    try t.expect(ch.host and ch.governor and ch.any());
     try t.expect(!ch.runtime and !ch.instance and !ch.scheduler and !ch.hibernation and !ch.security);
     // Strings compare by content, not pointer.
     var x: c.Config = .{};
@@ -1224,47 +1113,26 @@ test "d5-migrate: config set agents.claude on the [agents.claude] command form e
     try t.expectEqualStrings("/new", cfg.agents.claude);
 }
 
-test "dx-sched: [scheduler] policies, [scheduler.external], [scheduler.reserved.<name>]" {
+test "the scheduler keeps its resource controls and takes no policy selector" {
     var f = Fx.init();
     defer f.deinit();
-    try t.expectEqual(c.Policy.@"fair-share", (try f.ok("")).scheduler.policy);
-    inline for (.{ "priority", "deadline", "bin-packing", "reserved" }) |p| {
-        const cfg = try f.ok("[scheduler]\npolicy = \"" ++ p ++ "\"\n");
-        try t.expectEqualStrings(p, @tagName(cfg.scheduler.policy));
-    }
-    const ext = try f.ok("[scheduler]\npolicy = \"external\"\n[scheduler.external]\nsocket = \"/run/s.sock\"\ntimeout = \"500ms\"\n");
-    try t.expectEqualStrings("/run/s.sock", ext.scheduler.@"external.socket");
-    try t.expectEqual(@as(u64, 500), ext.scheduler.@"external.timeout_ms");
-    try f.bad("[scheduler]\npolicy = \"external\"\n", 2, "needs [scheduler.external] socket");
-    try f.bad("[scheduler.external]\nsocket = \"rel.sock\"\n", 2, "absolute unix socket path");
-    try f.bad("[scheduler.external]\ntimeout = \"5s\"\n", 2, "10ms..2s");
-    try f.bad("[scheduler]\npolicy = \"lottery\"\n", 2, "one of:");
-    const r = try f.ok(
-        \\[host]
-        \\memory = "4GiB"
-        \\[scheduler]
-        \\policy = "reserved"
-        \\[scheduler.reserved.team-a]
-        \\owner = 1001
-        \\memory = "1GiB"
-        \\cpu_weight = 400
-        \\[scheduler.reserved]
-        \\small = { memory = "512MiB" }
-        \\
-    );
-    try t.expectEqual(@as(usize, 2), r.scheduler_reserved.len);
-    try t.expectEqualStrings("team-a", r.scheduler_reserved[0].name);
-    try t.expectEqual(@as(?u32, 1001), r.scheduler_reserved[0].owner);
-    try t.expectEqual(@as(u64, 1 << 30), r.scheduler_reserved[0].memory);
-    try t.expectEqual(@as(u32, 400), r.scheduler_reserved[0].cpu_weight);
-    try t.expectEqual(@as(u64, 512 << 20), r.scheduler_reserved[1].memory);
-    // Round trip through writeToml.
-    var aw: std.Io.Writer.Allocating = .init(f.a());
-    try c.writeToml(&r, &aw.writer);
-    try t.expectEqual(@as(usize, 2), (try f.ok(aw.written())).scheduler_reserved.len);
-    try f.bad("[scheduler.reserved.x]\nmemroy = \"1GiB\"\n", 2, "unknown reservation key");
-    try f.bad("[scheduler.reserved.big]\nmemory = \"1TiB\"\n", 0, "reservations must fit the pool");
-    try f.bad("[scheduler.reserved.Bad]\nmemory = \"1MiB\"\n", 0, "a reservation name is");
+    const d = try f.ok("");
+    try t.expectEqual(@as(u64, 10_000), d.scheduler.cooldown_ms);
+    // A policy or reservation the daemon no longer applies is refused
+    // (removed.zig). The proposer's socket selected nothing by itself.
+    for ([_][]const u8{ "[scheduler]\npolicy = \"priority\"\n", "[scheduler.reserved.a]\nmemory = \"1GiB\"\n" }) |text|
+        try t.expectError(error.InvalidConfig, f.ok(text));
+    _ = try f.ok("[scheduler.external]\nsocket = \"/run/s.sock\"\n");
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "unknown") != null);
+}
+
+test "a host-mode named network is refused without mentioning removed profiles" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var d: c.Diag = .{};
+    try t.expectError(error.InvalidConfig, c.parseDiag(ar.allocator(), "[networks.lan]\nmode = \"host\"\n", &d));
+    try t.expect(std.mem.indexOf(u8, d.msg, "spawn may not reach the host") != null);
+    try t.expect(std.mem.indexOf(u8, d.msg, "profile") == null);
 }
 
 test "c4-gc: [gc] defaults, parse, validation, round trip" {
@@ -1299,16 +1167,4 @@ test "c4-gc: [gc] defaults, parse, validation, round trip" {
     try f.bad("[gc]\ntranscript_keep_days = -1\n", 2, "transcript_keep_days");
     _ = try f.ok("[gc]\ncompress = true\n");
     try t.expectEqual(@as(usize, 1), f.d.warnings.len);
-}
-
-test "p6-iso: [isolation] backend is namespaces or extension:<name>" {
-    var f = Fx.init();
-    defer f.deinit();
-    const d = try f.ok("");
-    try t.expectEqualStrings("namespaces", d.isolation.backend);
-    const e = try f.ok("[isolation]\nbackend = \"extension:fc-vm\"\n");
-    try t.expectEqualStrings("fc-vm", c.isolationExtension(e.isolation.backend).?);
-    try f.bad("[isolation]\nbackend = \"gvisor\"\n", 2, "isolation.backend must be");
-    try f.bad("[isolation]\nbackend = \"extension:\"\n", 2, "isolation.backend must be");
-    try f.bad("[isolation]\nbackend = \"extension:a/b\"\n", 2, "isolation.backend must be");
 }

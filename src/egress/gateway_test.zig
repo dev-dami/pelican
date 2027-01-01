@@ -1329,3 +1329,56 @@ test "dx-secrets r1: an https upstream on a private address is refused unless al
     try t.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 502"));
     try t.expect(std.mem.indexOf(u8, buf[0..n], "allow_private") != null);
 }
+
+/// Fails the `left`th allocation, never resizes, and looks at every block as
+/// it is freed (an arena frees its blocks without poisoning them).
+const KeySpy = struct {
+    left: usize,
+    leaked: bool = false,
+    const key = "sk-spy-0123456789-must-be-wiped";
+
+    fn allocator(s: *KeySpy) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(p: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *KeySpy = @ptrCast(@alignCast(p));
+        if (s.left == 0) return null;
+        s.left -= 1;
+        const r = std.testing.allocator.rawAlloc(len, al, ra) orelse return null;
+        @memset(r[0..len], 0);
+        return r;
+    }
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(p: *anyopaque, b: []u8, al: std.mem.Alignment, ra: usize) void {
+        const s: *KeySpy = @ptrCast(@alignCast(p));
+        if (std.mem.indexOf(u8, b, key) != null) s.leaked = true;
+        std.testing.allocator.rawFree(b, al, ra);
+    }
+};
+
+test "gateway: a start that runs out of memory leaves no copied key behind" {
+    // The second route is big, so the arena must grow after the first
+    // route's key was copied.
+    const big = "h" ** 20000;
+    const routes = [_]gw.ProviderRoute{
+        .{ .name = "one", .route = .{ .upstream = .{ .host = "a.test", .port = 80, .tls = false, .prefix = "" }, .key = KeySpy.key, .style = .bearer } },
+        .{ .name = "two", .route = .{ .upstream = .{ .host = big, .port = 80, .tls = false, .prefix = big }, .key = KeySpy.key, .style = .bearer } },
+    };
+    var i: usize = 0;
+    var failures: usize = 0;
+    while (i < 64) : (i += 1) {
+        var spy: KeySpy = .{ .left = i };
+        const l = try gw.listenHostLoopback();
+        if (gw.Gateway.startOn(spy.allocator(), l.fd, .{ .token = try gw.mint(), .providers = &routes, .instance = "spy" })) |g| {
+            g.stop();
+            break;
+        } else |_| failures += 1;
+        try std.testing.expect(!spy.leaked);
+    }
+    try std.testing.expect(failures > 2 and i < 64);
+}

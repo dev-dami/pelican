@@ -42,7 +42,7 @@ full lifecycle example (`--rootless` re-runs it as a temp user `pti1<pid>`).
 
 Daemon invariants (src/daemon): lifecycle topics (`<id>.*`, `*.completed`,
 `*.failed`) are published by the daemon only; awaiters see only events about
-instances they own (admins see all); actions run with the publisher's rights.
+instances they own (admins see all).
 A program runs only where the daemon can stop all of it (instance cgroup, or
 its own pid namespace). Governor plans apply evict -> decreases -> (only if
 those succeeded) increases, admits, parent. A cgroup that cannot be removed
@@ -64,18 +64,16 @@ Each directory is one module with one owner. A change stays inside the module it
 | Dir | Owns | CLI it serves |
 | --- | --- | --- |
 | `src/platform/` | syscalls, mode detect (root/rootless), paths, host probe, isolation `Rung` | `doctor` |
-| `src/config/` | `pelican.toml` schema (§2, §5), parse, get/set | `config get`, `config set` |
+| `src/config/` | `pelican.toml` schema (§2), parse, get/set | `config get`, `config set` |
 | `src/cgroup/` | cgroup v2 tree `pelican/{runtime,i-<id>}` (root: `/sys/fs/cgroup/pelican`, or `--cgroup-root DIR`), limits, PSI | |
-| `src/isolation/` | namespaces, overlay rootfs, Landlock, seccomp, launch/enter; `backend.zig` the IsolationBackend seam (namespaces, `extbackend.zig` extension helpers) | |
+| `src/isolation/` | namespaces, overlay rootfs, Landlock, seccomp, launch/enter | |
 | `src/instance/` | registry, metadata (<16 KiB), lifecycle states | |
 | `src/store/` | journal, checkpoints, evict/purge | |
 | `src/events/` | event loop, bounded queue, `Event` | |
-| `src/actions/` | `[actions]` matching to run plans | |
-| `src/governor/` | memory policy decisions | |
+| `src/governor/` | memory decisions: turn admission, elastic split, eviction | |
 | `src/protocol/` | JSON-lines wire types, `version`, encode/decode | |
 | `src/daemon/` | daemon wiring, socket server, request handling; `turn.zig`: agent turns | `daemon` |
 | `src/client/` | socket client, argv to params | spawn exec turn read write emit await checkpoint hibernate resume destroy list status, `config reload` |
-| `src/extensions/` | extension host (portable, declarative); `isolation.zig` resolves an `[isolation] backend` extension | |
 | `src/images/` | rootfs layers | `image` |
 | `src/egress/` | egress proxy and its destination policy, credential and secrets gateway, port and forward relays | `port` |
 | `src/agents/` | per-turn argv/env/home files for Claude Code and Codex, bounded stdout parser (pure: no spawning) | `turn` (via src/daemon/turn.zig) |

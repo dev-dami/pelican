@@ -150,9 +150,18 @@ pub const Lock = struct {
     fd: fd_t,
 
     pub fn acquire(root: Dir, diag: ?*Diag) !Lock {
+        const lock = try hold(root, diag);
+        lock.publish();
+        return lock;
+    }
+
+    /// The flock alone: nothing is written to an existing lock file, so a
+    /// caller may still refuse the dir and leave it unchanged. `publish`
+    /// once the dir is accepted.
+    pub fn hold(root: Dir, diag: ?*Diag) !Lock {
         // An existing lock file is opened without O_CREAT first: on a full
-        // disk that still works (d5-migrate: a full disk never keeps the
-        // daemon down for want of a lock inode).
+        // disk that still works (a full disk never keeps the daemon down
+        // for want of a lock inode).
         var rc = linux.openat(root.handle, lock_name, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true }, 0);
         if (linux.errno(rc) == .NOENT)
             rc = linux.openat(root.handle, lock_name, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
@@ -182,11 +191,15 @@ pub const Lock = struct {
                 return error.LockFailed;
             },
         }
+        return .{ .fd = fd };
+    }
+
+    /// Record our pid, for the error message another process prints.
+    pub fn publish(self: Lock) void {
         var pb: [24]u8 = undefined;
         const s = std.fmt.bufPrint(&pb, "{d}\n", .{linux.getpid()}) catch unreachable;
-        _ = linux.ftruncate(fd, 0);
-        _ = linux.pwrite(fd, s.ptr, s.len, 0);
-        return .{ .fd = fd };
+        _ = linux.ftruncate(self.fd, 0);
+        _ = linux.pwrite(self.fd, s.ptr, s.len, 0);
     }
 
     pub fn release(self: *Lock) void {

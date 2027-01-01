@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # p6-fix: named processes with restart on-resume/always come back when their
 # hibernated instance is resumed; port forwards survive a daemon restart.
 #
@@ -30,7 +32,7 @@ DP=""
 kill_tree() { [[ -d $1 ]] || return 0; while IFS= read -r d; do echo 1 >"$d/cgroup.kill" 2>/dev/null; done < <(find "$1" -depth -type d); for _ in $(seq 50); do [[ -z "$(find "$1" -name cgroup.procs -size +0 2>/dev/null)" ]] && break; sleep 0.1; done; find "$1" -depth -type d -exec rmdir {} \; 2>/dev/null; }
 stop_daemon() { [[ -n "$DP" ]] && { kill "$DP" 2>/dev/null; for _ in $(seq 100); do kill -0 "$DP" 2>/dev/null || break; sleep 0.1; done; kill -9 "$DP" 2>/dev/null; wait "$DP" 2>/dev/null; }; DP=""; }
 sb="ptp6s$$"; sb="${sb:0:31}"; sb_created=0
-cleanup() { stop_daemon; pkill -KILL -f "$mark" 2>/dev/null; [[ $sb_created -eq 1 ]] && userdel "$sb" 2>/dev/null; [[ $cg_ours -eq 1 ]] && kill_tree "$cg"; rm -rf "$W"; }
+cleanup() { stop_daemon; kill_mark "$mark"; [[ $sb_created -eq 1 ]] && userdel "$sb" 2>/dev/null; [[ $cg_ours -eq 1 ]] && kill_tree "$cg"; rm -rf "$W"; }
 trap cleanup EXIT
 useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd $sb"; exit 1; }
 sb_created=1
@@ -59,7 +61,7 @@ start_daemon() {
   echo "# daemon did not come up:"; tail -n 20 "$W/daemon.log" | sed 's/^/#   /'
   return 1
 }
-running() { pgrep -f "$mark-$1\$" >/dev/null; }
+running() { mark_running "$mark-$1\$"; }
 wait_running() { local i; for i in $(seq $((${2:-10} * 10))); do running "$1" && return 0; sleep 0.1; done; return 1; }
 wait_state() { local i s; for i in $(seq $((${2:-20} * 10))); do s="$(P status d1 2>/dev/null | sed -n 's/^state: *//p' | awk '{print $1}')"; [[ $s == "$1" ]] && return 0; sleep 0.1; done; return 1; }
 
@@ -79,17 +81,17 @@ out="$(P proc start d1 bad --restart sometimes -- /bin/true 2>&1)"; rc=$?
 check "a bad --restart value is refused and names on-resume" bash -c '[ "$1" -ne 0 ] && grep -q "on-resume" <<<"$2"' _ "$rc" "$out"
 for p in web1 web2 web3 web4 web5; do check "$p is running" wait_running "$p"; done
 P proc kill d1 web4 >/dev/null 2>&1
-check "web4 was killed by the user" bash -c 'sleep 1; ! pgrep -f "$1-web4\$"' _ "$mark"
+check "web4 was killed by the user" bash -c '. "$1"; sleep 1; ! mark_running "$2-web4\$"' _ "$E2E_SAFE" "$mark"
 
 P hibernate d1 >/dev/null 2>&1; check "hibernate d1" wait_state evicted 20
-check "after the hibernate nothing of d1 runs" bash -c 'sleep 1; ! pgrep -f "$1-web"' _ "$mark"
+check "after the hibernate nothing of d1 runs" bash -c '. "$1"; sleep 1; ! mark_running "$2-web"' _ "$E2E_SAFE" "$mark"
 check "the resume list was saved" test -s "$W/d/instances/d1/procs/_resume.json"
 P resume d1 >/dev/null 2>&1; check "resume d1" test $? -eq 0
 check "web1 (on-resume) runs again" wait_running web1
 check "web2 (always) runs again" wait_running web2
-check "web3 (never) stays down" bash -c 'sleep 1; ! pgrep -f "$1-web3\$"' _ "$mark"
-check "web4 (killed by the user) stays down" bash -c '! pgrep -f "$1-web4\$"' _ "$mark"
-check "web5 (no flag) stays down: today's behaviour" bash -c '! pgrep -f "$1-web5\$"' _ "$mark"
+check "web3 (never) stays down" bash -c '. "$1"; sleep 1; ! mark_running "$2-web3\$"' _ "$E2E_SAFE" "$mark"
+check "web4 (killed by the user) stays down" bash -c '. "$1"; ! mark_running "$2-web4\$"' _ "$E2E_SAFE" "$mark"
+check "web5 (no flag) stays down: today's behaviour" bash -c '. "$1"; ! mark_running "$2-web5\$"' _ "$E2E_SAFE" "$mark"
 check "the resume list is consumed" bash -c '[ ! -e "$1" ]' _ "$W/d/instances/d1/procs/_resume.json"
 check "proc ls shows web1 running" bash -c '"$1" proc ls d1 | grep -q "^web1 .*running"' _ "$PELICAN"
 

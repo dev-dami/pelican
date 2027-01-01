@@ -1,6 +1,5 @@
 //! Event bus: bounded MPSC queue of owned events, batched dispatch to
-//! awaiters (one-shot topic-pattern waits with timeouts) and subscribers
-//! (e.g. the actions dispatcher). `emit` is safe from any thread when `gpa`
+//! awaiters (one-shot topic-pattern waits with timeouts) and subscribers. `emit` is safe from any thread when `gpa`
 //! is thread-safe; everything else runs on the loop thread (see `Bus`).
 const std = @import("std");
 const linux = std.os.linux;
@@ -128,9 +127,9 @@ pub fn validInstanceId(id: []const u8) bool {
     return true;
 }
 
-/// Source: http | socket | cli | schedule | extension | instance:<id>.
+/// Source: http | socket | cli | schedule | instance:<id>.
 pub fn validSource(s: []const u8) bool {
-    const fixed = [_][]const u8{ "http", "socket", "cli", "schedule", "extension" };
+    const fixed = [_][]const u8{ "http", "socket", "cli", "schedule" };
     for (fixed) |f| if (std.mem.eql(u8, s, f)) return true;
     if (std.mem.startsWith(u8, s, "instance:")) {
         return validInstanceId(s["instance:".len..]);

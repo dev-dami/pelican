@@ -217,12 +217,10 @@ into each instance (no copy). Install the CLIs on the host, then:
 claude = ""        # "" = found in the daemon's PATH; symlinks are resolved
 codex = ""         # the native binary; an npm wrapper (codex.js) is resolved
 # max_tokens_per_day = 0    # per instance (all its sessions together), input + output tokens per UTC day (0 = no budget)
-
-[agents.creds]
-claude_api_key_file = "/etc/pelican/claude.key"
-openai_api_key_file = "/etc/pelican/openai.key"
-# claude_oauth_token_file = "/etc/pelican/claude.oauth"   # instead of the API key
-# codex_auth_json_file = "/etc/pelican/codex-auth.json"   # ChatGPT login: the instance CAN read it
+creds.claude_api_key_file = "/etc/pelican/claude.key"
+creds.openai_api_key_file = "/etc/pelican/openai.key"
+# creds.claude_oauth_token_file = "/etc/pelican/claude.oauth"   # instead of the API key
+# creds.codex_auth_json_file = "/etc/pelican/codex-auth.json"   # ChatGPT login: the instance CAN read it
 
 [agents.gateway]
 anthropic_upstream = ""     # "" = claude_base_url, else https://api.anthropic.com
@@ -608,7 +606,7 @@ queue_timeout = "10m"         # a turn queued this long fails; "0s" = never
 
 Auto K starts from measured priors (per-turn memory: the real CLIs' turn
 peak on the agent image, claude ~121 MiB and codex ~34 MiB, plus 40 MiB for
-tools; CPU and turn length from the density spike, ADR 0001) and learns
+tools; CPU and turn length from ADR 0001) and learns
 each finished turn's CPU time, memory peak and length from its cgroup.
 What it learned is kept in `<data_dir>/admission.json` (saved at most every
 5 s and when the daemon stops), so a restart does not start over from the
@@ -716,98 +714,15 @@ Ctrl-] detaches). Services survive a daemon crash or upgrade restart: they
 are re-adopted and listed (`pelican proc ls`), their output replayed; a
 clean `pelican daemon stop` hibernates instances as before.
 
-### Scheduler policy (`[scheduler] policy`)
-
-The governor's ordering and sharing are pluggable (live on `config reload`):
-
-```toml
-[scheduler]
-policy = "fair-share"   # default, v0.2 behaviour
-# "priority":    [profiles.<name>] priority = -128..127, highest first
-# "deadline":    `pelican turn --deadline 5m|<RFC3339>` (protocol `deadline_ms`), earliest first
-# "bin-packing": largest turn/spawn that fits first
-# "reserved":    the tables below
-# "external":    your proposer process (below)
-
-[scheduler.reserved.team-a]
-owner = 1001            # a uid, or profile = "<name>" (default: the table name)
-memory = "1GiB"         # guaranteed to its resident instances, never lent away
-cpu_weight = 400        # least split/CPU weight
-
-[scheduler.external]
-socket = "/run/pelican-sched.sock"   # you run the proposer; root-owned 0600 is wise
-timeout = "200ms"                    # 10ms..2s
-```
-
-Reservations must add up to at most `host.memory` (the load refuses more).
-With `external`, the daemon writes one JSON line per tick
-(`{"t":"sched.snapshot","epoch":N,...}`) to a new connection on `socket` and
-reads one line back on a later tick (the exchange never blocks the governor;
-a reply arriving after `timeout`, or for another epoch, is dropped) (`{"t":"sched.propose","epoch":N,"weights":{...},
-"turn_order":[...],"admit_order":[...],"evict_order":[...]}`); see
-ARCHITECTURE §3 "Scheduler policies". Pelican clamps every proposal and falls
-back to fair-share on a timeout, an unreachable socket or garbage;
-`pelican status` shows `scheduler: policy external; external ok|timeout|...`.
-
-### Resource profiles (`[profiles.<name>]`)
-
-A profile names per-instance limits; `pelican spawn <n> --profile <name>`
-uses one, `[instance] profile = "<name>"` makes one the default (no profile:
-the `[instance]` values, as before).
-
-```toml
-[instance]
-profile = "small"            # default for spawns without --profile
-
-[profiles.small]
-memory_min = "64MiB"         # the governor's guaranteed floor for it
-memory_max = "512MiB"        # its memory size; --memory may ask within min..max
-storage_max = "2GiB"
-cpu_weight = 50
-cpu_max = 1.0                # cgroup cpu.max in CPUs; 0 = none
-pids_max = 512
-swap_max = "0"
-
-[profiles.db]
-memory_min = "256MiB"
-memory_max = "2GiB"
-hibernate = false            # never evicted or parked by the governor
-lifecycle = "resident"       # a name, validated by the lifecycle feature
-network = "backend"          # must name a [networks.backend] (see Networks)
-```
-
-- A key left out takes the `[instance]` value. Unknown keys are refused
-  (a typo must not silently widen a limit).
-- `[instance]` is the operator ceiling: every profile value is clamped to
-  `instance.memory_max`, `storage_max`, `pids_max`, `swap_max`, raised to
-  `instance.memory_min`, and `cpu_max` is clamped to `host.cpu`. The daemon
-  log and `pelican config get` print a warning when a value is clamped.
-- The governor still enforces the aggregate: a profile whose `memory_min`
-  can never fit the pool is refused at spawn. `hibernate = false` instances
-  count against the budget like any other; a spawn whose non-evictable
-  floors would exceed the pool is refused (`limit_reached`).
-- The resolved values are the instance's launch record (`profile` in its
-  directory): restart and re-adopt keep them. `pelican config reload`
-  re-resolves every recorded profile: memory (memory.max via the governor),
-  cpu.weight, cpu.max, pids.max, memory.swap.max, storage_max and hibernate
-  apply live to running instances, and the reload says which instances
-  changed (`profiles applied live to: web (memory_max, cpu_max)`);
-  lifecycle and network changes apply at the next launch. A profile removed
-  from the config leaves its instances on their recorded values.
-- `pelican list` has a PROFILE column; `pelican status <n>` prints
-  `profile: <name>`. Profiles are edited in the file (`config set` does not
-  write `profiles.*` keys), then `pelican config reload`.
-
 ### Networks and port forwarding (`[networks.<name>]`, `pelican port`)
 
 Each instance gets a network policy: `pelican spawn <n> --network <name>`,
-else its profile's `network`, else `[instance.network]` (same keys), else the
-v0.2 `[security] network` / `egress_allow` (`allow` = mode `isolated` with
-outbound `public`, or `allowlist` with the list; any CONNECT port). The name
-`default` (spawn `--network default` or a profile's `network = "default"`)
-always means that default policy and needs no table (it is recorded as
-`default`, so it never falls back to the profile's network); `[networks.default]` is
-refused as a reserved name.
+else `[instance.network]` (same keys), else the v0.2 `[security] network` /
+`egress_allow` (`allow` = mode `isolated` with outbound `public`, or
+`allowlist` with the list; any CONNECT port). The name `default` (spawn
+`--network default`) always means that default policy and needs no table (it
+is recorded as `default`, so it never falls back to `[instance.network]`);
+`[networks.default]` is refused as a reserved name.
 
 ```toml
 [networks.backend]
@@ -823,8 +738,8 @@ owners = [1000, 1001]        # uids that may pick it at spawn (default: anyone a
 ```
 
 - **owners**: without it, any user allowed to spawn may select the network
-  (by `--network` or through a profile); with it, a spawn by another uid is
-  refused with a message. Only on named networks.
+  (by `--network`); with it, a spawn by another uid is refused with a
+  message. Only on named networks.
 
 - **forward**: for clients that ignore proxies (database drivers, ssh). On the
   full rung each endpoint listens inside the instance on `127.78.0.<i>:<port>`
@@ -916,78 +831,6 @@ endpoints and project links back in its verified namespace; saved
 shows them meanwhile, not listening). Network changes in the
 config apply at each instance's next launch.
 
-### Lifecycle policies (`[lifecycle.<name>]`)
-
-A lifecycle policy says when an instance is parked, hibernated, destroyed or
-woken. `pelican spawn <n> --lifecycle <name>` picks one; else the profile's
-`lifecycle`, else `[instance] lifecycle`; none = persistent (the v0.2
-behaviour). The six mode names are built-in policies, so
-`--lifecycle ephemeral` works without a table; a table of the same name
-overrides the built-in. Unknown names and unknown keys are refused.
-
-```toml
-[instance]
-lifecycle = "persistent"     # default for spawns without --lifecycle
-
-[lifecycle.quick]
-mode = "reactive"            # ephemeral | persistent | reactive | resident | scheduled | manual
-idle_timeout = "2m"          # default hibernation.idle_timeout
-auto_resume = true           # a turn or exec on a hibernated instance resumes it
-eviction = "graceful"        # SIGTERM, wait `grace`, then kill | immediate
-grace = "10s"
-
-[lifecycle.nightly]
-mode = "scheduled"
-schedule = "0 3 * * *"       # 5-field cron (UTC: minute hour day month weekday) or "@every 10m"
-turn = "review yesterday's commits"   # agent instances: the prompt each tick runs as a turn
-
-[lifecycle.oneshot]
-mode = "ephemeral"
-max_lifetime = "1h"          # destroyed this long after spawn even if still running
-keep_workspace = false       # true: hibernate (keep the files) instead of destroying
-```
-
-- **ephemeral**: destroyed when its program exits (an agent instance: when its
-  first turn ends), when idle for `idle_timeout`, or at `max_lifetime`.
-- **persistent**: idle → parked (if `[governor] park_after`) → hibernated
-  after `idle_timeout`; evicted under pressure; resumed on request when
-  `limits.auto_wake` (or the request's `wake`) says so.
-- **reactive**: never parked; hibernated after `idle_timeout` (also after its
-  program exited); a turn or exec resumes it first (`auto_resume`, default on).
-- **resident**: never parked, never evicted by idle or pressure. Like a
-  `hibernate = false` profile it counts in the non-evictable floor check: a
-  spawn whose floor plus the other residents' floors exceeds the pool is
-  refused (`limit_reached`).
-- **scheduled**: a program instance runs at spawn, is hibernated when the
-  program exits, and on each `schedule` tick is woken (its program runs again
-  through admission); a tick while the last run still runs is skipped. An
-  agent instance (`--agent`) has no program: with `turn = "<prompt>"` each
-  tick queues that prompt as a detached agent turn (the instance is resumed
-  first if the daemon evicted it; a tick while its last turn runs or waits is
-  skipped; follow it with `pelican await --until result <name>`). The prompt
-  is read from the config at each tick, so `config reload` changes it. Each
-  tick publishes `<instance>.schedule.tick`.
-- **manual**: never hibernated by idle, never auto-resumed: `pelican resume`.
-
-Idle means no turn, no exec and no named process running: a dev server
-started with `pelican proc start` keeps an instance (any mode, or none) from
-idle hibernation and idle eviction, though `park_after` may still freeze it.
-An ephemeral agent instance ends when its turn has ended and nothing it
-started runs on. Hibernate and destroy stop every process of the instance
-(the program, named processes, execs, the namespace anchor); named
-processes are not restarted on resume unless started with
-`pelican proc start --restart on-resume` (or `always`), which starts them
-again when the hibernated instance is resumed.
-
-The resolved policy is the instance's record (`lifecycle` in its directory);
-a daemon restart reads it back and re-arms every timer from absolute times
-(spawn time, last activity, the schedule grid). `pelican status <n>` shows
-`lifecycle: <name> (<mode>), next: <transition> in <N>s`; `list --json`
-rows carry `lifecycle`, `lifecycle_mode`, `next_transition` and
-`next_transition_ms`. Policies are edited in the file, then
-`pelican config reload`; a changed policy applies to new spawns (existing
-instances keep their record).
-
 ### Protocol limits (`[limits]`)
 
 Every protocol limit that was a constant in v0.2 is a key under `[limits]`
@@ -1048,8 +891,7 @@ States: `running` (a program runs), `turn` (an agent turn runs now),
 `queued` (waiting for a turn slot or a spawn), `hibernated` (evicted: no
 RAM, session on disk), `evicted` (stopped by storage enforcement where there
 is no cgroup to freeze), `frozen-storage` (frozen over `instance.storage_max`
-or `host.storage`), `idle`, `failed` (the launch failed). `parked` and
-`reclaimed` belong to the park ladder (v0.4) and appear once it lands.
+or `host.storage`), `idle`, `failed` (the launch failed).
 CPU % is one CPU = 100, from two samples. LAST is the age of the last turn
 (or last activity).
 
@@ -1139,45 +981,6 @@ second however many clients ask. At
 JSON about 9 ms, and the per-instance Prometheus text (580 KB) about 2 ms,
 on top of the `list` itself.
 
-### Orchestration API (`[api]`, v0.6)
-
-An external control plane (a scheduler, CI, a web backend) can drive the daemon
-over HTTP instead of the unix socket: `POST /v1/<method>` with a JSON body, the
-same methods, owner checks and error codes (full reference: PROTOCOL.md, "HTTP
-API"). It is off by default.
-
-```toml
-[api]
-listen = "127.0.0.1:7070"                # or "[::1]:7070", or "unix:/run/pelican/api.sock"
-tokens_file = "/etc/pelican/api-tokens"  # "<sha256 hex of token> <uid> [admin]" per line
-```
-
-```sh
-# one token per control plane, kept by the caller; the daemon stores only its hash
-tok=$(head -c32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
-printf '%s 1000\n' "$(printf %s "$tok" | sha256sum | cut -d' ' -f1)" | sudo tee -a /etc/pelican/api-tokens
-sudo chmod 600 /etc/pelican/api-tokens && sudo kill -HUP "$(cat /run/pelican/pelican.pid)"
-curl -s -H "Authorization: Bearer $tok" http://127.0.0.1:7070/v1/list -d ''
-```
-
-- **No TLS in the daemon.** A non-loopback TCP `listen` is refused when the
-  config loads, with a message saying so: bind to loopback (or a unix socket)
-  and put a TLS-terminating reverse proxy (nginx, Caddy, envoy) in front, which
-  can also rate-limit and expire tokens.
-- **The token is the identity.** A line `<hash> 1000` acts as uid 1000: it owns
-  what it spawns and cannot touch other uids' instances (`403
-  permission_denied`). `<hash> 0 admin` has admin authority (every instance,
-  `config.reload`, `shutdown`); keep admin tokens few.
-- **The tokens file** must be a regular file owned by the daemon user, mode
-  `0600`, else the API stays off and the daemon log says why. A bad line refuses
-  the whole file. `SIGHUP` or `pelican config reload` re-reads it (revoke a
-  token by deleting its line; open connections using it are dropped).
-- `GET /v1/health` needs no token and returns the version only. Bounds: 8 KiB
-  head, ~1 MiB body (`413` beyond), 10 s to send a request, `max_connections`
-  (default 64) open at once, of which one token may hold a quarter (at least 1; more get `429`).
-- The unix socket form is created `0600` for the daemon user; the bearer token
-  is still required.
-
 ### Changing settings on a running daemon
 
 ```sh
@@ -1202,16 +1005,14 @@ file the daemon reads and exits 1.
 | Setting | On reload |
 | --- | --- |
 | `host.cpu`, `host.pids_max`, `host.swap` | written at once to the tree's `cpu.max`, `pids.max`, `memory.swap.max` |
-| `host.memory`, `runtime.max_active_instances`, `[scheduler]` | the governor uses them from its next plan (a parent shrink waits until usage fits) |
+| `host.memory`, `runtime.max_active_instances`, `[scheduler]` watermarks and preemption | the governor uses them from its next plan (a parent shrink waits until usage fits) |
 | `instance.pids_max`, `instance.swap_max` | written at once to every running instance, and used for new ones |
 | `instance.storage_max`, `instance.inodes_max`, `host.storage` | at once for every instance: project quota limits rewritten (a refused one fails the reload, exit code not_applied), RLIMIT_FSIZE of running processes updated, every instance re-judged on its next scan (see Storage quotas) |
-| `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they no longer count. An instance's size and weight (`instance.memory_default`/`memory_max`, `cpu_weight`) are those it was spawned with, also after a resume; each launch records what it ran with in `instances/<id>/launch-policy`, which a restarted daemon reads for the instances it re-adopts |
+| `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they stop counting. An instance's size and weight (`instance.memory_default`/`memory_max`, `cpu_weight`) are those it was spawned with, also after a resume; each launch records what it ran with in `instances/<id>/launch-policy`, which a restarted daemon reads for the instances it re-adopts |
 | `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` network/privileged/egress_allow/egress_max_connections, `host.network_bandwidth` | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
-| `[actions]`, `[hibernation]` | at once |
-| `api.tokens_file` | re-read at once (a failed read fails closed: all API tokens and connections are dropped until a reload succeeds; connections of removed or changed tokens are closed once their current request is answered) |
+| `[hibernation]`, `[governor]` park_after and no_park | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
 | `[limits]` | the next request (read per request); requests in flight keep what they started with |
-| `[governor]` park_after, reclaim_after, prefetch, no_park | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
-| `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group`, `[metrics]`, `api.listen`, `api.max_connections` | need a daemon restart (the reload says so: pending, exit 3) |
+| `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group`, `[metrics]` | need a daemon restart (the reload says so: pending, exit 3) |
 
 ### cgroup delegation
 
@@ -1252,8 +1053,8 @@ is refused and not written.
 --apparmor-userns  root only, opt-in; see "Rootless on Ubuntu" below
 --uninstall        remove what was installed; keeps data, an edited config
                    and the kept copy of install.sh
---purge            with --uninstall: also remove config, the group, the
-                   pelican subuid/subgid entry if the installer added it, the
+--purge            with --uninstall: also remove config, the group, the pelican
+                   subuid/subgid entry if the installer added it, the
                    kept copy of install.sh, what the daemon left in its run
                    dir, and the data dir if the installer created it
 --purge-data       --purge, and remove the data dir even if the installer did
@@ -1269,97 +1070,39 @@ temp dirs.
 
 ## Upgrading
 
-The data dir carries its format in `<data dir>/FORMAT` (`format = N`; none
-means a v0.1/v0.2 dir). The daemon migrates the dir itself at start, before
-it opens the journal or any instance, one numbered step at a time, and logs
-every change (`migrate: ...` in the journal of the unit, or the daemon's
-stderr). A crash or power loss mid-step is safe: each step stages the new
-bytes and fsyncs them, installs them without replacing anything, and only
-then moves FORMAT on; the next start redoes the step that did not finish.
-Out of disk space, or any other error while converting one instance, is not
-fatal either: the daemon logs it, leaves that instance as it was, starts with
-FORMAT at the last finished step, and the next start redoes the rest (no
-step is needed for this release to run).
-
-**The daemon never rewrites your config file.** Deprecated keys keep working;
-the daemon logs `config: ... is deprecated, use <new key>` at start. To move
-to the new keys, run `pelican migrate --config` yourself (below).
-
 Procedure:
 
-1. Check first (optional, read-only, works while the old daemon runs):
-   `pelican migrate --dry-run` with the **new** binary lists every step and
-   every file the next start will change; `pelican migrate --check` exits 0
-   (current), 3 (a migration is pending) or 1 (the daemon would refuse the
-   dir). Both take `--data-dir` and `--config-dir` like the daemon.
-2. Stop the daemon: `systemctl stop pelican` (`--user` for rootless).
-3. Install the new binary (rerun the installer, or copy it).
-4. Start it: `systemctl start pelican`. The installer's `try-restart` does
-   steps 2 to 4 for a running service.
-5. Check: `pelican status`, `pelican list`, `pelican migrate --check`
-   (exit 0, "format N (current)").
+1. Stop the daemon: `systemctl stop pelican` (`--user` for rootless). It
+   checkpoints and stops every instance on the way out.
+2. Install the new binary (rerun the installer, or copy it).
+3. Start it: `systemctl start pelican`. The installer's `try-restart` does
+   steps 1 to 3 for a running service.
+4. Check: `pelican status`, `pelican list`.
 
-Steps today:
+**The data dir must be format 4.** There is no migration: a daemon that finds
+another format, or state without a `FORMAT` file, refuses to start.
 
-| format | step | what it changes |
-| --- | --- | --- |
-| 1 | `layout-v02` | nothing: the v0.1/v0.2 layout is checked and kept (`instances/<n>/agent.json` stays where v0.2 reads it) |
-| 2 | `journal-alpha1` | nothing: the journal itself reads a v0.1.0-alpha.1 single-slot `COMMIT` and reseals it on open |
-| 3 | `config-keys` | nothing: kept as a no-op step so a data dir already at format 3 or 4 reads correctly. The config file is not touched at start; see `pelican migrate --config` below |
-| 4 | `sessions` | per-session state (ADR 0002, dx-env): `instances/<n>/sessions/default.json` is created from a v0.2 `agent.json` (every field kept; `agent.json` stays until the daemon next saves the session) unless it already exists |
+**The daemon never rewrites your config file.** One deprecated spelling keeps
+working: `agents.turn_timeout` (now `limits.turn_timeout`). The daemon logs
+`... is deprecated, use limits.turn_timeout (still works)` at start. Edit the file
+by hand, then `pelican config reload`.
 
-**Rewriting the config: `pelican migrate --config [--dry-run]`.** The only
-way deprecated keys are ever rewritten, and only when you run it:
-`agents.turn_timeout` moves to `limits.turn_timeout` (dropped if
-`limits.turn_timeout` is already set to something other than 10m, since that
-wins), a non-empty `agents.claude = "..."` / `agents.codex = "..."` becomes
-`[agents.claude]` / `[agents.codex]` `command = "..."`. Comments and every
-other line are kept (a legacy line's trailing comment moves with it, or is
-appended to the kept line); the file is rewritten only if the result loads to
-exactly the same settings, otherwise it is left as is and the output says
-why. `--dry-run` prints the diff and writes nothing. A real run takes the
-config lock, copies the original to `<config file>.pelican-bak` beside it
-(`.pelican-bak.1`, ... if one exists; same mode), prints the diff and the
-backup path, and replaces the file only while it still holds the bytes it
-read. If the file was replaced but the directory fsync failed, it says so
-and exits non-zero (the change may not survive a crash; run it again or
-`sync`). Residual race: an editor that does not take the config lock and
-saves in the few microseconds between that last re-read and the rename is
-overwritten (its text is not in the backup, which holds what was migrated),
-so run it while nobody edits the file. To undo, copy the backup back.
+**Some removed settings stop the daemon** (and fail a reload, which keeps the
+running config), because ignoring them would run instances less restricted
+than you asked. The error names the key and what to do:
 
-**Backups.** The sessions step only creates files, so a start keeps no
-backup of its own now. A data dir an earlier alpha migrated may still hold
-`<data dir>/migrate-backup/`; it stays until the next start that has nothing
-to migrate comes up (it removes it and logs it), or until `pelican migrate
---prune`, which needs the daemon stopped and refuses while a step is still
-pending. A removal whose directory fsync fails puts the backups back (and
-says so only when that worked), and a leftover `migrate-backup.pruning` is
-deleted only after its rename has been fsynced.
+- `isolation.backend`, unless it is `"namespaces"`
+- `instance.profile` and any `[profiles.<name>]`
+- `instance.lifecycle`, unless it is `"persistent"`, and any `[lifecycle.<name>]`
+- `scheduler.policy`, unless it is `"fair-share"`, and any
+  `[scheduler.reserved.<name>]`
 
-**One daemon per data dir.** The migration runs under the data dir's
-`store.lock`, the lock the running daemon holds: a second daemon pointed at
-the same data dir refuses to start before it changes anything.
+`spawn` with a `profile` or `lifecycle` parameter (an older client) is refused
+too. Other unknown keys are ignored with a warning from `pelican config`.
 
-**What the sessions step skips.** An instance whose `instances/<n>/`,
-`sessions/` or `agent.json` is a symlink, not owned by the daemon's user, a
-hard-linked `agent.json`, or one whose converted session the daemon would
-not read, is left as it is (logged); its `agent.json` keeps working. The
-session file is installed with `renameat2(RENAME_NOREPLACE)`, or, on a
-filesystem without it, `linkat` + `unlinkat` (still never replacing). An
-instance whose staging, install or directory fsync fails is skipped the same
-way, its stage file removed; the step is then retried at the next start
-(FORMAT stays below 4) and the daemon starts regardless.
-
-**Downgrade is not supported.** A daemon refuses to start on a data dir
-whose FORMAT is newer than it knows, and says so:
-`data dir ... is in format 5 ...; this binary ... knows formats up to 4.
-Downgrade is not supported`. Nothing is touched. Run the newer binary
-again, or restore a copy of the data dir taken before the upgrade (stop the
-daemon, `cp -a` the data dir and the config). An unreadable FORMAT is
-refused too; if the dir was never run by a pelican newer than v0.2, removing
-FORMAT makes the next start treat it as v0.1/v0.2 again (every step is
-idempotent).
+**One daemon per data dir.** The daemon holds the data dir's `store.lock`
+(the Store's own `flock`): a second daemon pointed at the same data dir
+refuses to start before it changes anything.
 
 ## Uninstall
 
@@ -1508,29 +1251,20 @@ it). Off by default:
 ```toml
 [governor]
 park_after = "30s"       # idle this long -> frozen (cgroup.freeze); thaw takes ms
-reclaim_after = "10m"    # idle this long -> its memory goes to swap while frozen
-prefetch = true          # on wake, read it back before thaw (much faster wake)
 no_park = ["db", "web-*"]   # never park these (names, or "prefix*")
-
-[instance]
-swap_max = "2GiB"        # reclaim needs swap: host swap free and swap_max > 0
 ```
 
 Rules: `park_after` must be shorter than `hibernation.idle_timeout` (a parked
-instance is then exempt from idle hibernation), and `reclaim_after` is 0 or at
-least `park_after`. Without host swap, or with `instance.swap_max = 0` (the
-default), instances are only frozen. An `exec`, `turn`, `resume` or action
+instance is then exempt from idle hibernation). An `exec`, `turn` or `resume`
 wakes a parked instance first (`pelican resume NAME` prints the wake time); if
 the thaw fails it is refused with "instance could not be woken: <reason>".
 `no_park` entries are instance names or a prefix with one trailing `*`; other
-glob syntax is rejected at load. Under memory
-pressure the daemon parks and reclaims idle programs before the governor
-evicts anything. `pelican list` / `status NAME` show `parked` or `reclaimed`
-and the resident memory; await `instance.parked` / `instance.woken` for
-events. Parking needs an instance cgroup (root, or rootless with cgroup
-delegation); rootless, the prefetch is refused by the kernel (no
-CAP_SYS_NICE) and a wake from swap is slower. Per-turn agents are never
-parked during a turn.
+glob syntax is rejected at load. Under memory pressure the daemon parks idle
+programs before the governor evicts anything. `pelican list` / `status NAME`
+show `parked` and the resident memory; await `instance.parked` /
+`instance.woken` for events. Parking needs an instance cgroup (root, or
+rootless with cgroup delegation). Per-turn agents are never parked during a
+turn.
 
 ## Storage quotas
 
@@ -1738,122 +1472,6 @@ pelican checkpoint create list c1           # explicit form: an instance named "
 - `pelican status <name>` shows `checkpoints: N (bytes)`; `pelican status`
   the total. `destroy` removes an instance's checkpoints with it. Events:
   `instance.checkpointed`, `instance.restored`, `instance.forked`.
-
-## Storage backend: export, import, offload (`[storage]`)
-
-Archives that leave an instance's live trees go to a StorageBackend. The
-journal, the live workspace and cgroups never do: they stay on local disk.
-
-```toml
-[storage]
-backend = "local"          # local (<data_dir>/store) | s3
-offload_after = "0s"       # evicted this long -> workspace archived, local copy freed; "0s" = never
-max_transfers = 4         # storage transfers at once, daemon-wide; one more is refused (busy)
-max_transfers_per_owner = 2 # the same per instance owner (admins exempt)
-
-[storage.s3]               # only with backend = "s3"
-endpoint = "https://s3.eu-central-1.amazonaws.com"   # any S3-compatible endpoint (MinIO, R2, ...)
-bucket = "pelican"
-region = "eu-central-1"
-prefix = "host-a/"
-credentials = "s3-main"    # a [secrets.s3-main] with kind = "aws-keys"
-# credentials_file = "/etc/pelican/s3-credentials"   # or an AWS shared-credentials file
-path_style = false         # true for https://endpoint/bucket/key (MinIO)
-part_size = "64MiB"        # multipart upload above this size (5MiB..5GiB)
-
-[secrets.s3-main]
-kind = "aws-keys"          # value: "<access key id>:<secret access key>" on one line
-file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_env = "VAR")
-```
-
-- Keys (behind `prefix` on S3):
-  `instances/<iid>/checkpoints/<ck>.tar.zst` (an export),
-  `instances/<iid>/checkpoints/<ck>.json` (its integrity record) and
-  `instances/<iid>/workspace.tar.zst` (an offload). `<iid>` is the
-  instance's store identity (`instance_id` in `pelican status --json`): 16
-  hex chars drawn at spawn and never reused. Keys never use the instance
-  name, so a name freed by `destroy` and spawned again (maybe by another
-  user) cannot reach the old instance's objects. An instance spawned before
-  v0.6 has no identity and cannot export or offload; fork it.
-- An archive is a POSIX tar (owners, modes, symlinks, overlay whiteouts,
-  `user.*` and `trusted.overlay.*` xattrs) in a zstd frame. Pelican writes it
-  with stored (uncompressed) zstd blocks: std Zig has no zstd compressor
-  yet. `zstd -d` and `tar --zstd` read it, and `import` also reads archives
-  made by real zstd. Fifos, sockets and device nodes are not archived.
-- `pelican checkpoint export <name> <ck>` copies a checkpoint to the
-  backend. The local copy stays. The integrity record (exporting owner's
-  uid, size, sha256) is written to `instances/<name>/exports/<ck>.json` and
-  beside the object. `pelican checkpoint import <name> <ck>` fetches it
-  back as a new checkpoint, and is refused when a checkpoint of that name
-  exists, when the record's owner is not the caller (admins excepted), when
-  the object's size (checked before downloading) or sha256 differ from the
-  record, or when it does not fit `instance.storage_max` / `host.storage`
-  (admitted before the download, which is capped at that size). Extraction
-  is hardened: nothing lands outside the checkpoint dir or goes through a
-  symlink; every entry belongs to the instance's own uid/gid, whatever the
-  archive says; setuid/setgid bits are cleared; only `user.*` xattrs are
-  set (never `security.*`); device nodes, block devices and fifos refuse
-  the import; PAX headers are capped at 64 KiB per entry and count against
-  the budget. The checkpoint's size is measured from the extracted files
-  (the archive's manifest is not trusted for accounting).
-- `offload_after`: an instance evicted (hibernated, nothing running) for
-  this long has its `workspace` and `upper` archived to the backend, on a
-  worker thread: meanwhile `status`/`list` show it as `transferring`, and
-  resume, destroy, checkpoint ops, exec, read/write, turns and processes on
-  it answer `busy`. Before the upload an intent record
-  (`instances/<name>/offload-intent.json`) is synced; once the object is
-  stored and its size checked on the backend,
-  `instances/<name>/offloaded.json` (with the archive's size, sha256 and
-  trees) is written and synced with its directory (a failed directory sync
-  fails the offload and keeps the trees), then the local trees are emptied
-  and the intent removed. An intent found without a marker when the daemon
-  starts (a crash between the upload and the marker) has its object
-  deleted. An entry the archive reader would refuse (PAX attributes over
-  64 KiB, a path over 4 KiB) fails the offload; the trees stay. A daemon
-  stop cancels a running transfer between parts (a multipart upload is
-  aborted) and keeps the local trees; `status`/`list` then show `offloaded`. The agent home
-  stays local, because it holds credential files. `resume`, or a turn that
-  auto-resumes, brings the archive back: its recorded size must be free
-  under `host.storage` and `storage_max` (else `limit_reached`); the
-  object's size is checked before downloading and its sha256 after; a
-  replaced or damaged object refuses the resume and changes nothing local
-  (the marker stays). Only after the trees are extracted and synced and the
-  marker's removal is durable is the remote object deleted. `exec`,
-  processes, `write`, `read` and uploads into an offloaded instance are
-  refused with a message to resume it (`write --home` is not: the agent
-  home stays local); `checkpoint`, `restore` and `fork` too. A turn or an
-  auto-wake on an offloaded instance starts the download and answers
-  `busy` until it is back. `destroy`
-  deletes the remote workspace object after the local destroy committed
-  (best effort, logged).
-- S3: requests are signed with AWS SigV4, and the payload hash is the
-  body's real SHA-256. https uses the system CA bundle. `http://` is
-  accepted only to a loopback endpoint (a local MinIO, tests). Each
-  request opens a new connection, and every socket wait has a 30 s limit.
-  The tests run against `tests/mock/s3_mock.py`, a stdlib-only mock that
-  checks every signature.
-- Transfer caps: at most `max_transfers` transfers (offload, resume
-  download, checkpoint export / import) run at once, and at most
-  `max_transfers_per_owner` per instance owner (admins are exempt from the
-  second). One more is refused before any work with `busy` ("too many
-  storage transfers in progress (N/M)"); a transfer outlives a client that
-  disconnects, so the caps are what bounds the worker threads. Running
-  resumes reserve the bytes they were admitted for against `host.storage`
-  until they end, so two resumes never count the same free space. A resume
-  is admitted for the larger of the archive's allocated and its logical
-  size (file data plus PAX headers, recorded in the marker at pack time:
-  what the extraction charges); an offload whose logical size exceeds the
-  instance's `storage_max` is refused before the upload and keeps the
-  local trees. A cancel (daemon stop) is checked per chunk while packing,
-  unpacking, uploading and downloading, also inside one huge file. A local
-  put fsyncs every directory it creates and the parent of each. The daemon
-  does not start if its completion eventfd cannot be created.
-- `backend`, the `s3.*` keys and the credentials are read when the daemon
-  starts (a reload reports them as pending until a restart).
-  `offload_after` applies live. Every transfer (offload, export, import,
-  the download on resume) runs on a worker thread with its own copy of the
-  backend settings: the daemon keeps serving, the request that started it
-  waits for its reply, and the instance is `transferring` meanwhile.
 
 ## Session transcript GC (`[gc]`, `pelican gc`)
 
@@ -2086,10 +1704,6 @@ Landlock and seccomp still apply).
 
 Instance processes in `full` and `light` start with umask `022`, whatever
 the daemon's own umask (the unit sets `UMask=0027`).
-
-### Isolation backend (`[isolation]`)
-
-The rungs above are the built-in `namespaces` backend, the default. `[isolation] backend = "extension:<name>"` hands process startup to a portable extension instead (for example a microVM or gVisor wrapper). It needs a root daemon (a rootless daemon refuses to start with one). The daemon runs that extension's command as a helper for every instance process. The helper is born in the instance cgroup (an exec: its own leaf) inside a cgroup namespace rooted there, so nothing it starts can move out, and runs under the core's seccomp filter, dropped to the sandbox user (a `privileged` helper stays root without `CAP_SYS_ADMIN`). The network is the core's: `deny` is enforced by seccomp (no sockets at all) from the helper's first instruction, `unix_sockets` gets a network namespace the core creates, and an `isolated` network (egress proxy, forwards) is refused. Before the workload may run, the core freezes the helper's cgroup and checks every process in it against the verified caps. Agent sessions need the namespaces backend. The setting is read at daemon start. `pelican status` and `pelican doctor` show the backend and its verified caps. The protocol is in [EXTENSIONS.md](EXTENSIONS.md#capability-isolation-isolationbackend).
 
 ### Rootless on Ubuntu
 

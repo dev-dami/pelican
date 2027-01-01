@@ -11,7 +11,7 @@ Users don't provision a server for every agent. Sail turns the resources of an e
 | Project | Relevant capability | What Sail should learn |
 | --- | --- | --- |
 | [Boat.dev](https://boat.dev/) | Persistent Linux environments, agent control APIs | Developer experience, instance management |
-| [Pi](https://pi.dev/) | Minimal, extensible coding-agent harness | Extension architecture, user-controlled workflows |
+| [Pi](https://pi.dev/) | Minimal, extensible coding-agent harness | Small harness, user-controlled workflows |
 | [Agent OS](https://github.com/adaptivecontext/agent-os) | Lightweight agent environment on Wasm and V8 isolates | Startup speed, memory efficiency |
 | [AgentENV](https://github.com/kvcache-ai/AgentENV) | Self-hosted agent environments, snapshot restore | Fast hibernation, image management |
 | [OpenSandbox](https://github.com/opensandbox-group/OpenSandbox) | Open-source execution infrastructure for agents | Runtime APIs, environment management |
@@ -53,7 +53,6 @@ pids_max = 4096             # cgroup pids.max per instance
 swap_max = "0"              # cgroup memory.swap.max; "0" = no swap
 
 [scheduler]
-policy = "fair-share"
 memory_high_watermark = 0.85
 memory_low_watermark = 0.65
 preemption = true
@@ -98,7 +97,7 @@ the no-cgroup eviction (rootless without delegation) still reaps the killed
 process in place (normally a few ms, at most 2 s). Over a limit the
 instance is frozen (cgroup.freeze, ownership recorded so only storage thaws
 it, across daemon restarts) or, with no cgroup, evicted, and exec / resume /
-launches / action execs / growing writes are refused (a running exec is
+launches and growing writes are refused (a running exec is
 killed and answered "instance frozen: storage limit exceeded" via the
 backend's exec_stop: every exec starts in its own child cgroup
 `<instance>/exec-<seq>` (CLONE_INTO_CGROUP; the instance's program stays in
@@ -192,8 +191,7 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
   `Documentation/accounting/psi.rst`): `some` is the share of time at least
   one task of the group waited, `full` the share during which all its
   non-idle tasks stalled at once. On a shared VPS the pelican cgroup's
-  `some` is mostly the neighbours' load (the 200-agent density test held
-  live turns at 1 with 95 queued and had to run with the gate off). Memory
+  `some` is mostly the neighbours' load, which no pelican limit can fix. Memory
   `full` is real thrashing. CPU `full` at the cgroup level (reported since
   5.13; only the system-level value is undefined) is a starvation signal:
   time when every runnable pelican task waited for a CPU, so more turns
@@ -318,8 +316,7 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
      no older live turn holds room over its usage (the split hands that
      over first).
   Order under pool pressure: grow live turns → evict/park idle residents
-  (the pressure step) → hold new turns (admission) → fail a stalled turn. `src/governor/sim.zig` `TurnWorld` replays 1,500 agents on the spike
-  box (2 CPUs, 1.5 GiB): CPU binds near K = 10, no thrash, bounded waits.
+  (the pressure step) → hold new turns (admission) → fail a stalled turn.
 
 ### Governor limit model
 
@@ -362,7 +359,7 @@ parent or instance OOM kills exactly one whole instance, never the host or
 the daemon. The governor sees it in `memory.events` (`oom_kill`), evicts the
 instance (reason `oom_killed`) and counts it.
 
-Admission: spawn and resume requests queue by policy order with aging.
+Admission: spawn and resume requests queue in order with aging.
 Rejections carry a reason: `admission_disabled` (`max_active` is 0),
 `never_fits`, `starved_timeout` (the head waited past `head_timeout_ms`
 without room, and always at twice that), and `Plan.slot_shortfall` reports
@@ -372,97 +369,31 @@ Apply order (daemon): **evict → limits → admits → parent.** `Plan.limits`
 lists `memory.max` decreases before increases, so applying it in order never
 exceeds the total, and admits land only after room was made.
 
-### Scheduler policies (card dx-sched, ADR 0002 §5, `[scheduler] policy`)
-
-`governor.Policy` (src/governor/policy.zig) decides two things and nothing
-else: **ordering** (which queued spawn/resume and which queued turn goes
-next, which resident is evicted first) and **weights** (how the elastic split
-shares discretionary memory, plus optional extra floors). The core clamps
-every output to its invariants: memory.high in [min, max], Σ floors and Σ high
-within the pool, pinned instances never victims, eviction only among what the
-core already marks evictable, every turn still passes the admission memory
-checks (`Gate.decide`). The turn queue takes the policy's `turnBefore` hook in
-`admit.Queue.headsOrdered`/`ranksOrdered`; ties keep the v0.2 round-robin.
-
-| policy | ordering | weights / floors |
-|---|---|---|
-| `fair-share` (default) | v0.2 byte for byte: spawns priority then FIFO, turns round-robin, idle LRU evicted first | cpu_weight × priority |
-| `priority` | highest profile `priority` first (turns age one step per 30 s); lowest priority evicted first | 4× per 64 priority steps |
-| `deadline` | turn/spawn `deadline_ms` earliest first; no deadline = due 5 min after queueing, and that also caps far deadlines (starvation guard) | fair-share |
-| `bin-packing` | largest request first (turns by expected reservation; the pump tries the next head when one does not fit); eviction frees the most inside a tier | fair-share |
-| `reserved` | reserved owners'/profiles' work first; their instances evicted last | `[scheduler.reserved.<name>]` memory split over the matching residents as extra floors (dropped whole if they would pass the floor pool), `cpu_weight` as least weight; turn admission counts the floors, so they are never lent to another owner's turn |
-| `external` | the last accepted proposal (`turn_order`, `admit_order`, `evict_order`) | proposal `weights` clamped to 1..10000 |
-
-`external` (src/governor/external.zig pure, src/daemon/sched.zig I/O): once
-per governor tick the daemon connects (non-blocking) to `[scheduler.external]
-socket` and sends one JSON line `sched.snapshot` (budget, instances with owner/
-profile/state/tier/priority/memory, queued spawns, queued turns; no prompts,
-env or paths), then goes on: the exchange is asynchronous. A later tick reads
-the one line `sched.propose` if it has arrived and applies it (to the ids of
-the snapshot it answers); a request still unanswered after `timeout` (≤ 2 s,
-256 KiB cap,
-≤ 4096 ids per list). Unknown ids are dropped, duplicates keep their first
-place, unranked ids follow in fair-share order, stale epochs, wrong types,
-oversized or late replies are refused whole and fair-share decides until the
-next accepted proposal. A proposal never sets limits, the budget, K or
-max_active. `status.scheduler` and the `pelican_scheduler_*` metrics show the
-policy and the last exchange. One request is in flight at a time; a
-reply for another epoch is stale and dropped, and a request that timed out is
-closed (its late reply is never read). Known limit: a reservation holds memory only while a
-matching instance is resident (an owner with nothing resident lends it).
-
-### Park ladder (v0.4, `[governor]`)
+### Parking idle programs (card c4-park, `[governor]`)
 
 For instances with a live program (a dev server, an interactive session)
 that go idle. Per-turn agents have no process between turns and are never
 parked mid-turn (a turn starting on a parked instance wakes it first).
-Policy: `src/governor/park.zig` (pure, unit-tested). Kernel helpers:
+Policy: `src/governor/park.zig` (pure). Kernel helpers:
 `src/cgroup/park.zig`. Wiring: `src/daemon/park.zig`. Numbers: ADR 0001.
 
-| rung | when | what | cost to undo |
+| state | when | what | cost to undo |
 | --- | --- | --- | --- |
 | parked | idle ≥ `park_after` | `cgroup.freeze` | thaw, ms |
-| reclaimed | idle ≥ `reclaim_after`, swap usable | `memory.reclaim` while frozen: the heap goes to swap, resident drops to a few MB | prefetch, then thaw |
-| live | wake: `exec`, `turn`, `resume`; or parking no longer allowed (turned off, `no_park`) | reclaimed + `prefetch = true`: `process_madvise(MADV_WILLNEED)` over every private writable mapping while still frozen, wait until most of it is resident (bounded 5 s), then thaw | — |
 
-Spike: wake of a reclaimed agent 36 s → 2.6 s with prefetch. Reclaim is
-skipped when the host has no free swap or `instance.swap_max` is 0 (the
-freeze stays). Reclaim never stalls the loop: `memory.reclaim` is written in
-16 MiB chunks from the fast tick (every 50 ms while a reclaim runs), at most
-a 20 ms budget of writes per pass across all instances, each write sized to
-what is left of it at the measured rate. The budget is soft: one
-`memory.reclaim` write blocks in the kernel until done and can take 40-120 ms
-under swap contention, so a pass is bounded by the budget plus one write
-(the e2e asserts ≤ 250 ms per pass; the daemon logs the longest pass). A hard
-20 ms bound needs the writes on a worker thread the loop polls (follow-up).
-While park reclaims or wakes an instance, and for 20 s after (PSI avg10
-decay; the window restarts while the woken program still stalls reading its
-memory back, by its own memory PSI, for up to 60 s after the wake), the parent's memory PSI is largely park's own swap traffic
-(`memory.reclaim` stalls its writer, the read-back stalls on swap-in): the
-governor does not evict that instance for PSI alone (park grace); used memory
-over the high watermark or guarantees over the pool still evict it, and the
-daemon logs each eviction with its inputs (used, watermark, PSI). Only a reclaim that freed memory
-is reported `reclaimed`; a failed write or zero bytes freed leaves the
-instance `parked` (frozen) and is not retried until its next wake.
-
-- **Launch rule.** Nothing is started in a frozen group. `exec`, `turn`,
-  `resume` and actions into a running program wake a parked instance first;
-  a failed thaw refuses them ("instance could not be woken: ..."), and so
-  does a group still frozen afterwards (`cgroup.freeze` 1 or `cgroup.events`
-  frozen 1: storage, or another owner). A wake puts memory.high back at the
-  governor's live share before the prefetch: for 10 s after a wake the plan
-  sees it at its size when parked (never its shrunken resident set), without
-  its swap-in pressure.
-
-- **Before eviction.** The daemon runs the ladder each tick *before* the
-  governor plans. Under memory pressure (usage at the high watermark, or PSI
-  full at `evict_psi_full`) an instance idle for `park_after` is parked and
-  reclaimed at once, and a parked one reclaimed at once, so the plan sees
-  the freed memory and evicts only what reclaim could not cover. Parked
-  instances reach the governor as state `frozen`: exempt from
-  `idle_timeout` hibernation, and in fair-share's eviction order after idle
-  and awaiting ones (their heap is mostly on swap; evicting them frees the
-  least).
+- **Launch rule.** Nothing is started in a frozen group. `exec`, `turn` and
+  `resume` wake a parked instance first; a failed thaw refuses them
+  ("instance could not be woken: ..."), and so does a group still frozen
+  afterwards (`cgroup.freeze` 1 or `cgroup.events` frozen 1: storage, or
+  another owner). A wake puts `memory.high` back at the governor's live
+  share before the thaw.
+- **Before eviction.** The daemon parks each tick *before* the governor
+  plans. Under memory pressure (usage at the high watermark, or the parent's
+  memory PSI `full` high) an instance idle for `park_after` is parked, so the
+  plan sees the room parking freed and evicts only what it could not cover.
+  Parked instances reach the governor as state `frozen`: exempt from
+  `idle_timeout` hibernation, and in the eviction order after idle and
+  awaiting ones.
 - **Freeze ownership.** `cgroup.freeze` is one bit with two owners: storage
   (over quota) and park. Each records its own claim; the bit goes to 0 only
   when neither holds it. A wake never thaws a storage freeze, and a storage
@@ -476,15 +407,10 @@ instance `parked` (frozen) and is not retried until its next wake.
   freeze, or between thaw and unlink) is dropped. A parked program that
   exits or is OOM-killed is parked no more (its emptied group is thawed
   unless storage holds it). Park never claims a group frozen by anyone else.
-- **Status and events.** `list`/`status` show state `parked` or `reclaimed`
-  and the resident memory; the list row also carries `park` and
-  `swap_bytes`. Events: `instance.parked` (`stage` parked|reclaimed,
-  `resident`, `swap`) and `instance.woken` (`reason`, `wake_ms` from the
-  wake request to thawed, `reclaimed`, `prefetch`, `prefetched`,
-  `resident`).
-- **Prefetch rights.** `process_madvise` on another process needs
-  CAP_SYS_NICE: root has it; a rootless daemon gets EPERM and logs once that
-  wake pays swap-in faults.
+- **Status and events.** `list`/`status` show state `parked` and the
+  resident memory; the list row also carries `park`. Events:
+  `instance.parked` (`resident`) and `instance.woken` (`reason`, `wake_ms`
+  from the wake request to thawed, `resident`).
 
 ## 4. Pi-inspired minimalism
 
@@ -504,60 +430,20 @@ The core provides only these primitives:
 | `fork` | Clone an environment |
 | `destroy` | Remove an instance |
 
-Everything else is an extension or a user-defined workflow. Sail requires no AI framework, model provider, dashboard, database service, agent hierarchy or orchestration method.
+Everything else is a user-defined workflow. Sail requires no AI framework, model provider, dashboard, database service, agent hierarchy or orchestration method.
 
-## 5. User-action-driven execution
+## 5. Event-driven execution
 
-Sail doesn't decide how agents behave. Users define the actions and conditions that drive instances:
+Sail decides nothing about how agents behave. Work starts when a client asks for it, and clients coordinate through the event bus:
 
-```toml
-[actions.review]
-on = "github.pull_request.opened"
-instance = "review-agent"
-command = ["agent", "review"]
-hibernate_after = true
-
-[actions.fix]
-on = "review.failed"
-instance = "coding-agent"
-command = ["agent", "fix"]
-memory_max = "3GiB"
-
-[actions.test]
-on = "coding.completed"
-instance = "test-agent"
-command = ["make", "test"]
+```sh
+pelican emit review.flagged '{"pr": 7}'   # journaled before it is delivered
+pelican await 'review.*'                  # streamed to every waiter
 ```
 
-Actions can come from HTTP requests, Unix sockets, the terminal, schedules, extensions or other instances.
+Events are the same bus the daemon publishes its own lifecycle on (`<id>.completed`, `<id>.failed`, `<instance>.agent.*`, `host.storage*`). A topic under `pelican.*`, `instance.*`, `host.storage*` or an instance's own lifecycle family is reserved to the daemon, so a client cannot forge one. A client may emit anything else from the terminal, a script, a CI job or another instance, and `pelican await --until result <instance>` follows an agent turn to its end.
 
-## 6. Extension system
-
-| Type | Implementation |
-| --- | --- |
-| Native | Zig modules compiled into Sail |
-| Portable | External executable speaking a versioned IPC protocol |
-| Declarative | Actions, policies and workflows defined in config |
-
-Extensions can register event handlers, custom schedulers, storage backends, model providers, agent adapters, network policies and resource allocation rules.
-
-```zig
-pub const Extension = struct {
-    name: []const u8,
-    version: u32,
-
-    on_load: ?*const fn (*Context) anyerror!void,
-    on_event: ?*const fn (*Event) anyerror!void,
-    on_spawn: ?*const fn (*Instance) anyerror!void,
-    on_sleep: ?*const fn (*Instance) anyerror!void,
-    on_resume: ?*const fn (*Instance) anyerror!void,
-    on_unload: ?*const fn () void,
-};
-```
-
-This is a conceptual internal API. External extensions use IPC or a stable ABI, never Zig's internal struct layout.
-
-## 7. Minimal coding environment
+## 6. Minimal coding environment
 
 Sail doesn't boot an OS per agent. The plan is one minimal Linux host, with an isolated root filesystem per instance and native process execution:
 
@@ -651,7 +537,7 @@ when not root. As root, only files owned by root (or by `SUDO_UID`) count.
 Codex's `package.json` is opened `O_NOFOLLOW|O_NONBLOCK`, must be a regular
 file and is read up to 256 KiB.
 
-## 8. Performance-first design
+## 7. Performance-first design
 
 One second is the most a normal startup may take. It is a ceiling, not the average to aim for.
 
@@ -670,9 +556,7 @@ One second is the most a normal startup may take. It is a ceiling, not the avera
 
 How Sail gets there: direct Linux syscalls from Zig, an `io_uring`/`epoll` event loop, shared read-only filesystem layers, arena allocators for short-lived work, bounded queues with batched journal writes, lazily loaded metadata and memory, incremental checkpoints, and no extra background processes per instance.
 
-Benchmarks must report these separately: raw sandbox start vs full agent start, durable vs in-memory event throughput, and serialized session restore vs full process restore.
-
-## 9. Three levels of hibernation
+## 8. Three levels of hibernation
 
 | Mode | State kept | Memory released |
 | --- | --- | --- |
@@ -684,18 +568,7 @@ When an agent is waiting on an external event and doesn't need its native proces
 
 For Claude Code and Codex agents, eviction takes the form of per-turn exec: no process between turns, the CLI's own session resume on the next turn, and admission limited by CPU as well as RAM. Suspend is `cgroup.freeze` for short holds. The measurements and the reasoning are in [ADR 0001: agent density](adr/0001-agent-density.md).
 
-**Lifecycle policies (dx-lifecycle, ADR 0002 §3).** Hibernation stays the mechanism; a per-instance policy picks which rungs and timers apply. `src/daemon/lifecycle.zig` resolves `[lifecycle.<name>]` (or a built-in mode name) at spawn, records it in the instance directory (`lifecycle`), and is the only writer of `governor.Instance.tier/park/idle_evict/idle_timeout_ms` (one `annotate` call in the snapshot builder). The governor's idle step honours `idle_evict` and the per-instance timeout; the park ladder parks only persistent instances (and those without a policy). Everything a policy does on its own runs in `lifecycle.tick` after the plan each daemon tick: ephemeral destroy (run ended, idle, `max_lifetime`), reactive and graceful-persistent idle hibernation, scheduled wake (`@every` on a grid anchored at spawn, or 5-field UTC cron) and sleep when the run ends, and graceful stops (SIGTERM to the instance's processes, then hibernate or destroy after `grace`). Timers are absolute wall times derived from the record, so a restart re-arms them. Resident instances are `pinned` (never a victim, counted in the non-evictable floor check at spawn); manual instances are never hibernated by idle and never auto-resumed. Pressure evictions stay the governor's for every mode except resident.
-
-| mode | park | idle → | wakes on | run ends |
-| --- | --- | --- | --- | --- |
-| ephemeral | no | destroy | – | destroy (or hibernate with `keep_workspace`) |
-| persistent | yes | hibernate | `limits.auto_wake` / request `wake` (v0.2) | keep |
-| reactive | no | hibernate | turn, exec (`auto_resume`, default on) | keep |
-| resident | no | never | – | keep |
-| scheduled | no | – | each `schedule` tick | hibernate |
-| manual | no | never | explicit `resume` only | keep |
-
-## 10. Repository layout
+## 9. Repository layout
 
 The first design sketched a deeper tree (`core/`, `memory/`, `resources/`,
 `networking/`, ...). The code that shipped is flatter: one directory per
@@ -704,9 +577,9 @@ module under `src/`, each with a `root.zig` as its only public entry point.
 ```
 src/
   main.zig ctx.zig
-  platform/ config/ cgroup/ isolation/ instance/ store/ events/ actions/
-  governor/ protocol/ daemon/ client/ extensions/ images/ agents/ egress/ cli/
-packaging/ scripts/ examples/ tests/{e2e,mock,soak}/ contrib/swarm/ docs/
+  platform/ config/ cgroup/ isolation/ instance/ store/ events/
+  governor/ protocol/ daemon/ client/ images/ agents/ egress/ cli/
+packaging/ scripts/ examples/ tests/{e2e,mock}/ contrib/swarm/ docs/
 ```
 
 [DEV.md](DEV.md) has the module map: what each directory owns and the seam
@@ -714,10 +587,10 @@ rules between them.
 
 One project, one Zig codebase, one distributed binary that can launch its own worker processes.
 
-## 11. Principles
+## 10. Principles
 
 - **Minimal:** primitives, not imposed workflows.
-- **Extensible:** users control policies, actions and integrations.
+- **Extensible:** any executable can be an agent, and any client can drive the daemon over the socket.
 - **Elastic:** instances borrow unused resources.
 - **Persistent:** instances survive inactivity and runtime restarts.
 - **Event-driven:** idle agents use no compute they don't need.
@@ -728,7 +601,7 @@ One project, one Zig codebase, one distributed binary that can launch its own wo
 
 **Network on the full rung:** every instance has its own net namespace (loopback up), except with the legacy `security.network = "host"`. With `"allow"` the daemon (src/egress) runs a per-instance proxy. Its listener is made in the launch's pre-start step, after the child's namespaces exist and before the program is released: a forked helper setns()es into the child's net namespace (and, when not root, its user namespace first), brings loopback up, binds `127.0.0.1:3128` and passes the listening socket back over SCM_RIGHTS, so the daemon's own threads never change namespace and the program can never run without (or ahead of) its proxy. One acceptor thread per instance and one thread per connection (at most 64 per instance and `security.egress_max_connections` per daemon, default 512; past either: 503; EMFILE/ENFILE on accept backs off 100 ms) parse an HTTP `CONNECT` head (8 KiB, 100 lines, 10 s deadline; absolute-URI `http://` is refused with 405, as forwarding it would need Host rewriting and per-request framing), check the host against `security.egress_allow`, resolve it with a small built-in resolver (/etc/hosts, then A + AAAA over UDP to the resolv.conf servers with random query ids, 5 s total, at most 16 addresses kept, no search domains, no TCP fallback; an answer counts only if it echoes exactly our question (name, type, class IN), and only records of the asked type whose owner is the name or a CNAME target reached from it count; names are decoded with 63-byte labels, 255 bytes total, compared as wire labels (a label containing '.' never matches two labels), and compression pointers that go backward and land on the start of a label already read; the resolver files are read with blocking reads outside the cancellable wait, and a partial last line of a hosts file over 64 KiB is dropped), drop special addresses (loopback, link-local/metadata, RFC 1918, CGNAT, ULA, multicast, and the host's own interface addresses from a netlink RTM_GETADDR dump cached 5 s for hits, while a "not a host address" answer always comes from a dump made for that check (a miss on the cache re-dumps); an interrupted dump (NLM_F_DUMP_INTR) or any lookup failure counts as a host address) unless an exact entry names the host, connect, and relay with a per-direction token bucket (`host.network_bandwidth`, also charged for tunnel bytes sent with the head; counted in bits, so a rate is never rounded above its cap, with the elapsed time clamped and multiplied in 128 bits (no overflow after a long idle); a rate under 8 bit/s moves one byte every 8/rate seconds). Every wait (head read, DNS, connect, write, relay, rate limit) polls one eventfd and has a deadline, so hibernate, destroy and exit stop the proxy, join its threads and close its fds in bounded time before the instance is untracked. The instance env gets `HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) and `NO_PROXY`. Re-adopt after a daemon crash checks each instance's net namespace (full and light) against the config, by namespace identity (nsfs device + inode) over its complete cgroup.procs list: one process in the host namespace while `network` is not `"host"`, or processes split across namespaces, and the instance is refused (killed; resume starts it isolated). With `"allow"` the proxy is started again in exactly the verified namespace: the daemon pins a process with a pidfd, opens its `ns/net` once, checks the process is still alive and the fd's identity is the validated one (a reused pid cannot redirect the listener), takes the owning user namespace from that fd (NS_GET_USERNS), and the helper re-checks the identity on the fd it joins and after setns. If that or the proxy start fails, the instance is refused too, never adopted without its proxy. A rootless daemon restarted after a crash cannot rejoin its delegated cgroup (controllers enabled, children: EBUSY); started in the tree's own leaf `<delegated>/pelican/runtime`, it treats `<delegated>` as its delegated cgroup and re-adopts the tree, but only if the tree's deployment marker (`user.pelican.deployment` on `<delegated>/pelican`, the data dir, recorded when the tree is made) names this daemon's data dir; otherwise it refuses before moving or adopting anything, so a second deployment under the same uid cannot take over the first one's tree. The adopt scan pins each cgroup member (pidfd, membership checked on the pidfd, `ns/net` opened, still alive), skips members that exit, and binds the proxy through that pinned namespace fd. A light `deny` launch that got no net namespace (the host refused it; seccomp's no-sockets fallback) is recorded in its launch record before it runs, and re-adopt accepts its host namespace; `allow` never accepts it. An exec into a light `allow` instance without a pid namespace is refused (it could not join the instance's net namespace).
 
-**dx-net (networks, forwards, projects, port forwarding):** the policy is per instance (`src/daemon/net.zig`: spawn `network` record, profile, `[instance.network]`, legacy `[security]`), and every path is a userspace relay (`src/egress/relay.zig`) between a listener and a target, never the host network namespace for an instance, never a global seccomp change. Listeners inside an instance are made by the same forked setns helper as the proxy (`proxy.socketInNetns`, bound to 127.78.0.i for forwards, 127.77.x.y for project peers); connections into another instance are made with a socket the helper creates in that instance's namespace and hands back over SCM_RIGHTS, then connected to its 127.0.0.1:<port> by the daemon (no daemon thread changes namespace). Relays start after the program is launched (`onStart`) and stop on every stop path (`onStop`: hibernate, destroy, exit, kill), joining their threads; they share one token bucket per instance (`host.network_bandwidth`) and a daemon-wide connection cap. Daemon-side port forwards authenticate per connection: a 256-bit token as the first line (constant-time compare; a non-loopback bind needs `insecure_bind`), or the loopback peer's uid from /proc/net/tcp and tcp6 of the daemon's namespace (our row found by socket inode, exactly one ESTABLISHED row mirroring it, v4-mapped included; ambiguous = refused). Capacity: an unauthenticated client holds a slot of a separate pre-auth pool (`max_relay_handshakes`, `relay_handshake_timeout_ms`), and only authenticated or in-instance connections count against `max_relay_connections` and the per-owner share; idle relays close after `relay_idle_timeout_s`; each netns dial forks a short-lived helper, bounded by a per-target token bucket (`relay_dials_per_second`) and a daemon-wide one. Relay.start owns the listener from the call on (closes it on its own errors; callers never close it again). An agent instance's anchor runs onStart/onStop like a program (stopAnchor calls onStop; onStart replaces a run whose netns differs from the new holder's, so a fresh anchor never inherits relays of a dead netns), so turns (which join the anchor's netns) see forwards and project links; re-adopt after a restart restores them through the verified netns fd (`onStartFd`). On the full rung the instance's `/etc/hosts` is a daemon-owned file bound read-only and rewritten in place (same inode) as project members come and go. `unix_sockets = true` sets `Spec.allow_unix` (seccomp `with_unix`) only for a full-rung launch, which always has its own mount and net namespace; elsewhere the launch and the spawn are refused; with it, the launch binds only the instance's own dirs and sealed image layers: no live tree is scanned per launch (TOCTOU), instead `image create` scans the layer once and records `socket_free` in the manifest (`store.sealScan`: no socket/fifo/device, no group/other-writable dir but the covered top-level tmp and workspace), and the launch requires it on every layer plus root/daemon ownership and no group/other write on the pinned layer fd, its image dir and the store dir (`store.unsealedLayer`, `OpenedLayers.unsealed`); any other bind source (operator host binds, a `host` image) refuses naming the path (`net.unixBindRefusal`). CONNECT ports: a named network allows `ports` (default [443], `[]` = none); the legacy policy (`ports` null) any port. `network = "default"` is the default policy (recorded as `default`, never as none, so a launch never falls back to the profile's network); `owners` restricts who may select a named network at spawn (checked on the network resolved, explicit or the profile's; a policy whose owners no longer list the instance's owner resolves to deny at launch). Pre-auth: 8 handshake slots per forward within the global pool; the private lookup has the handshake deadline and the relay's stop fd; per-owner slots are reclaimed at 0.
+**dx-net (networks, forwards, projects, port forwarding):** the policy is per instance (`src/daemon/net.zig`: spawn `network` record, `[instance.network]`, legacy `[security]`), and every path is a userspace relay (`src/egress/relay.zig`) between a listener and a target, never the host network namespace for an instance, never a global seccomp change. Listeners inside an instance are made by the same forked setns helper as the proxy (`proxy.socketInNetns`, bound to 127.78.0.i for forwards, 127.77.x.y for project peers); connections into another instance are made with a socket the helper creates in that instance's namespace and hands back over SCM_RIGHTS, then connected to its 127.0.0.1:<port> by the daemon (no daemon thread changes namespace). Relays start after the program is launched (`onStart`) and stop on every stop path (`onStop`: hibernate, destroy, exit, kill), joining their threads; they share one token bucket per instance (`host.network_bandwidth`) and a daemon-wide connection cap. Daemon-side port forwards authenticate per connection: a 256-bit token as the first line (constant-time compare; a non-loopback bind needs `insecure_bind`), or the loopback peer's uid from /proc/net/tcp and tcp6 of the daemon's namespace (our row found by socket inode, exactly one ESTABLISHED row mirroring it, v4-mapped included; ambiguous = refused). Capacity: an unauthenticated client holds a slot of a separate pre-auth pool (`max_relay_handshakes`, `relay_handshake_timeout_ms`), and only authenticated or in-instance connections count against `max_relay_connections` and the per-owner share; idle relays close after `relay_idle_timeout_s`; each netns dial forks a short-lived helper, bounded by a per-target token bucket (`relay_dials_per_second`) and a daemon-wide one. Relay.start owns the listener from the call on (closes it on its own errors; callers never close it again). An agent instance's anchor runs onStart/onStop like a program (stopAnchor calls onStop; onStart replaces a run whose netns differs from the new holder's, so a fresh anchor never inherits relays of a dead netns), so turns (which join the anchor's netns) see forwards and project links; re-adopt after a restart restores them through the verified netns fd (`onStartFd`). On the full rung the instance's `/etc/hosts` is a daemon-owned file bound read-only and rewritten in place (same inode) as project members come and go. `unix_sockets = true` sets `Spec.allow_unix` (seccomp `with_unix`) only for a full-rung launch, which always has its own mount and net namespace; elsewhere the launch and the spawn are refused; with it, the launch binds only the instance's own dirs and sealed image layers: no live tree is scanned per launch (TOCTOU), instead `image create` scans the layer once and records `socket_free` in the manifest (`store.sealScan`: no socket/fifo/device, no group/other-writable dir but the covered top-level tmp and workspace), and the launch requires it on every layer plus root/daemon ownership and no group/other write on the pinned layer fd, its image dir and the store dir (`store.unsealedLayer`, `OpenedLayers.unsealed`); any other bind source (operator host binds, a `host` image) refuses naming the path (`net.unixBindRefusal`). CONNECT ports: a named network allows `ports` (default [443], `[]` = none); the legacy policy (`ports` null) any port. `network = "default"` is the default policy (recorded as `default`, never as none, so a launch never falls back to `[instance.network]`); `owners` restricts who may select a named network at spawn (checked on the network resolved, explicit or the default; a policy whose owners do not list the instance's owner resolves to deny at launch). Pre-auth: 8 handshake slots per forward within the global pool; the private lookup has the handshake deadline and the relay's stop fd; per-owner slots are reclaimed at 0.
 
 **Network on the light rung:** the instance always gets its own net namespace (inside its unmapped user namespace), except with the legacy `"host"`, which carries the same warning as on full. With `security.network = "deny"` its loopback stays down and, on Landlock ABI 4+, TCP bind and connect are denied as well. With `"allow"` (isolation `Spec.net_proxy`) Landlock leaves TCP alone, seccomp keeps inet/inet6 (unix and vsock denied), and the daemon runs the same egress proxy as on full: the rootless daemon owns the instance's user namespace, so the pre-start helper can setns() into it and then into the net namespace, bring loopback up (the instance itself holds no capabilities there on AppArmor-restricted hosts) and bind `127.0.0.1:3128`. A refused net namespace fails the launch with a message naming `network = "host"` and root mode; there is no fallback to the host network. Re-adopt restores the proxy as on full. An exec into a light instance without a pid namespace (fallback hosts only) gets a fresh net namespace without the proxy, so it has no network rather than the host's.
 
@@ -736,18 +609,17 @@ One project, one Zig codebase, one distributed binary that can launch its own wo
 
 **Cross-process access:** the same seccomp rungs deny `ptrace`, `pidfd_getfd`, `process_vm_readv` and `process_vm_writev` with EPERM, even between processes of one instance (the light rung has no pid namespace guarantee against the operator's other same-uid processes), so debuggers and tracers such as gdb and strace do not work inside instances in alpha.
 
-**Instance identity (full rung, root daemon):** each instance gets its own host uid/gid from a reserved range (`security.uid_range = "<start>:<count>"`, else the `pelican` entry of `/etc/subuid` and `/etc/subgid`; gid = the same slot of the gid range). That uid is the target of its `uid_map`/`gid_map` (`0 <uid> 1`) and the owner of its user namespace; no account, group or other user's subordinate range may overlap the range (the daemon refuses full launches otherwise), and light and limits_only never run as a pool id (light runs as `security.sandbox_user`, which must lie outside it). Why the owner matters: the owner holds every capability in the namespace (`setns`, `ptrace`, signals), and the kernel charges the namespace's ucounts (inotify instances and watches, nested user namespaces, mqueue bytes) up the chain to it. Created by the root daemon as before, every instance was charged to host root; owned by one shared sandbox uid, any process running as that uid could enter every instance. The slot is chosen at spawn (first slot no launch record holds; the last slot is reserved for the startup probe), written into the launch record before the program runs, reused by re-adopt, `write` (fchown), hibernate/resume, and freed on destroy; the free set is rebuilt from the records at startup, so a crash never hands out a held id. Mechanism: only the launching thread's effective ids switch for the `clone3` (per-thread credentials; `SECBIT_NO_SETUID_FIXUP` keeps its caps for `CLONE_INTO_CGROUP`; real, saved and filesystem ids stay the daemon's own (uid 0; gid 0 or the unit's `Group=`), so the child re-checks its host paths as before), then the thread is root again with its own egid, its dumpability (a value of 2, which the earlier unit's `User=root` gave under `fs.suid_dumpable=2`, is left as the id change set it: `PR_SET_DUMPABLE` cannot write 2; the shipped unit no longer sets `User=`) and its parent-death signal restored, and writes the maps. The switch needs `CAP_SETPCAP`, `CAP_SETUID`, `CAP_SETGID` and unfiltered set*id syscalls; the daemon tries it once at start and refuses to start, naming what is missing, when it fails (a unit with `CapabilityBoundingSet=` or `SystemCallFilter=~@setuid`). Each instance's own namespace also caps nested user namespaces at 64 (`/proc/sys/user/max_user_namespaces`, written as root in the namespace before the caps are dropped): its agents' bubblewrap sandboxes fit, and since the instance's uid is its own, the per-user limits above it (`user.max_user_namespaces`, `fs.inotify.*` on the host) are a budget no other instance shares. Without a range the daemon falls back to the shared `security.sandbox_user` with a startup warning; instances whose launch record names that shared uid (spawned before the range was set) keep it until destroyed and spawned again.
+**Instance identity (full rung, root daemon):** each instance gets its own host uid/gid from a reserved range (`security.uid_range = "<start>:<count>"`, else the `pelican` entry of `/etc/subuid` and `/etc/subgid`; gid = the same slot of the gid range). That uid is the target of its `uid_map`/`gid_map` (`0 <uid> 1`) and the owner of its user namespace; no account, group or other user's subordinate range may overlap the range (the daemon refuses full launches otherwise), and light and limits_only never run as a pool id (light runs as `security.sandbox_user`, which must lie outside it). Why the owner matters: the owner holds every capability in the namespace (`setns`, `ptrace`, signals), and the kernel charges the namespace's ucounts (inotify instances and watches, nested user namespaces, mqueue bytes) up the chain to it. Created by the root daemon as before, every instance was charged to host root; owned by one shared sandbox uid, any process running as that uid could enter every instance. The slot is chosen at spawn (first slot no launch record holds; the last slot is reserved for the startup probe), written into the launch record before the program runs, reused by re-adopt, `write` (fchown), hibernate/resume, and freed on destroy; the free set is rebuilt from the records at startup, so a crash never hands out a held id. Mechanism: only the launching thread's effective ids switch for the `clone3` (per-thread credentials; `SECBIT_NO_SETUID_FIXUP` keeps its caps for `CLONE_INTO_CGROUP`; real, saved and filesystem ids stay the daemon's own (uid 0; gid 0 or the unit's `Group=`), so the child re-checks its host paths as before), then the thread is root again with its own egid, its dumpability (a value of 2, which the earlier unit's `User=root` gave under `fs.suid_dumpable=2`, is left as the id change set it: `PR_SET_DUMPABLE` cannot write 2; the shipped unit sets no `User=`) and its parent-death signal restored, and writes the maps. The switch needs `CAP_SETPCAP`, `CAP_SETUID`, `CAP_SETGID` and unfiltered set*id syscalls; the daemon tries it once at start and refuses to start, naming what is missing, when it fails (a unit with `CapabilityBoundingSet=` or `SystemCallFilter=~@setuid`). Each instance's own namespace also caps nested user namespaces at 64 (`/proc/sys/user/max_user_namespaces`, written as root in the namespace before the caps are dropped): its agents' bubblewrap sandboxes fit, and since the instance's uid is its own, the per-user limits above it (`user.max_user_namespaces`, `fs.inotify.*` on the host) are a budget no other instance shares. Without a range the daemon falls back to the shared `security.sandbox_user` with a startup warning; instances whose launch record names that shared uid (spawned before the range was set) keep it until destroyed and spawned again.
 
 **Isolation limit:** without hardware virtualization or a separate userspace kernel, the first version shares the host Linux kernel. It must never be advertised as microVM-grade or hardware isolation.
 
-## 12. Agents: Claude Code and Codex, one process per turn
+## 11. Agents: Claude Code and Codex, one process per turn
 
 `src/agents` (pure: spawns nothing, stores nothing) turns one agent turn into
 what the daemon must run, and parses what the CLI prints. Each turn is one
 headless process that exits when the turn ends; the CLI's own session file
 (under the agent's home) carries the conversation, so an idle agent costs no
-process and no RAM (spike-wave: 518/518 turns green, CPU per turn is the
-binding cost). The daemon wiring (card a2-turn) is `src/daemon/turn.zig`,
+process and no RAM (CPU per turn is the binding cost; ADR 0001). The daemon wiring (card a2-turn) is `src/daemon/turn.zig`,
 described at the end of this section.
 
 | Call | Returns |
@@ -924,7 +796,7 @@ turn timeout.
   (status and doctor warn); in API-key mode a stale `auth.json` is removed
   from the agent home. The daemon's copies of a credential (the file read
   buffer, the turn-start copy, the gateway's copy, the rewritten head) are
-  wiped when no longer needed, on failures too. With a shared host network
+  wiped once the turn ends, on failures too. With a shared host network
   the placeholder in the CLI's env is readable by same-uid host processes
   (documented in INSTALL).
 - **Ownership:** a turn belongs to its instance: hibernate, destroy and a
@@ -1059,18 +931,9 @@ resolves off loopback, the pre-auth cap, bounded stop). `tests/e2e/t_a2creds_gat
 and codex turns through the gateway: the mock sees the real key, the
 instance env only the placeholder; A's token is refused at B's gateway; a
 resume rotates it; after destroy it is refused; no real key in the data dir
-or log; status/events show the usage; the daily budget refuses. `tests/e2e/t_a2wave_density.sh` is the
-density proof (root: full rung, N=200; `--rootless`: light, N=50): N agents,
-half claude and half codex, take 2-3 turns each at random times through the
-gateway under auto K, then a burst under `max_live_turns = 8`. It asserts 0
-failed turns, every resume on the saved session (session event and the mock's
-request history), no process in an idle instance, memory.peak under
-host.memory, live turns never above K, a fair queue (bounded max wait and
-overtaking), and no real key in any instance; it writes a results table to
-`tests/e2e/results/a2wave-<date>.txt`. Under `tests/e2e/run.sh` it runs a
-reduced rung (N=20) unless `PELICAN_DENSITY=1`.
+or log; status/events show the usage; the daily budget refuses.
 
-## 12a. Instances as environments (card dx-env, ADR 0002 §1)
+## 11a. Instances as environments (card dx-env, ADR 0002 §1)
 
 An instance is an environment (rootfs, workspace, cgroup, namespaces,
 limits); processes inside it are first-class and named
@@ -1089,7 +952,7 @@ RSS on this host: see the t_dx_env.sh diag line.
 
 cgroup layout: the instance group `i-<id>` gets one leaf per process,
 started there with CLONE_INTO_CGROUP: `p-<name>` (services), `x-<seq>`
-(execs and action execs; v0.2 `exec-<seq>` leaves are still swept), `t-<session>-<seq>`
+(execs; v0.2 `exec-<seq>` leaves are still swept), `t-<session>-<seq>`
 (turns), `init` (the anchor). A v0.2 program stays in `i-<id>` itself. No
 controller is enabled in the instance's `subtree_control` (the flat layout:
 the instance's limits are hierarchical and cover every leaf; the governor,
@@ -1159,7 +1022,7 @@ with both is refused; any other key on a built-in table is refused).
   `home_template` (refused by config check). A generic adapter's turn is
   admitted under the claude memory prior.
 
-## 13. Store: journal durability
+## 12. Store: journal durability
 
 The journal (`<data dir>/journal/`, `src/store/journal.zig`) is append-only:
 checksummed frames in segments named by `MANIFEST`, group-committed (one
@@ -1228,80 +1091,16 @@ by up to 1,024; after a clean stop they continue without a gap. A seq is
 only handed out below the persisted floor: if the floor cannot be moved,
 the append or emit fails.
 
-**Data dir format and migrations (d5-migrate).** `<data dir>/FORMAT` holds
-`format = N` (and `written_by`); no FORMAT is format 0, a v0.1/v0.2 dir.
-`src/store/migrate.zig` keeps an ordered list of steps, each taking the dir
-from N-1 to N. `Modules.init` runs them once the data dir is verified and
-before `Store.open` (journal replay) or checkpoint recovery touches
-anything. Ownership: FORMAT is read first and a newer or unreadable one is
-refused before anything is created; then `migrate.run` takes the data dir's
-`store.lock` (the Store's own flock), re-reads FORMAT under it, runs the
-steps and hands the held lock to `Store.open` (`journal.Options.held_lock`):
-one owner from the first step on, so a second daemon on the same data dir
-refuses (StoreUnavailable, "locked by another process") before it touches
-anything, and `pelican migrate --prune` refuses while a daemon runs. An
-existing lock file is opened without O_CREAT (a full disk does not keep the
-daemon down). A step stages the new bytes in a fresh file
-(O_CREAT|O_EXCL|O_NOFOLLOW) + fsync, installs them without replacing
-anything + fsyncs the dir, and only then FORMAT is replaced (tmp + fsync +
-rename + fsync dir). The daemon never rewrites the operator's config file
-(step 3 is a no-op, kept so a dir at format 3 or 4 reads right). The sessions step walks the instance
-tree strictly by fds (openat O_NOFOLLOW|O_DIRECTORY per component from the
-instances dir fd); `instances/`, `instances/<n>/`, `sessions/` and the
-`agent.json` it reads must be daemon-owned (the file regular with one
-link), otherwise the instance is skipped and logged; `default.json` is
-installed with renameat2(RENAME_NOREPLACE) (EINVAL/EOPNOTSUPP/ENOSYS:
-linkat + unlinkat of the stage file, still no-replace), and only when its size is
-within the session reader's cap and `session.decode` accepts it (else
-`agent.json` stays authoritative). Any staging, install or dir-fsync error for one instance is logged, its
-stage file removed, the instance skipped (agent.json stays authoritative)
-and FORMAT held below the sessions step; the daemon still starts and the
-next start retries. Closing session `default` unlinks the legacy
-`agent.json` (any error but ENOENT aborts the close, `default.json` kept),
-fsyncs the dir, then unlinks `sessions/default.json` and fsyncs, so a crash
-or failure between the two cannot bring the session back. Steps decide from what is on disk, so they are
-idempotent and a crash at any point resumes: FORMAT still names the old
-version, the step runs again, finds swapped files done, keeps the first
-backup. A FORMAT above `migrate.current_version` (or unparseable) refuses
-the start with the reason (no downgrade). Backups an earlier alpha's start kept
-(`migrate-backup/`) are removed by the next start that migrates nothing,
-once it listens.
-Steps: 1 layout (checks only), 2 journal alpha.1 (no-op: the journal reseals
-an alpha.1 COMMIT itself, under its own lock and crash rules), 3 config keys (no-op; the
-deprecated keys are rewritten only by the explicit `pelican migrate --config
-[--dry-run]`: `migrate.migrateConfig` through the trusted `safefile` writer
-under the config flock, only if the result parses to the same `config.diff`,
-a copy of the original beside the file as `<file>.pelican-bak[.N]`, the
-diff and backup path printed, `safefile.writeExpect` re-reading the live
-file right before the rename so an operator's edit meanwhile aborts it, a
-failed dir fsync after the rename reported as an error and a non-zero exit;
-residual race: an editor that ignores the lock and saves between that
-re-read and the rename is overwritten; trailing comments move with a
-rewritten key or are appended to the kept destination line; owner, group and
-mode kept; the config parser warns that the old keys are deprecated and
-names the new one), 4 sessions (`sessions/default.json` from `agent.json`, gated by
-`migrate.sessions_layout_landed`, on since dx-env: the current format is
-4). Unit tests inject a crash after every step's stage and swap and check
-the rerun ends identical to a clean run. A deferral is not fatal (b3: the
-daemon starts on a full disk): ENOSPC at the FORMAT write, or any skipped
-instance in the sessions step, stop the run there, FORMAT names the last
-finished step, the next start goes on. `--prune` (and the daemon's own
-prune) refuse while FORMAT is behind the build's format, delete a
-`migrate-backup.pruning` tombstone a crash left only after fsyncing the data
-dir, and put the backups back if the fsync after the rename fails (a failed
-rename back or fsync after it is an error that does not claim the backups are
-kept; an unreadable entry is an error, not "absent"); so a
-step must leave the dir usable by this build when it has not run (all four
-do: each only adds or renames to a form the old one is still read beside).
-`tests/e2e/t_d5_migrate.sh`
-upgrades a data dir made by the real v0.1.0-alpha.1 binary.
+**One daemon per data dir.** `Store.open` holds an exclusive `flock` on
+`<data dir>/store.lock` for the daemon's lifetime: a second daemon pointed at
+the same data dir refuses to start (`StoreUnavailable`, "locked by another
+process") before it touches anything.
 
-
-## 14. Checkpoints, restore and fork (card d5-fork)
+## 13. Checkpoints, restore and fork (card d5-fork)
 
 A user checkpoint is a full copy of an instance's writable state, not the
 store's hibernate checkpoint (session blob + manifest generations, section
-13): `src/store/snapshot.zig` holds the copy and the manifest,
+12): `src/store/snapshot.zig` holds the copy and the manifest,
 `src/daemon/checkpoint.zig` the rules and the wiring (one backend entry,
 `snapshot`, serves `checkpoint` create/list/rm, `restore` and `fork`).
 

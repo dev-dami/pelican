@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # c4-top: `pelican top` and the metrics endpoint against a real daemon and
 # the local mock LLM (claude through the credential gateway).
 #
@@ -44,7 +46,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
       for _ in $(seq 50); do [[ -s $rl_cg/cgroup.procs ]] || break; sleep 0.1; done
       rmdir "$rl_cg" 2>/dev/null || echo "t_c4top: could not remove $rl_cg" >&2
     fi
-    if [[ $rl_created -eq 1 ]]; then pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2; userdel "$rl_user" 2>/dev/null; fi
+    if [[ $rl_created -eq 1 ]]; then kill_uid "$rl_user"; sleep 0.2; userdel "$rl_user" 2>/dev/null; fi
     rm -rf "$rl_work"
   }
   trap rl_cleanup EXIT
@@ -101,8 +103,8 @@ cleanup() {
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
-  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
-  if [[ $ou_created -eq 1 ]]; then pkill -KILL -u "$ou" 2>/dev/null; sleep 0.2; userdel "$ou" 2>/dev/null; fi
+  if [[ $sb_created -eq 1 ]]; then kill_uid "$sb"; sleep 0.2; userdel "$sb" 2>/dev/null; fi
+  if [[ $ou_created -eq 1 ]]; then kill_uid "$ou"; sleep 0.2; userdel "$ou" 2>/dev/null; fi
   [[ $og_created -eq 1 ]] && groupdel "$og" 2>/dev/null
 }
 trap cleanup EXIT
@@ -233,17 +235,6 @@ check "top --once after the turn: ia sorted first by last turn, tokens shown" ba
 cli="$(P metrics 2>&1)"
 check "pelican metrics prints the same counter" grep -qx 'pelican_turns_total{kind="claude",result="ok"} 1' <<<"$cli" || diag "${cli:0:600}"
 check "endpoint: unknown path 404, POST 405" bash -c 'test "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$1/nope")" = 404 && test "$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:$1/metrics")" = 405' _ "$MPORT"
-# r1: a scrape storm is served from the 1 s cache and rate limited (429),
-# and the daemon keeps answering socket requests meanwhile.
-storm_codes="$work/storm.codes"
-spids=()
-for _ in $(seq 8); do (for _ in $(seq 40); do curl -s -o /dev/null --max-time 10 -w "%{http_code}\n" -H "Authorization: Bearer $TOK" "http://127.0.0.1:$MPORT/metrics"; done >>"$storm_codes") & spids+=($!); done
-t0=$(date +%s%N); P status >/dev/null 2>&1; st_rc=$?; t1=$(date +%s%N)
-wait "${spids[@]}"   # not a bare wait: the daemon and the mock are children too
-n200=$(grep -c '^200$' "$storm_codes"); n429=$(grep -c '^429$' "$storm_codes"); n503=$(grep -c '^503$' "$storm_codes")
-diag "storm: 320 scrapes -> 200: $n200, 429: $n429, 503 (8 slots busy): $n503; pelican status during it: $(( (t1 - t0) / 1000000 )) ms"
-check "endpoint: storm answered (200, 429 or 503 only), some rate limited, status answered meanwhile" bash -c 'test $(( $1 + $2 + $4 )) -eq 320 && test "$2" -gt 0 && test "$3" -eq 0' _ "$n200" "$n429" "$st_rc" "$n503" || diag "$(sort "$storm_codes" | uniq -c)"
-
 # --- a non-owner sees only their own (root: socket_group member) ------------
 if [[ $is_root -eq 1 ]]; then
   ohome="$(mktemp -d "$work/ohome-XXXX")"; chown "$ou:" "$ohome"

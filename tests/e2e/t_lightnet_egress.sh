@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # a2-lightnet: light-rung (rootless daemon) network = "allow" is isolated
 # like full: own net namespace (loopback up by the daemon's helper), egress
 # only through the daemon's proxy on 127.0.0.1:3128 inside the instance.
@@ -154,14 +158,14 @@ EOF
   kill -KILL "$daemon_pid"; wait "$daemon_pid" 2>/dev/null; daemon_pid=""
   sleep 1
   grep -q EXTOK "$ws6/loop" 2>/dev/null && notok "d: proxy still answers with the daemon dead?" || ok "d: daemon killed: the instance's proxy is gone with it ($(cat "$ws6/loop" 2>/dev/null))"
-  pgrep -f -- "$mark-n6" >/dev/null && ok "d: n6 survives the daemon's kill -9" || notok "d: n6 died with the daemon"
+  mark_running "$mark-n6" && ok "d: n6 survives the daemon's kill -9" || notok "d: n6 died with the daemon"
   # A second deployment (other data dir, same uid) started in the dead
   # daemon's runtime leaf must not claim its tree: refused, n6 untouched.
   imp="$work/impostor"; mkdir -p "$imp/etc" "$imp/data" "$imp/run"; chmod 700 "$imp/run"
   cp "$PELICAN_CONFIG_DIR/pelican.toml" "$imp/etc/"
   iout="$(bash -c 'echo $$ >"$1/cgroup.procs" && PELICAN_CONFIG_DIR="$2/etc" PELICAN_DATA_DIR="$2/data" PELICAN_RUN_DIR="$2/run" exec timeout 15 "$3" daemon --foreground' _ "$D/dmn/pelican/runtime" "$imp" "$PELICAN" 2>&1 </dev/null)"; irc=$?
   if [[ $irc -ne 0 && $irc -ne 124 ]] && grep -q "not marked as this deployment's" <<<"$iout"; then ok "d: a second deployment in the same delegated tree is refused (rc $irc)"; else notok "d: second deployment not refused (rc $irc)"; diag "$iout"; fi
-  pgrep -f -- "$mark-n6" >/dev/null && ok "d: n6 untouched by the refused second deployment" || notok "d: the second deployment killed n6"
+  mark_running "$mark-n6" && ok "d: n6 untouched by the refused second deployment" || notok "d: the second deployment killed n6"
   start_daemon || { notok "d: daemon up after crash"; diag "$(tail -n 20 "$logf")"; }
   grep -q 'restart: n6: egress proxy restored' "$logf" && ok "d: re-adopt: daemon log says the proxy for n6 is restored" || { notok "d: re-adopt: no restore message"; diag "$(grep -i 'n6\|restart\|egress' "$logf" | tail -n 8)"; }
   got=0
@@ -207,9 +211,9 @@ rmtree() {
 cleanup() {
   [[ $D_ours -eq 1 ]] && rmtree "$D"
   [[ $hcg_ours -eq 1 ]] && rmtree "$hcg"
-  pkill -KILL -f "$mark" 2>/dev/null || true
+  kill_mark "$mark"
   if [[ $rl_created -eq 1 ]]; then
-    pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2
+    kill_uid "$rl_user"; sleep 0.2
     userdel "$rl_user" 2>/dev/null || echo "# t_lightnet: could not delete user $rl_user" >&2
   fi
   [[ -n "$work" ]] && rm -rf "$work"
@@ -229,8 +233,8 @@ echo 256M >"$D/memory.max" 2>/dev/null || true
 
 work="$(mktemp -d /tmp/pelican-lightnet-XXXX)"; chown "$rl_user:" "$work"; chmod 700 "$work"
 bin="$(mktemp -d /tmp/pelican-lightnet-bin-XXXX)"
-cp "$PELICAN" "$bin/pelican"; cp "${BASH_SOURCE[0]}" "$bin/t.sh"
-chmod 755 "$bin" "$bin/pelican" "$bin/t.sh"
+cp "$PELICAN" "$bin/pelican"; cp "${BASH_SOURCE[0]}" "$bin/t.sh"; cp "$E2E_SAFE" "$bin/safe.sh"
+chmod 755 "$bin" "$bin/pelican" "$bin/t.sh" "$bin/safe.sh"
 
 # --- host helpers, in their own test cgroup ----------------------------------
 mkdir "$hcg" && hcg_ours=1

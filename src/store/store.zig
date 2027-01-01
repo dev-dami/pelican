@@ -10,7 +10,7 @@
 //!   instances/.orphan-<id>-<ms>/  dir with no usable meta (kept for a human)
 //!   journal/{MANIFEST, seg-*.log}
 //!   store.lock    flock held by the open Store (one writer per data dir)
-//!   FORMAT, migrate-backup/   data dir format (migrate.zig; runs under store.lock)
+//!   FORMAT        data dir format (daemon/fsx.zig openDataDir)
 //!   images/
 //!
 //! Startup is lazy: the index is rebuilt by replaying the journal (one
@@ -184,7 +184,7 @@ pub const Store = struct {
         // The journal takes the lock before anything is read or changed.
         var j = try journal.Journal.open(gpa, io, data_dir, opts.journal);
         errdefer j.close();
-        var root = try Dir.cwd().openDir(io, data_dir, .{ .iterate = true });
+        var root = try journal.openDataRoot(io, data_dir, opts.journal);
         errdefer root.close(io);
         for ([_][]const u8{ "instances", "images" }) |sub| root.createDirPath(io, sub) catch |e| {
             if (e == error.NoSpaceLeft or e == error.DiskQuota)
@@ -356,7 +356,10 @@ pub const Store = struct {
             const id = k.*;
             // Known: nothing to read. A missing meta.json is rewritten lazily
             // by the next checkpoint/resume, keeping open() O(readdir).
-            if (self.reg.get(id)) |_| continue else |_| {}
+            if (self.reg.get(id)) |m| {
+                self.rebuildEmptyDirs(m);
+                continue;
+            } else |_| {}
             if (self.tombstones.contains(id)) {
                 // On failure the tombstone stays, so it is retried and never
                 // adopted.
@@ -371,6 +374,7 @@ pub const Store = struct {
             if (loaded) |m| {
                 if (std.mem.eql(u8, m.idSlice(), id)) {
                     try self.reg.register(m);
+                    self.rebuildEmptyDirs(&m);
                     const enc = try meta.encode(self.gpa, &m);
                     defer self.gpa.free(enc);
                     _ = try self.j.appendKind(.meta, enc);
@@ -417,6 +421,17 @@ pub const Store = struct {
             }
         }
         for (drop.items) |k| self.dropTombstone(k);
+    }
+
+    /// A birth (createBirth) does not sync its empty subdirs themselves: put
+    /// back any that a crash lost. Only for a never-started instance with no
+    /// checkpoints, so no interrupted restore can own a missing tree.
+    fn rebuildEmptyDirs(self: *Store, m: *const Metadata) void {
+        if (m.state != .created) return;
+        var d = self.openInst(m.idSlice()) catch return;
+        defer d.close(self.io);
+        if (d.statFile(self.io, "checkpoints", .{ .follow_symlinks = false })) |_| return else |_| {}
+        for (subdirs) |sd| d.createDir(self.io, sd, .default_dir) catch {};
     }
 
     /// fsync instances/; false (tombstones stay) on failure.
@@ -512,6 +527,18 @@ pub const Store = struct {
     /// `create`, with `files` written (mode 0600) inside the instance dir
     /// before its atomic rename: the instance never exists without them.
     pub fn createWith(self: *Store, m_in: Metadata, files: []const NewFile) !*Metadata {
+        return self.createStaged(m_in, files, .each);
+    }
+
+    /// `createWith` for a peck's birth, with fewer barriers: the empty subdirs
+    /// are not synced one by one (the fsync of the staged instance dir holds
+    /// their entries, and open() rebuilds a missing one). Every file with
+    /// contents, the staged dir and instances/ are still synced, in that order.
+    pub fn createBirth(self: *Store, m_in: Metadata, files: []const NewFile) !*Metadata {
+        return self.createStaged(m_in, files, .birth);
+    }
+
+    fn createStaged(self: *Store, m_in: Metadata, files: []const NewFile, how: enum { each, birth }) !*Metadata {
         const io = self.io;
         const id = m_in.idSlice();
         try instance.validateId(id);
@@ -535,7 +562,7 @@ pub const Store = struct {
             const durable = self.opts.durable_create;
             for (subdirs) |sd| {
                 try d.createDir(io, sd, .default_dir);
-                if (durable) {
+                if (durable and how == .each) {
                     var sdd = try d.openDir(io, sd, .{ .iterate = true, .follow_symlinks = false });
                     defer sdd.close(io);
                     try fsutil.fsyncDir(sdd);
@@ -554,7 +581,8 @@ pub const Store = struct {
                 const f = try d.createFile(io, nf.name, .{ .permissions = .fromMode(0o600) });
                 defer f.close(io);
                 try f.writeStreamingAll(io, nf.data);
-                if (durable) try f.sync(io);
+                // An empty marker has no contents: the dir fsync holds it.
+                if (durable and (how == .each or nf.data.len != 0)) try f.sync(io);
             }
             // The instance dir holds the subdir entries and meta.json.
             if (durable) try fsutil.fsyncDir(d);

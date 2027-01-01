@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # a2-agent: src/agents against the real CLIs (claude, codex) and a local mock LLM.
 #
 #   bash tests/e2e/t_a2_agent_live.sh        (root; PELICAN is not used: no daemon wiring yet)
@@ -29,7 +31,7 @@ cleanup() {
   cd /
   echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
   [[ -d $CG ]] && { echo 1 > $CG/cgroup.kill; sleep 0.5; rmdir $CG 2>/dev/null; }
-  if [[ $user_created = 1 ]]; then pkill -KILL -u "$user" 2>/dev/null; sleep 0.2; userdel "$user" 2>/dev/null; fi
+  if [[ $user_created = 1 ]]; then kill_uid "$user"; sleep 0.2; userdel "$user" 2>/dev/null; fi
   rm -rf "$T"
 }
 trap cleanup EXIT

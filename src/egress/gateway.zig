@@ -900,6 +900,8 @@ fn pctDecode(buf: []u8, s: []const u8) ?[]const u8 {
 pub fn wireForms(a: std.mem.Allocator, r: Route) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     if (r.key.len == 0) return out.items;
+    // The copies made so far, not the caller's key (items[0]).
+    errdefer for (out.items[@min(1, out.items.len)..]) |f| std.crypto.secureZero(u8, @constCast(f));
     try out.append(a, r.key);
     var w: std.Io.Writer.Allocating = .init(a);
     switch (r.style) {
@@ -1859,13 +1861,6 @@ pub fn loadCa(gpa: std.mem.Allocator, io: std.Io) !void {
     ca_loaded = true;
 }
 
-/// p6-store: the system CA bundle (loaded on first use) for another
-/// daemon-side TLS client: the S3 storage backend.
-pub fn caOptions(gpa: std.mem.Allocator, io: std.Io) !@FieldType(tls.Client.Options, "ca") {
-    try loadCa(gpa, io);
-    return .{ .bundle = .{ .gpa = ca_gpa.?, .io = io, .lock = &ca_lock, .bundle = &ca_bundle } };
-}
-
 /// Free the bundle (daemon exit).
 pub fn deinitCa() void {
     caLock();
@@ -2235,12 +2230,13 @@ pub const Gateway = struct {
         if (opts_in.openai) |r| try table.append(aa, builtinRoute(.openai, r));
         try table.appendSlice(aa, opts_in.providers);
         const keys = try aa.alloc([]const u8, table.items.len);
-        for (table.items, keys) |*p, *k| {
+        for (table.items, keys, 1..) |*p, *k, n| {
             try copyRoute(aa, p);
             k.* = p.route.key;
+            // wipeKeys covers this copy from here on, also on an error.
+            g.table = table.items[0..n];
         }
         // A built-in's upstream comes with its Route: allow_private stays.
-        g.table = table.items;
         g.keys = keys;
         const xs = try aa.alloc([]const u8, opts_in.extra_paths.len);
         for (opts_in.extra_paths, xs) |s, *d| d.* = try aa.dupe(u8, s);
@@ -2275,6 +2271,7 @@ pub const Gateway = struct {
     fn copyRoute(aa: std.mem.Allocator, p: *ProviderRoute) error{OutOfMemory}!void {
         p.name = try aa.dupe(u8, p.name);
         p.route.key = try aa.dupe(u8, p.route.key);
+        errdefer std.crypto.secureZero(u8, @constCast(p.route.key));
         p.route.upstream.host = try aa.dupe(u8, p.route.upstream.host);
         p.route.upstream.prefix = try aa.dupe(u8, p.route.upstream.prefix);
         switch (p.route.style) {
@@ -2382,6 +2379,13 @@ pub const Gateway = struct {
             .day = g.day,
             .day_tokens = g.day_used +| g.reserved,
         };
+    }
+
+    /// A client connection is being served now. Reads the slots' flags
+    /// only, never their threads.
+    pub fn busy(g: *const Gateway) bool {
+        for (g.slots) |*s| if (s.busy.load(.acquire) and !s.done.load(.acquire)) return true;
+        return false;
     }
 
     /// Measured tokens so far (input + output).

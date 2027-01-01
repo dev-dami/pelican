@@ -1,0 +1,110 @@
+//! Settings that are gone but used to choose isolation, network, limits or
+//! lifecycle. Ignoring one would run things less restricted than asked, so
+//! each is refused, with what to do instead. This is the one list, for config
+//! keys and request parameters; other unknown keys are warned about as before.
+
+const std = @import("std");
+const toml = @import("toml.zig");
+const protocol = @import("../protocol/root.zig");
+
+const Setting = struct {
+    /// A dotted key, or, with `table`, a table and everything under it.
+    path: []const u8,
+    table: bool = false,
+    /// String values that mean what pelican does anyway; still accepted.
+    same: []const []const u8 = &.{},
+    advice: []const u8,
+};
+
+const settings = [_]Setting{
+    .{ .path = "isolation.backend", .same = &.{"namespaces"}, .advice = "pelican isolates with namespaces only; remove the line only if that is enough here" },
+    .{ .path = "instance.profile", .same = &.{""}, .advice = "profiles were removed; delete the line and set its limits under [instance] and its network under [security] or [instance.network]" },
+    .{ .path = "profiles", .table = true, .advice = "profiles were removed; delete the table and set its limits under [instance] and its network under [security] or [instance.network]" },
+    .{ .path = "instance.lifecycle", .same = &.{ "", "persistent" }, .advice = "lifecycle policies were removed; delete the line (idle time is [hibernation] idle_timeout)" },
+    .{ .path = "lifecycle", .table = true, .advice = "lifecycle policies were removed; delete the table (idle time is [hibernation] idle_timeout)" },
+    .{ .path = "scheduler.policy", .same = &.{"fair-share"}, .advice = "fair-share is the only scheduling policy left; delete the line" },
+    .{ .path = "scheduler.reserved", .table = true, .advice = "reservations were removed, so no memory is guaranteed to anyone; delete the table" },
+};
+
+const Param = struct { method: protocol.Method, key: []const u8, advice: []const u8 };
+
+const request_params = [_]Param{
+    .{ .method = .spawn, .key = "profile", .advice = "profiles were removed; leave it out and pass memory_max, cpu_weight and network instead" },
+    .{ .method = .spawn, .key = "lifecycle", .advice = "lifecycle policies were removed; leave it out" },
+};
+
+pub const Found = struct { path: []const u8, line: u32, col: u32, advice: []const u8 };
+
+fn under(path: []const u8, table: []const u8) bool {
+    return path.len > table.len and path[table.len] == '.' and std.mem.startsWith(u8, path, table);
+}
+
+/// The first refused setting in `doc`, or null.
+pub fn inDoc(doc: toml.Doc) ?Found {
+    for (settings) |s| {
+        for (doc.entries) |e| {
+            if (!(std.mem.eql(u8, e.path, s.path) or (s.table and under(e.path, s.path)))) continue;
+            const same = e.value == .string and for (s.same) |v| {
+                if (std.mem.eql(u8, e.value.string, v)) break true;
+            } else false;
+            if (!same) return .{ .path = e.path, .line = e.line, .col = e.col, .advice = s.advice };
+        }
+        // A table header alone (no keys) still names a definition.
+        if (s.table) for (doc.tables) |t| {
+            if (under(t.path, s.path)) return .{ .path = t.path, .line = t.line, .col = 1, .advice = s.advice };
+        };
+    }
+    return null;
+}
+
+/// Why a request with `params` is refused, or null.
+pub fn inParams(arena: std.mem.Allocator, method: protocol.Method, params: ?std.json.Value) error{OutOfMemory}!?[]const u8 {
+    const p = params orelse return null;
+    if (p != .object) return null;
+    for (request_params) |r| {
+        if (r.method != method) continue;
+        const v = p.object.get(r.key) orelse continue;
+        if (v != .null) return try std.fmt.allocPrint(arena, "params.{s}: {s}", .{ r.key, r.advice });
+    }
+    return null;
+}
+
+test "removed settings are refused by name; today's values and other unknown keys are not" {
+    const config = @import("root.zig");
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const refused = [_][2][]const u8{
+        .{ "[isolation]\nbackend = \"extension:fc-vm\"\n", "isolation.backend" },
+        .{ "isolation.backend = \"vm\"\n", "isolation.backend" },
+        .{ "[instance]\nprofile = \"restricted\"\n", "instance.profile" },
+        .{ "instance.profile = \"restricted\"\n", "instance.profile" },
+        .{ "instance = { profile = \"restricted\" }\n", "instance.profile" },
+        .{ "[instance]\nlifecycle = \"manual\"\n", "instance.lifecycle" },
+        .{ "[profiles.restricted]\nnetwork = \"none\"\n", "profiles.restricted.network" },
+        .{ "profiles.restricted.pids_max = 64\n", "profiles.restricted.pids_max" },
+        .{ "[profiles.restricted]\n", "profiles.restricted" },
+        .{ "[lifecycle.manual]\nauto_resume = false\n", "lifecycle.manual.auto_resume" },
+        .{ "lifecycle.job.max_lifetime = \"1h\"\n", "lifecycle.job.max_lifetime" },
+        .{ "[scheduler]\npolicy = \"reserved\"\n", "scheduler.policy" },
+        .{ "[scheduler.reserved.ci]\nmemory = \"1GiB\"\n", "scheduler.reserved.ci.memory" },
+    };
+    for (refused) |c| {
+        var d: config.Diag = .{};
+        try std.testing.expectError(error.InvalidConfig, config.parseDiag(a, c[0], &d));
+        try std.testing.expect(std.mem.startsWith(u8, d.msg, c[1]));
+        try std.testing.expect(std.mem.indexOf(u8, d.msg, "delete") != null or std.mem.indexOf(u8, d.msg, "remove") != null);
+        try std.testing.expect(d.line > 0);
+    }
+    const accepted = [_][]const u8{
+        "[isolation]\nbackend = \"namespaces\"\n",
+        "[instance]\nprofile = \"\"\nlifecycle = \"persistent\"\n",
+        "[scheduler]\npolicy = \"fair-share\"\n",
+        // Removed, but they restricted nothing that still runs.
+        "[api]\nlisten = \"127.0.0.1:7070\"\n",
+        "[storage]\noffload_after = \"1h\"\n",
+        "[actions.a]\non = \"x\"\n",
+        "[instance]\nprofiles_typo = 1\n",
+    };
+    for (accepted) |text| _ = try config.parse(a, text);
+}

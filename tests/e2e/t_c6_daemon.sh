@@ -38,7 +38,10 @@ out="$("$PELICAN" status 2>&1)" && fail "status should fail with no daemon"
 root_pid="$(cat "$PELICAN_RUN_DIR/pelican.pid")"
 [[ -S "$PELICAN_RUN_DIR/pelican.sock" ]] || fail "no socket"
 mode="$(stat -c %a "$PELICAN_RUN_DIR/pelican.sock")"
-if getent group pelican >/dev/null; then want=660; else want=600; fi
+# security.socket_group is opt-in and this config leaves the key out, so the
+# socket is the owner's alone. A group named pelican on the host does not
+# change that: it only matters if this daemon's config names it.
+want=600
 [[ "$mode" == "$want" ]] || fail "socket mode $mode, want $want"
 
 st="$("$PELICAN" status)" || fail "status: $st"

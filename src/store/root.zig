@@ -4,7 +4,6 @@
 const std = @import("std");
 
 pub const journal = @import("journal.zig");
-pub const migrate = @import("migrate.zig");
 
 /// One journal record. `bytes` are opaque to the store for `.event`; the
 /// events module encodes them. Other kinds are store-internal lifecycle data.
@@ -164,13 +163,10 @@ pub const checkpoint = @import("checkpoint.zig");
 pub const quota = @import("quota.zig");
 /// User checkpoints (card d5-fork): full copies of an instance's writable state.
 pub const snapshot = @import("snapshot.zig");
-pub const archive = @import("archive.zig");
-pub const backend = @import("backend.zig");
 pub const store = @import("store.zig");
 pub const Store = store.Store;
 test {
     _ = @import("store_test.zig");
-    _ = @import("bench.zig");
 }
 
 test "path-only helpers: save/load checkpoint, evict, purge" {

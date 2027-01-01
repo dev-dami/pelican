@@ -21,7 +21,7 @@ const Modules = modules.Modules;
 pub const default_name = "default";
 /// Sessions per instance at most (each is one small file; `list` reads all).
 pub const max_sessions: usize = 32;
-/// Largest session file `read` takes (d5-migrate checks its output against it).
+/// Largest session file `read` takes.
 pub const max_bytes = 64 * 1024;
 
 /// What a turn needs from a session (dx-harness reads `agent` as the
@@ -138,12 +138,6 @@ fn readAt(m: *Modules, a: std.mem.Allocator, rel: [:0]const u8) ?[]u8 {
         n += rc;
     }
     return buf[0..n];
-}
-
-/// d5-migrate's check of a converted v0.2 agent.json: `read` takes it
-/// whole (not past the cap) and decodes it as session `default`.
-pub fn acceptsMigrated(a: std.mem.Allocator, bytes: []const u8) bool {
-    return bytes.len <= max_bytes and decode(a, default_name, bytes) != null;
 }
 
 /// Session `name` of instance `inst`; null = no such session. `default`
@@ -336,4 +330,65 @@ test "session file round trip and name check" {
     const sm = toSessionMeta("review", back);
     try std.testing.expectEqualStrings("codex", sm.agent);
     try std.testing.expectEqualStrings("abc-1", sm.harness_session.?);
+}
+
+/// `write` and `remove` use only data_fd.
+fn dataModules(tmp: *std.testing.TmpDir) !Modules {
+    var m: Modules = undefined;
+    const r = linux.openat(tmp.dir.handle, "data", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return error.TestUnexpectedResult;
+    m.data_fd = @intCast(r);
+    return m;
+}
+
+test "closing default: an agent.json that cannot be unlinked stops the close before default.json is touched" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "data/instances/x/sessions");
+    const blob = try encode(a, default_name, .{ .kind = "claude", .session = "keep-me" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/x/sessions/default.json", .data = blob });
+    // agent.json is a non-empty dir: unlinkat(.., 0) fails with EISDIR (not ENOENT).
+    try tmp.dir.createDirPath(io, "data/instances/x/agent.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/x/agent.json/inner", .data = "x" });
+    var m = try dataModules(&tmp);
+    defer _ = linux.close(m.data_fd);
+    try std.testing.expectError(error.IoFailed, remove(&m, "x", default_name));
+    _ = try tmp.dir.statFile(io, "data/instances/x/sessions/default.json", .{});
+    // Without a legacy agent.json: only default.json goes; closing again is "not there".
+    try tmp.dir.deleteTree(io, "data/instances/x/agent.json");
+    try std.testing.expect(try remove(&m, "x", default_name));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "data/instances/x/sessions/default.json", .{}));
+    try std.testing.expect(!(try remove(&m, "x", default_name)));
+}
+
+test "closing default: a retry after an instance-dir fsync failure fsyncs again and reports ok only then" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "data/instances/y/sessions");
+    const meta: turn.Meta = .{ .kind = "claude" };
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/y/agent.json", .data = try turn.metaJson(a, meta) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/y/sessions/default.json", .data = try encode(a, default_name, meta) });
+    var m = try dataModules(&tmp);
+    defer _ = linux.close(m.data_fd);
+    turn.test_dir_fsync_fail = 1;
+    defer turn.test_dir_fsync_fail = 0;
+    // agent.json unlinked, the instance-dir fsync fails: close is not ok.
+    try std.testing.expectError(error.IoFailed, remove(&m, "y", default_name));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "data/instances/y/agent.json", .{}));
+    // Retry: agent.json is already gone (ENOENT) yet the instance dir is fsynced again.
+    turn.test_dir_fsync_calls = 0;
+    try std.testing.expect(try remove(&m, "y", default_name));
+    try std.testing.expect(turn.test_dir_fsync_calls >= 2); // instance dir, then sessions dir
+    // A failing fsync with nothing left to unlink is still returned.
+    turn.test_dir_fsync_fail = 1;
+    try std.testing.expectError(error.IoFailed, remove(&m, "y", default_name));
+    try std.testing.expect(!(try remove(&m, "y", default_name)));
 }

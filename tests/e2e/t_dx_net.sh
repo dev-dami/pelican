@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Process hygiene: no kill by name on this shared host.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # dx-net (ADR 0002 §6): named networks, forward endpoints, project networks,
 # authenticated port forwarding, isolated unix sockets, deny mode.
 #
@@ -62,12 +64,12 @@ cleanup() {
   stop_daemon
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
   [[ $hcg_ours -eq 1 ]] && kill_cgroup_tree "$hcg"
-  pkill -KILL -f "$mark" 2>/dev/null || true
+  kill_mark "$mark" "$sb"
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
   for u in "$sb:$sb_created" "$ou:$ou_created"; do
-    if [[ ${u#*:} -eq 1 ]]; then pkill -KILL -u "${u%%:*}" 2>/dev/null || true; sleep 0.1; userdel "${u%%:*}" 2>/dev/null || echo "t_dx_net: could not delete user ${u%%:*}" >&2; fi
+    if [[ ${u#*:} -eq 1 ]]; then kill_uid "${u%%:*}"; sleep 0.1; userdel "${u%%:*}" 2>/dev/null || echo "t_dx_net: could not delete user ${u%%:*}" >&2; fi
   done
   [[ $og_created -eq 1 ]] && { groupdel "$og" 2>/dev/null || echo "t_dx_net: could not delete group $og" >&2; }
 }
@@ -140,9 +142,6 @@ ports = []
 outbound = "none"
 owners = [0]
 
-[profiles.minep]
-network = "mine"
-
 [network]
 max_relay_handshakes = 8
 EOF
@@ -183,11 +182,8 @@ P spawn n1 --image host --network noports -- /bin/sh -c "$idle" >/dev/null 2>&1 
 P spawn m1 --image host --network mine -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn m1 (network mine, owner root on its owners list)" || notok "spawn m1"
 P spawn z1 --image host --network default -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn z1 --network default (no [networks.default] table needed)" || notok "spawn --network default"
 P spawn a1 --image host --network db >/dev/null 2>&1 && ok "spawn a1 (network db, no program: anchor per exec)" || notok "spawn a1"
-# The profile's network is owner-restricted: checked on the network resolved.
-out="$(OP spawn q1 --image host --profile minep -- sleep 1 2>&1)"
-[[ $? -ne 0 && "$out" == *"owners"* ]] && ok "profile network with owners: another uid is refused" || notok "profile network owners: $out"
-out="$(OP spawn q2 --image host --profile minep --network default -- /bin/sh -c "$idle" 2>&1)" && ok "explicit --network default overrides the profile's network" || notok "q2: $out"
-[[ "$(cat "$PELICAN_DATA_DIR/instances/q2/network" 2>/dev/null)" == default ]] && ok "explicit default is recorded as 'default' (never falls back to the profile's)" || notok "q2 record: $(cat "$PELICAN_DATA_DIR/instances/q2/network" 2>&1)"
+out="$(OP spawn q2 --image host --network default -- /bin/sh -c "$idle" 2>&1)" && ok "another owner spawns with --network default" || notok "q2: $out"
+[[ "$(cat "$PELICAN_DATA_DIR/instances/q2/network" 2>/dev/null)" == default ]] && ok "explicit default is recorded as 'default'" || notok "q2 record: $(cat "$PELICAN_DATA_DIR/instances/q2/network" 2>&1)"
 out="$(OP spawn o1 --image host --network proj -- /usr/bin/env WHO=o1 python3 -c "$srv" 2>&1)" && ok "other owner spawns o1 on network proj" || { notok "spawn o1"; diag "$out"; }
 sleep 1
 

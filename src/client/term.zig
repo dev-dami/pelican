@@ -12,12 +12,14 @@ const Ctx = @import("../ctx.zig").Ctx;
 const protocol = @import("../protocol/root.zig");
 const root = @import("root.zig");
 const Client = root.Client;
+/// `pelican peck live` / `allow` (shares the helpers below).
+pub const live = @import("live.zig");
 
 const usage = "pelican term <name> [<proc>] [-- <command> [args...]]";
 /// Ctrl-]: detach.
 const detach_key: u8 = 0x1d;
 
-fn connect(ctx: *Ctx, a: std.mem.Allocator) !?Client {
+pub fn connect(ctx: *Ctx, a: std.mem.Allocator) !?Client {
     const socks = try root.socketCandidates(a, ctx.env);
     var denied: ?[]const u8 = null;
     var rej: Client.Rejection = .{};
@@ -42,15 +44,56 @@ fn connect(ctx: *Ctx, a: std.mem.Allocator) !?Client {
     return null;
 }
 
-fn winSize(fd: i32) ?struct { rows: u16, cols: u16 } {
+pub const Size = struct { rows: u16, cols: u16 };
+
+pub fn winSize(fd: i32) ?Size {
     var ws: std.posix.winsize = undefined;
     if (linux.errno(linux.ioctl(fd, linux.T.IOCGWINSZ, @intFromPtr(&ws))) != .SUCCESS or ws.row == 0 or ws.col == 0) return null;
     return .{ .rows = @min(ws.row, 1000), .cols = @min(ws.col, 1000) };
 }
 
-const Raw = struct {
+/// Modes a full-screen program may have turned on in the terminal: kitty
+/// keyboard, modifyOtherKeys, alternate screen, mouse, focus reports,
+/// bracketed paste, hidden cursor.
+const restore_modes = "\x1b[<u\x1b[>4;0m\x1b[?1047l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?25h";
+
+const fatal_signals = [_]linux.SIG{ .HUP, .INT, .QUIT, .TERM };
+
+/// What a fatal signal puts back (one raw terminal per process).
+var on_fatal: struct { saved: linux.termios = undefined, out: i32 = -1 } = .{};
+
+/// Runs on whatever thread got the signal, however stuck the others are.
+fn fatalSignal(sig: linux.SIG) callconv(.c) void {
+    _ = linux.tcsetattr(0, .NOW, &on_fatal.saved);
+    if (on_fatal.out >= 0) _ = linux.write(on_fatal.out, restore_modes, restore_modes.len);
+    // SA_RESETHAND: this ends the process as the signal would have.
+    _ = linux.tkill(linux.gettid(), sig);
+}
+
+/// A second, non-blocking opening of a terminal or pipe (the shared one is
+/// left as the shell has it); -1 = not one of those, or not openable.
+fn reopenNonblock(fd: i32) i32 {
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) != .SUCCESS) return -1;
+    const kind = st.mode & linux.S.IFMT;
+    if (kind != linux.S.IFCHR and kind != linux.S.IFIFO) return -1;
+    var b: [32]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&b, "/proc/self/fd/{d}", .{fd}) catch return -1;
+    const r = linux.open(path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true }, 0);
+    return if (linux.errno(r) == .SUCCESS) @intCast(r) else -1;
+}
+
+pub fn writable(fd: i32) bool {
+    var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
+    return linux.errno(linux.poll(&pfd, 1, 0)) == .SUCCESS and pfd[0].revents & linux.POLL.OUT != 0;
+}
+
+pub const Raw = struct {
     saved: linux.termios,
-    fn enter() ?Raw {
+    /// Stdout when it is a terminal (for `restore_modes`), else -1.
+    out: i32 = -1,
+    caught: [fatal_signals.len]bool = @splat(false),
+    pub fn enter() ?Raw {
         var t: linux.termios = undefined;
         if (linux.errno(linux.tcgetattr(0, &t)) != .SUCCESS) return null;
         const saved = t;
@@ -73,40 +116,147 @@ const Raw = struct {
         t.cflag.CSIZE = .CS8;
         t.cc[@intFromEnum(linux.V.MIN)] = 1;
         t.cc[@intFromEnum(linux.V.TIME)] = 0;
-        if (linux.errno(linux.tcsetattr(0, .NOW, &t)) != .SUCCESS) return null;
-        return .{ .saved = saved };
+        var r: Raw = .{ .saved = saved };
+        var probe: linux.termios = undefined;
+        if (linux.errno(linux.tcgetattr(1, &probe)) == .SUCCESS) r.out = reopenNonblock(1);
+        // Caught before raw mode starts: no signal finds it unguarded.
+        on_fatal = .{ .saved = saved, .out = r.out };
+        const act: linux.Sigaction = .{ .handler = .{ .handler = fatalSignal }, .mask = linux.sigemptyset(), .flags = linux.SA.RESETHAND };
+        for (fatal_signals, &r.caught) |sig, *caught| {
+            var old: linux.Sigaction = undefined;
+            if (linux.errno(linux.sigaction(sig, null, &old)) != .SUCCESS or old.handler.handler != linux.SIG.DFL) continue;
+            caught.* = linux.errno(linux.sigaction(sig, &act, null)) == .SUCCESS;
+        }
+        if (linux.errno(linux.tcsetattr(0, .NOW, &t)) != .SUCCESS) {
+            r.leave();
+            return null;
+        }
+        return r;
     }
-    fn leave(r: *const Raw) void {
+    pub fn leave(r: *const Raw) void {
         _ = linux.tcsetattr(0, .NOW, &r.saved);
+        const dfl: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+        for (fatal_signals, r.caught) |sig, caught| {
+            if (caught) _ = linux.sigaction(sig, &dfl, null);
+        }
+        on_fatal.out = -1;
+        if (r.out >= 0) {
+            _ = linux.write(r.out, restore_modes, restore_modes.len);
+            _ = linux.close(r.out);
+        }
     }
 };
 
-const Input = struct {
+/// Finds a typed Ctrl-] in terminal input read in pieces: the byte, or the
+/// CSI form a terminal sends once the program asked for it (kitty keyboard,
+/// modifyOtherKeys). Inside a bracketed paste it is only data.
+pub const Detach = struct {
+    pasting: bool = false,
+    /// The escape sequence being read.
+    seq: [16]u8 = undefined,
+    n: usize = 0,
+
+    /// Where the key starts in `data` (what is before it is input), or null.
+    pub fn find(d: *Detach, data: []const u8) ?usize {
+        for (data, 0..) |c, i| {
+            if (c == 0x1b) {
+                d.seq[0] = c;
+                d.n = 1;
+                continue;
+            }
+            if (c == detach_key and !d.pasting) return i;
+            if (d.n == 0) continue;
+            if (d.n == d.seq.len or (d.n == 1 and c != '[')) {
+                d.n = 0;
+                continue;
+            }
+            d.seq[d.n] = c;
+            d.n += 1;
+            if (d.n == 2 or c < 0x40 or c > 0x7e) continue;
+            const len = d.n;
+            const body = d.seq[2..len];
+            d.n = 0;
+            if (std.mem.eql(u8, body, "200~")) {
+                d.pasting = true;
+            } else if (std.mem.eql(u8, body, "201~")) {
+                d.pasting = false;
+            } else if (!d.pasting and isDetachSequence(body)) return (i + 1) -| len;
+        }
+        return null;
+    }
+
+    /// "27;5;93~", or "93;<1+modifiers>u" with Ctrl alone (lock keys aside).
+    fn isDetachSequence(body: []const u8) bool {
+        if (std.mem.eql(u8, body, "27;5;93~")) return true;
+        if (!std.mem.startsWith(u8, body, "93;") or body[body.len - 1] != 'u') return false;
+        var mods = body[3 .. body.len - 1];
+        if (std.mem.endsWith(u8, mods, ":1")) mods = mods[0 .. mods.len - 2];
+        const m = std.fmt.parseInt(u16, mods, 10) catch return false;
+        return m >= 1 and (m - 1) & ~@as(u16, 64 | 128) == 4;
+    }
+};
+
+/// The record under process name `proc` now (`proc.list`); 0 = none.
+pub fn procSerial(a: std.mem.Allocator, c: *Client, inst: []const u8, proc: []const u8) u64 {
+    var o = protocol.Obj.init(a);
+    o.str(a, "instance", inst) catch return 0;
+    const r = c.call(a, .proc_list, o.value()) catch return 0;
+    const rows = protocol.getField(r.result orelse return 0, "procs") orelse return 0;
+    if (rows != .array) return 0;
+    for (rows.array.items) |row| {
+        if (std.mem.eql(u8, protocol.getStr(row, "name") orelse continue, proc)) return protocol.getU64(row, "serial") orelse 0;
+    }
+    return 0;
+}
+
+pub const Input = struct {
     c: *Client,
     gpa: std.mem.Allocator,
     inst: []const u8,
     proc: []const u8,
+    /// The record attached to (0 = none known): input and resizes name it,
+    /// so they never reach another process that took the name.
+    serial: u64 = 0,
     /// The attach connection: shut down to detach.
     attach_fd: i32,
     tty: bool,
     detached: std.atomic.Value(bool) = .init(false),
+    /// The local end going away (EOF, HUP, a lost daemon) only detaches:
+    /// the process gets no end of input and runs on (`pelican peck live`).
+    detach_only: bool = false,
+    /// The daemon connection was lost.
+    lost: std.atomic.Value(bool) = .init(false),
+    /// The window size already sent.
+    sent_size: ?Size = null,
+    /// Set by the owner to end the thread before joining it.
+    stop: std.atomic.Value(bool) = .init(false),
+    in_fd: i32 = 0,
+    /// Bytes read before a detach that the daemon would not take. Read only
+    /// once `detached` is.
+    unsent: usize = 0,
 
-    fn send(in: *Input, a: std.mem.Allocator, data: []const u8, eof: bool) bool {
-        var o = protocol.Obj.init(a);
-        o.str(a, "instance", in.inst) catch return false;
-        o.str(a, "proc", in.proc) catch return false;
-        const enc = std.base64.standard.Encoder;
-        const buf = a.alloc(u8, enc.calcSize(data.len)) catch return false;
-        o.str(a, "data", enc.encode(buf, data)) catch return false;
-        if (eof) o.boolean(a, "eof", true) catch return false;
-        const r = in.c.call(a, .proc_input, o.value()) catch return false;
-        return r.@"error" == null;
+    fn detach(in: *Input) void {
+        in.detached.store(true, .release);
+        _ = linux.shutdown(in.attach_fd, linux.SHUT.RDWR);
     }
 
-    fn resize(in: *Input, a: std.mem.Allocator, rows: u16, cols: u16) void {
+    fn params(in: *const Input, a: std.mem.Allocator) !protocol.Obj {
         var o = protocol.Obj.init(a);
-        o.str(a, "instance", in.inst) catch return;
-        o.str(a, "proc", in.proc) catch return;
+        try o.str(a, "instance", in.inst);
+        try o.str(a, "proc", in.proc);
+        if (in.serial != 0) try o.int(a, "serial", in.serial);
+        return o;
+    }
+
+    fn sendEof(in: *Input, a: std.mem.Allocator) void {
+        var o = in.params(a) catch return;
+        o.str(a, "data", "") catch return;
+        o.boolean(a, "eof", true) catch return;
+        _ = in.c.call(a, .proc_input, o.value()) catch {};
+    }
+
+    pub fn resize(in: *Input, a: std.mem.Allocator, rows: u16, cols: u16) void {
+        var o = in.params(a) catch return;
         o.int(a, "rows", rows) catch return;
         o.int(a, "cols", cols) catch return;
         _ = in.c.call(a, .proc_resize, o.value()) catch {};
@@ -119,64 +269,178 @@ const Input = struct {
         return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
     }
 
-    fn run(in: *Input) void {
-        var last = if (in.tty) winSize(0) else null;
-        var buf: [4096]u8 = undefined;
+    /// One `proc.input`: how many bytes of `data` the daemon took.
+    /// error.Refused: it said no (the process has ended).
+    fn sendSome(in: *Input, a: std.mem.Allocator, data: []const u8) !usize {
+        var o = try in.params(a);
+        const enc = std.base64.standard.Encoder;
+        const part = data[0..@min(data.len, send_max)];
+        try o.str(a, "data", enc.encode(try a.alloc(u8, enc.calcSize(part.len)), part));
+        const r = try in.c.call(a, .proc_input, o.value());
+        if (r.@"error" != null) return error.Refused;
+        const written = protocol.getU64(r.result orelse return part.len, "written") orelse return part.len;
+        return @intCast(@min(written, part.len));
+    }
+
+    /// Before a detach: what was typed goes to the daemon, which holds what
+    /// the process has not read yet. Stops when no more is taken.
+    fn flush(in: *Input, data: []const u8) void {
+        var off: usize = 0;
+        while (off < data.len) {
+            var ar = std.heap.ArenaAllocator.init(in.gpa);
+            defer ar.deinit();
+            const n = in.sendSome(ar.allocator(), data[off..]) catch break;
+            if (n == 0) break;
+            off += n;
+        }
+        in.unsent = data.len - off;
+    }
+
+    /// The input thread. Typed input is always read, however far behind the
+    /// process is, so Ctrl-] is always seen.
+    pub fn run(in: *Input) void {
+        var last = in.sent_size;
+        var pending: std.ArrayList(u8) = .empty;
+        defer pending.deinit(in.gpa);
+        var off: usize = 0;
+        var key: Detach = .{};
+        var refused = false;
+        // Local input ended (`pelican term` passes that on).
+        var ended = false;
         // The input connection carries nothing while nobody types: ping it
         // well inside the daemon's idle_connection_ms, or the daemon closes
         // it and the session ends mid-run.
         var last_call = nowMs();
-        while (true) {
+        while (!in.stop.load(.acquire)) {
             var ar = std.heap.ArenaAllocator.init(in.gpa);
             defer ar.deinit();
             const a = ar.allocator();
-            if (in.tty) if (winSize(0)) |ws| if (last == null or ws.rows != last.?.rows or ws.cols != last.?.cols) {
+            if (in.tty) if (winSize(in.in_fd)) |ws| if (last == null or ws.rows != last.?.rows or ws.cols != last.?.cols) {
                 last = ws;
                 in.resize(a, ws.rows, ws.cols);
             };
-            var pfd = [1]linux.pollfd{.{ .fd = 0, .events = linux.POLL.IN, .revents = 0 }};
-            const pr = linux.poll(&pfd, 1, 250);
-            if (linux.errno(pr) != .SUCCESS or pr == 0) {
-                if (nowMs() - last_call >= keepalive_ms) {
-                    _ = in.c.call(a, .ping, protocol.Obj.init(a).value()) catch {};
-                    last_call = nowMs();
+            var wait: i32 = 250;
+            if (off < pending.items.len) {
+                if (in.sendSome(a, pending.items[off..])) |n| {
+                    off += n;
+                    wait = if (n > 0) 0 else 20;
+                } else |e| switch (e) {
+                    // The attach stream reports how it ended.
+                    error.Refused => {
+                        refused = true;
+                        off = pending.items.len;
+                    },
+                    else => return in.loseDaemon(),
                 }
-                continue;
+                last_call = nowMs();
+                if (off == pending.items.len) {
+                    pending.clearRetainingCapacity();
+                    off = 0;
+                    wait = 250;
+                } else if (off >= send_max) {
+                    pending.replaceRangeAssumeCapacity(0, off, &.{});
+                    off = 0;
+                }
+            } else if (ended) {
+                return in.sendEof(a);
+            } else if (nowMs() - last_call >= keepalive_ms) {
+                _ = in.c.call(a, .ping, protocol.Obj.init(a).value()) catch return in.loseDaemon();
+                last_call = nowMs();
             }
-            last_call = nowMs();
-            const n = linux.read(0, &buf, buf.len);
-            if (linux.errno(n) == .INTR) continue;
-            if (linux.errno(n) != .SUCCESS or n == 0) {
-                // Local end of input: the terminal gets its EOF, then this
-                // side only waits for the process.
-                _ = in.send(a, "", true);
-                return;
+            // Piped input waits for room; typed input never does.
+            const room = !ended and (in.tty or pending.items.len - off < send_max);
+            var pfd = [1]linux.pollfd{.{ .fd = if (room) in.in_fd else -1, .events = linux.POLL.IN, .revents = 0 }};
+            const pr = linux.poll(&pfd, 1, wait);
+            if (linux.errno(pr) != .SUCCESS or pr == 0) continue;
+            var buf: [16 * 1024]u8 = undefined;
+            var n: usize = 0;
+            if (pfd[0].revents & linux.POLL.IN != 0) {
+                n = linux.read(in.in_fd, &buf, buf.len);
+                if (linux.errno(n) == .INTR or linux.errno(n) == .AGAIN) continue;
+                if (linux.errno(n) != .SUCCESS) n = 0;
             }
-            const data = buf[0..n];
-            if (in.tty) if (std.mem.indexOfScalar(u8, data, detach_key)) |k| {
-                if (k > 0) _ = in.send(a, data[0..k], false);
-                in.detached.store(true, .release);
-                _ = linux.shutdown(in.attach_fd, linux.SHUT.RDWR);
-                return;
-            };
-            if (!in.send(a, data, false)) return;
+            if (n == 0) {
+                if (!in.detach_only) {
+                    ended = true;
+                    continue;
+                }
+                in.flush(pending.items[off..]);
+                return in.detach();
+            }
+            const typed = if (in.tty) key.find(buf[0..n]) else null;
+            if (!refused) pending.appendSlice(in.gpa, buf[0 .. typed orelse n]) catch return in.loseDaemon();
+            if (typed != null) {
+                in.flush(pending.items[off..]);
+                return in.detach();
+            }
         }
     }
+
+    fn loseDaemon(in: *Input) void {
+        // `stop` means the owner shut this connection down on purpose.
+        if (in.stop.load(.acquire)) return;
+        in.lost.store(true, .release);
+        in.detach();
+    }
 };
+
+/// Most input bytes in one request.
+const send_max = 16 * 1024;
 
 /// Below every idle_connection_ms a deployment would plausibly set (default 60 s).
 const keepalive_ms: i64 = 15_000;
 
-fn onChunk(_: ?*anyopaque, m: protocol.Message) void {
+/// This terminal's output. Writing never blocks past a detach, so a stuck
+/// terminal or pipe cannot hold the client.
+pub const Output = struct {
+    fd: i32,
+    owned: bool,
+    /// Set on detach: what is left to write is dropped.
+    stop: *const std.atomic.Value(bool),
+    /// The program is on the alternate screen, so the screen from before it
+    /// (and the cursor there) can be brought back.
+    alt: bool = false,
+
+    pub fn open(fd: i32, stop: *const std.atomic.Value(bool)) Output {
+        const own = reopenNonblock(fd);
+        return .{ .fd = if (own >= 0) own else fd, .owned = own >= 0, .stop = stop };
+    }
+
+    pub fn close(o: *const Output) void {
+        if (o.owned) _ = linux.close(o.fd);
+    }
+
+    pub fn write(o: *const Output, data: []const u8) void {
+        var off: usize = 0;
+        while (off < data.len and !o.stop.load(.acquire)) {
+            var pfd = [1]linux.pollfd{.{ .fd = o.fd, .events = linux.POLL.OUT, .revents = 0 }};
+            const pr = linux.poll(&pfd, 1, 100);
+            if (linux.errno(pr) != .SUCCESS or pr == 0) continue;
+            const r = linux.write(o.fd, data[off..].ptr, @min(data.len - off, 4096));
+            switch (linux.errno(r)) {
+                .SUCCESS => off += r,
+                .INTR, .AGAIN => continue,
+                else => return,
+            }
+        }
+    }
+};
+
+/// Whether the terminal is on the alternate screen after `data`.
+fn onAlternate(was: bool, data: []const u8) bool {
+    const on = std.mem.lastIndexOf(u8, data, "\x1b[?1049h");
+    const off = std.mem.lastIndexOf(u8, data, "\x1b[?1049l");
+    if (on) |i| return off == null or i > off.?;
+    return was and off == null;
+}
+
+/// `proc.attach` chunks go to the `*Output` in `ctx`.
+pub fn onChunk(ctx: ?*anyopaque, m: protocol.Message) void {
+    const o: *Output = @ptrCast(@alignCast(ctx.?));
     switch (m) {
         .chunk => |c| {
-            var off: usize = 0;
-            while (off < c.data.len) {
-                const r = linux.write(1, c.data[off..].ptr, c.data.len - off);
-                if (linux.errno(r) == .INTR) continue;
-                if (linux.errno(r) != .SUCCESS) return;
-                off += r;
-            }
+            o.alt = onAlternate(o.alt, c.data);
+            o.write(c.data);
         },
         else => {},
     }
@@ -215,6 +479,8 @@ pub fn cmdTerm(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var cb = (try connect(ctx, a)) orelse return 1;
     defer cb.close();
     var proc: []const u8 = if (pos.items.len == 2) pos.items[1] else "";
+    var serial: u64 = 0;
+    if (proc.len != 0) serial = procSerial(a, &ca, inst, proc);
     if (proc.len == 0) {
         // A new terminal process.
         const ws = winSize(0) orelse winSize(1);
@@ -238,27 +504,37 @@ pub fn cmdTerm(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
             try ctx.err.print("pelican term: {s} ({s})\n", .{ e.message, e.code });
             return 1;
         }
+        serial = protocol.getU64(r.result orelse .null, "serial") orelse 0;
     }
     try ctx.out.flush();
     if (tty) try ctx.err.print("[pelican term: {s}/{s}; Ctrl-] detaches]\r\n", .{ inst, proc });
-    const raw = if (tty) Raw.enter() else null;
+    var raw = if (tty) Raw.enter() else null;
     defer if (raw) |*r| r.leave();
-    var in: Input = .{ .c = &cb, .gpa = ctx.gpa, .inst = inst, .proc = proc, .attach_fd = ca.fd, .tty = tty };
+    var in: Input = .{ .c = &cb, .gpa = ctx.gpa, .inst = inst, .proc = proc, .serial = serial, .attach_fd = ca.fd, .tty = tty, .sent_size = winSize(0) };
+    var out = Output.open(1, &in.detached);
+    defer out.close();
     const th = try std.Thread.spawn(.{}, Input.run, .{&in});
-    th.detach();
+    // `in` and `cb` live on this frame: the thread is gone before they are.
+    defer {
+        in.stop.store(true, .release);
+        _ = linux.shutdown(cb.fd, linux.SHUT.RDWR);
+        th.join();
+    }
     var o = protocol.Obj.init(a);
     try o.str(a, "instance", inst);
     try o.str(a, "proc", proc);
-    const r = ca.callStream(a, .proc_attach, o.value(), null, onChunk) catch |e| {
-        if (raw) |*rr| rr.leave();
-        if (in.detached.load(.acquire)) {
-            try ctx.err.print("\r\n[pelican term: detached; reattach with: pelican term {s} {s}]\n", .{ inst, proc });
+    if (serial != 0) try o.int(a, "serial", serial);
+    const res_ = ca.callStream(a, .proc_attach, o.value(), &out, onChunk);
+    if (raw) |*rr| rr.leave();
+    raw = null;
+    const r = res_ catch |e| {
+        if (in.detached.load(.acquire) and !in.lost.load(.acquire)) {
+            if (writable(2)) try ctx.err.print("\r\n[pelican term: detached; reattach with: pelican term {s} {s}]\n", .{ inst, proc });
             return 0;
         }
         try ctx.err.print("\r\npelican term: {s}\n", .{@errorName(e)});
         return 1;
     };
-    if (raw) |*rr| rr.leave();
     if (r.@"error") |e| {
         try ctx.err.print("pelican term: {s} ({s})\n", .{ e.message, e.code });
         return 1;
@@ -266,4 +542,38 @@ pub fn cmdTerm(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const res = r.result orelse return 0;
     const code = protocol.getU64(res, "exit_code") orelse 0;
     return @intCast(@min(code, 255));
+}
+
+test "pecks term: the alternate screen is tracked, so a detach can leave it" {
+    try std.testing.expect(onAlternate(false, "a\x1b[?1049hb"));
+    try std.testing.expect(onAlternate(true, "plain"));
+    try std.testing.expect(!onAlternate(true, "x\x1b[?1049l"));
+    try std.testing.expect(!onAlternate(false, "\x1b[?1049h\x1b[?1049l"));
+    try std.testing.expect(onAlternate(false, "\x1b[?1049l\x1b[?1049h"));
+    try std.testing.expect(!onAlternate(false, "plain"));
+}
+
+test "pecks term: Ctrl-] is a key when typed and data when pasted, across reads" {
+    var d: Detach = .{};
+    try std.testing.expectEqual(@as(?usize, 2), d.find("ab\x1d"));
+    // A paste whose markers are split between reads.
+    for ([_][]const u8{ "\x1b[2", "00~x\x1d", "\x1b[93;5u\x1b[20", "1~y" }) |part| try std.testing.expectEqual(@as(?usize, null), d.find(part));
+    try std.testing.expectEqual(@as(?usize, 1), d.find("z\x1d"));
+    // The encoded forms; lock keys do not matter, Shift and Alt do.
+    for ([_][]const u8{ "\x1b[93;5u", "\x1b[93;69u", "\x1b[93;197u", "\x1b[93;5:1u", "\x1b[27;5;93~" }) |key| {
+        var k: Detach = .{};
+        try std.testing.expectEqual(@as(?usize, 0), k.find(key));
+    }
+    for ([_][]const u8{ "\x1b[93;6u", "\x1b[93;7u", "\x1b[93u", "\x1b[93;5:3u", "\x1b[A", "]" }) |other| {
+        var k: Detach = .{};
+        try std.testing.expectEqual(@as(?usize, null), k.find(other));
+    }
+    // Split in the middle: nothing of this read is input.
+    var s: Detach = .{};
+    try std.testing.expectEqual(@as(?usize, null), s.find("\x1b[93"));
+    try std.testing.expectEqual(@as(?usize, 0), s.find(";5u"));
+}
+
+test {
+    _ = live;
 }
