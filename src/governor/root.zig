@@ -274,12 +274,11 @@ pub const Instance = struct {
     /// oldest first when the pool is short (jf2-mem).
     live_since_ms: ?i64 = null,
     psi: Pressure = .{},
-    /// The park ladder reclaimed, prefetched or woke this instance within
-    /// its grace window (daemon park.zig: activity_grace_ms). Global memory
-    /// PSI then reflects park's own swap traffic (memory.reclaim stalls the
-    /// writer; the read-back stalls on swap-in), not demand: a PSI-only
-    /// pressure round never evicts it. Real overcommit (used above the high
-    /// watermark, guarantees above the pool) still does.
+    /// The park ladder woke this instance within its grace window (daemon
+    /// park.zig: activity_grace_ms). Global memory PSI then reflects its
+    /// read-back (swap-in stalls), not demand: a PSI-only pressure round
+    /// never evicts it. Real overcommit (used above the high watermark,
+    /// guarantees above the pool) still does.
     park_grace: bool = false,
     /// dx-profiles `hibernate = false`: never a victim (idle, slot,
     /// pressure, budget, preemption, shrink). It still counts against the

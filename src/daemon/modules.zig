@@ -1472,7 +1472,7 @@ pub const Modules = struct {
         // the turn twice.
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
-        const r = self.emitCore(ar.allocator(), topic, "pelican", o.value(), null);
+        const r = self.journal(ar.allocator(), "event", topic, "pelican", o.value());
         if (r.err != null or r.seq == 0) {
             self.say("restart: agent instance {s}: the failed-turn event could not be journaled; kept for the next start", .{id});
             return;
@@ -2069,7 +2069,7 @@ pub const Modules = struct {
         return .{
             .id = p.name,
             .kind = .spawn,
-            .memory_min = @min(p.memory_min orelse self.cfg.instance.memory_min, p.mem),
+            .memory_min = @min(self.cfg.instance.memory_min, p.mem),
             .memory_default = p.mem,
             .memory_max = p.mem,
             .cpu_weight = p.cpu_weight,
@@ -2459,7 +2459,7 @@ pub const Modules = struct {
             pa.deinit();
             self.gpa.destroy(pa);
         }
-        const stdin: isolation.Stdio = if (stdin_fd >= 0) .{ .fd = stdin_fd } else .devnull;
+        const stdin: isolation.Stdio = .devnull;
         // Without a cgroup the pid record is the only way a later daemon
         // can stop this workload after a crash: it is committed (or the
         // launch refused) before the program is released.
@@ -3207,7 +3207,7 @@ pub const Modules = struct {
 
     /// A turn's `<inst>.agent.result`, journaled
     /// when the server sends it; its seq clears the turn marker once durable.
-    fn journalEventVt(p: *anyopaque, topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32) u64 {
+    fn journalEventVt(p: *anyopaque, topic: []const u8, source: []const u8, payload: ?std.json.Value, _: ?u32) u64 {
         const self = me(p);
         self.holdEvents();
         defer self.releaseEvents();
@@ -6180,29 +6180,6 @@ test "a second daemon on the same data dir is refused by the store lock" {
     try std.testing.expectError(error.StoreUnavailable, Modules.init(gpa, std.testing.io, paths, .rootless, null, .{ .probe_rung = false, .use_cgroup = false }));
 }
 
-test "a bad action rule fails a reload and keeps the old config" {
-    const gpa = std.testing.allocator;
-    var ar = std.heap.ArenaAllocator.init(gpa);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const root = try tmpRoot(a);
-    defer std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
-    const paths = try testPaths(a, root);
-    const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(std.testing.io, paths.config_dir);
-    const cfg_path = try std.fs.path.join(a, &.{ paths.config_dir, config.file_name });
-    const good = "[actions.ok]\non = \"a.done\"\ninstance = \"x\"\ncommand = [\"/bin/true\"]\n";
-    const bad = "[actions.bad]\non = \"a.done\"\ninstance = \"x\"\ncommand = [\"/bin/echo\", \"${payload}\"]\n";
-    try cwd.writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = good });
-    const m = try Modules.init(gpa, std.testing.io, paths, .rootless, null, .{ .probe_rung = false, .use_cgroup = false });
-    defer m.deinit();
-    try cwd.writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = bad });
-    const r = m.backend().reload(a);
-    try std.testing.expect(r == .fail);
-    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "old config kept") != null);
-    try std.testing.expectEqualStrings("ok", m.cfg.actions[0].name);
-}
-
 test "jf-judge: a reload that changes security.socket_group says it needs a restart" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
@@ -6373,23 +6350,11 @@ pub fn dropTestModules(m: *Modules) void {
     std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
 }
 
-test "event ACL: <id>.* of an existing instance is refused; actions need the publisher to own the target" {
+test "event ACL: <id>.* of an existing instance is refused; daemon events go to its owner" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const toml =
-        \\[actions.mine]
-        \\on = "go"
-        \\instance = "mine"
-        \\command = ["/bin/true"]
-        \\
-        \\[actions.sys]
-        \\on = "go"
-        \\instance = "sys"
-        \\command = ["/bin/true"]
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
     defer dropTestModules(m);
     const b = m.backend();
     const user: be.Caller = .{ .uid = 4242, .gid = 4242 };
@@ -6399,22 +6364,14 @@ test "event ACL: <id>.* of an existing instance is refused; actions need the pub
         const r = b.emit(a, c, "mine.started", "uid:x", null);
         try std.testing.expectEqualStrings(protocol.code.permission_denied, r.fail.code);
     }
-    // A non-admin publisher may fire only the action on its own instance
-    // (`sys` would be a fresh, daemon-owned spawn: refused, never created).
-    // `mine` exists but runs nothing, so its action does not run either:
-    // `actions` counts only actions that started.
-    const r = b.emit(a, user, "go", "uid:4242", null);
-    try std.testing.expectEqual(@as(u32, 0), r.ok.actions);
-    try std.testing.expect(if (m.st.get("sys")) |_| false else |_| true);
-    // ...and says so to its owner: pelican.action.failed target_not_running.
+    try std.testing.expect(b.emit(a, user, "go", "uid:4242", null) == .ok);
+    _ = b.drain(a);
     // Daemon events about `mine` are for its owner (and admins) only.
     m.publish("mine.completed", "pelican", null, "mine");
     const evs = b.drain(a);
-    try std.testing.expectEqual(@as(usize, 2), evs.len);
-    try std.testing.expectEqualStrings("pelican.action.failed", evs[0].topic);
+    try std.testing.expectEqual(@as(usize, 1), evs.len);
+    try std.testing.expectEqualStrings("mine.completed", evs[0].topic);
     try std.testing.expectEqual(@as(?u32, 4242), evs[0].owner);
-    try std.testing.expectEqualStrings("mine.completed", evs[1].topic);
-    try std.testing.expectEqual(@as(?u32, 4242), evs[1].owner);
     m.publish("pelican.daemon.note", "pelican", null, "");
     try std.testing.expectEqual(@as(?u32, null), b.drain(a)[0].owner);
 }
@@ -7450,137 +7407,26 @@ test "jf: no-cgroup activity is judged over windows of clock ticks, not one 10 m
     try std.testing.expect(busy(prev, 900_000, 0, proc_window_ms));
 }
 
-test "jf-judge: an action on an existing instance that is not running publishes action.failed target_not_running" {
+test "events: a hold that cannot grow is not silent" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const toml =
-        \\[actions.go]
-        \\on = "go"
-        \\instance = "ws"
-        \\command = ["/bin/true"]
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
     defer dropTestModules(m);
-    const b = m.backend();
-    const s = b.spawn(a, .{ .name = "ws" }); // programless: exists, never runs
-    try std.testing.expect(s == .ok and !s.ok.has_program);
-    _ = b.drain(a);
-    const r = b.emit(a, .{ .uid = 0, .gid = 0 }, "go", "uid:0", null);
-    try std.testing.expect(r == .ok and r.ok.actions == 0);
-    var saw = false;
-    for (b.drain(a)) |e| {
-        if (!std.mem.eql(u8, e.topic, "pelican.action.failed")) continue;
-        const o = e.payload.?.object;
-        try std.testing.expectEqualStrings("target_not_running", o.get("reason").?.string);
-        try std.testing.expectEqualStrings("ws", o.get("instance").?.string);
-        try std.testing.expect(o.get("state").?.string.len > 0);
-        saw = true;
-    }
-    try std.testing.expect(saw);
-}
-
-test "jf: pelican.action.failed is queued behind the daemon event that fired it; a hold that cannot grow is not silent" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const toml =
-        \\[actions.go]
-        \\on = "pelican.daemon.go"
-        \\instance = "ws"
-        \\command = ["/bin/true"]
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
-    defer dropTestModules(m);
-    const b = m.backend();
-    try std.testing.expect(b.spawn(a, .{ .name = "ws" }) == .ok); // exists, never runs
-    _ = b.drain(a);
     const logbuf = try a.alloc(u8, 16 << 10);
     var log: std.Io.Writer = .fixed(logbuf);
     m.log = &log;
-    // Published inside a held operation and outside one: same order.
-    for ([_]bool{ true, false }) |held| {
-        if (held) m.holdEvents();
-        m.publish("pelican.daemon.go", "pelican", null, "");
-        if (held) m.releaseEvents();
-        const evs = b.drain(a);
-        try std.testing.expectEqual(@as(usize, 2), evs.len);
-        try std.testing.expectEqualStrings("pelican.daemon.go", evs[0].topic);
-        try std.testing.expectEqualStrings("pelican.action.failed", evs[1].topic);
-    }
-    // Queueing fails at top level: dispatched at once, and said.
     m.fail_hold = true;
+    defer m.fail_hold = false;
+    // Nothing in flight: delivered at once.
     m.publish("pelican.daemon.note", "pelican", null, "");
-    try std.testing.expectEqual(@as(usize, 1), countTopic(b.drain(a), "pelican.daemon.note"));
-    try std.testing.expect(std.mem.indexOf(u8, log.buffered(), "dispatched at once") != null);
-    // ...and inside a plan, where dispatch would re-enter: dropped loudly.
+    try std.testing.expectEqual(@as(usize, 1), countTopic(m.backend().drain(a), "pelican.daemon.note"));
+    // Inside an operation it must not be dispatched: dropped, and said.
     m.holdEvents();
     m.publish("pelican.daemon.note", "pelican", null, "");
     m.releaseEvents();
-    m.fail_hold = false;
-    try std.testing.expectEqual(@as(usize, 0), countTopic(b.drain(a), "pelican.daemon.note"));
-    try std.testing.expect(std.mem.indexOf(u8, log.buffered(), "OUT OF MEMORY") != null);
-}
-
-test "jf-judge: hibernate_after hibernates an action-spawned instance after <id>.completed" {
-    if (linux.geteuid() != 0) return error.SkipZigTest;
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const toml =
-        \\[actions.go]
-        \\on = "go"
-        \\instance = "ha"
-        \\command = ["/bin/true"]
-        \\hibernate_after = true
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
-    defer dropTestModules(m);
-    m.sandbox = .{ .uid = 65534, .gid = 65534 }; // light as root drops to a sandbox uid
-    const b = m.backend();
-    const r = b.emit(a, .{ .uid = 0, .gid = 0 }, "go", "uid:0", null);
-    try std.testing.expect(r == .ok);
-    if (r.ok.actions == 0) return error.SkipZigTest; // no light launch on this host
-    var done = false;
-    for (0..200) |_| {
-        m.reap(a);
-        if (!m.procs.contains("ha")) {
-            done = true;
-            break;
-        }
-        std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
-    }
-    try std.testing.expect(done);
-    var saw = false;
-    for (b.drain(a)) |e| saw = saw or std.mem.eql(u8, e.topic, "ha.completed");
-    try std.testing.expect(saw);
-    try std.testing.expectEqualStrings("evicted", @tagName((try m.st.get("ha")).state));
-    try std.testing.expect(!m.hib_after.contains("ha"));
-}
-
-test "i2: payload that cannot be opened fails the action visibly" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const toml =
-        \\[actions.go]
-        \\on = "go"
-        \\instance = "pay"
-        \\command = ["/bin/cat"]
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    m.fail_payload = true;
-    const r = m.backend().emit(a, .{ .uid = 0, .gid = 0 }, "go", "uid:0", .{ .string = "hello" });
-    try std.testing.expect(r == .ok);
-    try std.testing.expect(std.meta.isError(m.st.get("pay"))); // nothing spawned on /dev/null
-    var saw = false;
-    for (m.backend().drain(a)) |e| saw = saw or std.mem.eql(u8, e.topic, "pelican.action.failed");
-    try std.testing.expect(saw);
+    try std.testing.expectEqual(@as(usize, 0), countTopic(m.backend().drain(a), "pelican.daemon.note"));
+    try std.testing.expect(std.mem.indexOf(u8, log.buffered(), "DROPPED") != null);
 }
 
 test "i2: emits into another owner's instance namespace look like any emit but stay the publisher's; taken names answer alike" {
@@ -7594,7 +7440,7 @@ test "i2: emits into another owner's instance namespace look like any emit but s
     const bob: be.Caller = .{ .uid = 4343, .gid = 4343 };
     try std.testing.expect(b.spawn(a, .{ .name = "alpha", .caller = alice }) == .ok);
     const other = b.emit(a, bob, "alpha.ready", "uid:4343", null);
-    try std.testing.expect(other == .ok and other.ok.scoped and other.ok.actions == 0);
+    try std.testing.expect(other == .ok and other.ok.scoped);
     const free = b.emit(a, bob, "nobody.ready", "uid:4343", null);
     try std.testing.expect(free == .ok and !free.ok.scoped);
     // Both journaled alike (each durable now or once the group commit lands).
@@ -7688,60 +7534,25 @@ fn countTopic(evs: []const be.Event, topic: []const u8) usize {
     return n;
 }
 
-test "jf: a rejection is dispatched after apply, not while the request is pending; action chains are bounded" {
+test "jf: a rejection is dispatched after apply and keeps its owner" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    // A fallback spawned on every rejection: it plans again, and the
-    // rejected request (never fits) is still pending if the rejection is
-    // dispatched from inside apply -> unbounded recursion before the fix.
-    const toml =
-        \\[actions.fallback]
-        \\on = "pelican.instance.rejected"
-        \\instance = "fb"
-        \\command = ["/bin/true"]
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false, .rung = .limits_only, .allow_host_exec = true });
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false, .rung = .limits_only, .allow_host_exec = true });
     defer dropTestModules(m);
     const b = m.backend();
-    const logbuf = try a.alloc(u8, 64 << 10);
-    var log: std.Io.Writer = .fixed(logbuf);
-    m.log = &log;
-    const fired = "action fallback: pelican.instance.rejected -> instance fb";
-    try m.pending.append(m.gpa, .{ .name = try (try m.instAlloc("big")).dupe(u8, "big"), .mem = 1 << 50, .cpu_weight = 100, .arrived_ms = 0 });
-    _ = b.spawn(a, .{ .name = "req", .argv = &.{"/bin/true"}, .caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() } });
-    try std.testing.expectEqual(@as(usize, 0), m.pending.items.len);
-    try std.testing.expectEqual(@as(usize, 1), countTopic(b.drain(a), "pelican.instance.rejected"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log.buffered(), fired));
-    try std.testing.expect(m.held_events.items.len == 0 and m.hold_depth == 0 and !m.flushing);
-
-    // An event at the chain bound is still delivered but fires no action.
-    try m.held_events.append(m.gpa, .{ .topic = "pelican.instance.rejected", .source = "pelican", .payload = null, .owner = null, .chain = max_action_chain });
-    m.flushEvents();
-    try std.testing.expectEqual(@as(usize, 1), countTopic(b.drain(a), "pelican.instance.rejected"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log.buffered(), fired));
-    try std.testing.expect(std.mem.indexOf(u8, log.buffered(), "no further actions fire") != null);
-    try std.testing.expectEqual(@as(u32, 0), m.chain);
-    // One hop below the bound still fires.
-    try m.held_events.append(m.gpa, .{ .topic = "pelican.instance.rejected", .source = "pelican", .payload = null, .owner = null, .chain = max_action_chain - 1 });
-    m.flushEvents();
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log.buffered(), fired));
-    _ = b.drain(a);
-
-    // A rejected request of a non-admin: its owner, read before the record
-    // is forgotten, still gets the event, and actions act with its rights
-    // (refused on "fb", which it does not own), never the daemon's.
-    const ia = try m.instAlloc("big2");
-    const key = try ia.dupe(u8, "big2");
+    // A non-admin's queued request that never fits: its owner, read before
+    // the record is forgotten, still gets the event.
+    const ia = try m.instAlloc("big");
+    const key = try ia.dupe(u8, "big");
     try m.owners.put(m.gpa, key, 4242);
     try m.pending.append(m.gpa, .{ .name = key, .mem = 1 << 50, .cpu_weight = 100, .arrived_ms = 0 });
-    _ = b.spawn(a, .{ .name = "req2", .argv = &.{"/bin/true"}, .caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() } });
+    _ = b.spawn(a, .{ .name = "req", .argv = &.{"/bin/true"}, .caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() } });
+    try std.testing.expectEqual(@as(usize, 0), m.pending.items.len);
     const evs = b.drain(a);
-    for (evs) |e| if (std.mem.eql(u8, e.topic, "pelican.instance.rejected")) try std.testing.expectEqual(@as(?u32, 4242), e.owner);
     try std.testing.expectEqual(@as(usize, 1), countTopic(evs, "pelican.instance.rejected"));
-    try std.testing.expect(std.mem.indexOf(u8, log.buffered(), "refused: publisher uid 4242") != null);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log.buffered(), fired));
+    for (evs) |e| if (std.mem.eql(u8, e.topic, "pelican.instance.rejected")) try std.testing.expectEqual(@as(?u32, 4242), e.owner);
+    try std.testing.expect(m.held_events.items.len == 0 and m.hold_depth == 0 and !m.flushing);
 }
 
 test "i2: activity comes from the workload: CPU over 1% of a CPU or IO counts, a sleeping one does not" {
