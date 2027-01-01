@@ -3129,7 +3129,7 @@ pub const Modules = struct {
             .ok => |r| r,
         };
         const out = a.alloc(be.ProcRow, rows.len) catch return be.fail([]const be.ProcRow, protocol.code.internal, "out of memory");
-        for (rows, out) |r, *o| o.* = .{ .name = r.name, .kind = r.kind, .state = r.state, .pid = r.pid, .started_ms = r.started_ms, .exit_code = r.exit_code, .signal = r.signal, .attached = r.attached, .restarts = r.restarts, .output_bytes = r.output_bytes, .adopted = r.adopted, .tty = r.tty };
+        for (rows, out) |r, *o| o.* = .{ .name = r.name, .kind = r.kind, .state = r.state, .pid = r.pid, .started_ms = r.started_ms, .exit_code = r.exit_code, .signal = r.signal, .attached = r.attached, .restarts = r.restarts, .output_bytes = r.output_bytes, .adopted = r.adopted, .tty = r.tty, .serial = r.serial };
         return .{ .ok = out };
     }
 

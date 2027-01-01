@@ -42,6 +42,11 @@ const Fake = struct {
     max_queued: u32 = 100,
     /// p6-fix: execs the backend was told ended.
     execs_ended: std.atomic.Value(u32) = .init(0),
+    /// pecks e6: one named process; each start is a new record under its name.
+    proc_serial: u64 = 0,
+    typed: [64]u8 = undefined,
+    typed_len: usize = 0,
+    resizes: u32 = 0,
 
     const vt: be.Backend.VTable = .{
         .list = list,
@@ -58,12 +63,42 @@ const Fake = struct {
         .owner = owner,
         .drain = drain,
         .turn = turn,
+        .proc_start = procStart,
+        .proc_read = procRead,
+        .proc_input = procInput,
+        .proc_resize = procResize,
         .turn_slots = turnSlots,
         .turn_check = turnCheck,
         .fast_tick = fastTick,
         .exec_stop = execStop,
         .exec_ended = execEnded,
     };
+
+    fn procStart(p: *anyopaque, _: std.mem.Allocator, _: be.Caller, _: []const u8, spec: be.ProcStart) be.Outcome([]const u8) {
+        const f: *Fake = @ptrCast(@alignCast(p));
+        f.proc_serial += 1;
+        return .{ .ok = spec.name };
+    }
+
+    fn procRead(p: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, since: u64, _: usize, serial: u64) be.Outcome(be.ProcChunk) {
+        const f: *Fake = @ptrCast(@alignCast(p));
+        if (serial != 0 and serial != f.proc_serial) return be.fail(be.ProcChunk, protocol.code.not_found, "no process 'claude'");
+        return .{ .ok = .{ .data = "", .next = since, .from = since, .serial = f.proc_serial } };
+    }
+
+    fn procInput(p: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, data: []const u8, _: bool) be.Outcome(usize) {
+        const f: *Fake = @ptrCast(@alignCast(p));
+        const n = @min(data.len, f.typed.len - f.typed_len);
+        @memcpy(f.typed[f.typed_len..][0..n], data[0..n]);
+        f.typed_len += n;
+        return .{ .ok = data.len };
+    }
+
+    fn procResize(p: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: u16, _: u16) be.Outcome(void) {
+        const f: *Fake = @ptrCast(@alignCast(p));
+        f.resizes += 1;
+        return .{ .ok = {} };
+    }
     fn execEnded(p: *anyopaque, _: []const u8) void {
         _ = me(p).execs_ended.fetchAdd(1, .acq_rel);
     }
@@ -1634,4 +1669,56 @@ test "p6-fix: the backend is told when an exec ends (the storage re-check), what
         _ = linux.nanosleep(&ts, null);
     }
     try testing.expectEqual(@as(u32, 2), hs.fake.execs_ended.load(.acquire));
+}
+
+test "pecks e6: a client of an ended process cannot reach the one that took its name" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    const a = c.arena.allocator();
+    var sp = c.obj();
+    try sp.str(a, "name", "peck-a");
+    try testing.expect((try c.call(.spawn, sp.value())).@"error" == null);
+
+    var start = c.obj();
+    try start.str(a, "instance", "peck-a");
+    try start.str(a, "name", "claude");
+    var argv: std.json.Array = .init(a);
+    try argv.append(.{ .string = "x" });
+    try start.put(a, "argv", .{ .array = argv });
+    const first = try c.call(.proc_start, start.value());
+    const old = protocol.getU64(first.result, "serial") orelse 1;
+    // It ended and another took the name.
+    const second = try c.call(.proc_start, start.value());
+    const new = protocol.getU64(second.result, "serial") orelse 2;
+
+    const Live = struct {
+        fn params(conn: *Conn, serial: ?u64) !protocol.Obj {
+            const x = conn.arena.allocator();
+            var o = conn.obj();
+            try o.str(x, "instance", "peck-a");
+            try o.str(x, "proc", "claude");
+            if (serial) |s| try o.int(x, "serial", s);
+            try o.str(x, "data", "cm0gLXJmCg=="); // "rm -rf\n"
+            try o.int(x, "rows", 10);
+            try o.int(x, "cols", 10);
+            return o;
+        }
+    };
+    for ([_]?u64{ old, null }) |serial| {
+        const o = try Live.params(&c, serial);
+        try testing.expect((try c.call(.proc_input, o.value())).@"error" != null);
+        try testing.expect((try c.call(.proc_resize, o.value())).@"error" != null);
+        try testing.expect((try c.call(.proc_attach, o.value())).@"error" != null);
+    }
+    try testing.expectEqual(@as(usize, 0), hs.fake.typed_len);
+    try testing.expectEqual(@as(u32, 0), hs.fake.resizes);
+
+    try testing.expectEqual(@as(u64, 2), new);
+    const o = try Live.params(&c, new);
+    try testing.expect((try c.call(.proc_input, o.value())).@"error" == null);
+    try testing.expect((try c.call(.proc_resize, o.value())).@"error" == null);
+    try testing.expectEqual(@as(usize, 7), hs.fake.typed_len);
+    try testing.expectEqual(@as(u32, 1), hs.fake.resizes);
 }

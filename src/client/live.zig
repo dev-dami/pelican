@@ -120,18 +120,30 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         try ctx.err.print("pelican peck live: Claude is already running in this peck; reconnecting without sending the prompt.\n", .{});
     try ctx.out.flush();
     try ctx.err.flush();
+    // The record this terminal talks to: on a reconnect the list names it.
+    var serial = protocol.getU64(started.result orelse .null, "serial") orelse 0;
+    if (serial == 0) serial = term.procSerial(a, &ca, inst, proc_name);
+    if (serial == 0) {
+        try ctx.err.print("pelican peck live: Claude ended before this terminal could attach; run it again\n", .{});
+        return 1;
+    }
 
     var raw = if (tty) term.Raw.enter() else null;
     defer if (raw) |*r| r.leave();
     // A reconnect may come from a terminal of another size, and the input
     // thread only reports later changes.
-    var in: term.Input = .{ .c = &cb, .gpa = ctx.gpa, .inst = inst, .proc = proc_name, .attach_fd = ca.fd, .tty = tty, .detach_only = true };
+    var in: term.Input = .{ .c = &cb, .gpa = ctx.gpa, .inst = inst, .proc = proc_name, .serial = serial, .attach_fd = ca.fd, .tty = tty, .detach_only = true };
     {
         var ar = std.heap.ArenaAllocator.init(ctx.gpa);
         defer ar.deinit();
         in.resize(ar.allocator(), size.rows, size.cols);
         in.sent_size = size;
     }
+    var out = term.Output.open(1, &in.detached);
+    defer out.close();
+    // Claude asks for bracketed paste once, at its start, which a long
+    // session's replay may no longer hold; without it a pasted Ctrl-] detaches.
+    if (raw) |*r| if (r.out >= 0) out.write("\x1b[?2004h");
     const th = try std.Thread.spawn(.{}, term.Input.run, .{&in});
     // `in` and `cb` live on this frame: the thread is gone before they are.
     defer {
@@ -143,13 +155,17 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var o = protocol.Obj.init(a);
     try o.str(a, "instance", inst);
     try o.str(a, "proc", proc_name);
+    try o.int(a, "serial", serial);
     try o.int(a, "since", 0);
-    const res = ca.callStream(a, .proc_attach, o.value(), null, term.onChunk);
+    const res = ca.callStream(a, .proc_attach, o.value(), &out, term.onChunk);
     if (raw) |*r| r.leave();
     raw = null;
     const r = res catch |e| {
         if (in.detached.load(.acquire) and !in.lost.load(.acquire)) {
+            // A stuck stderr must not keep a detached client around.
+            if (!term.writable(2)) return 0;
             try ctx.err.print("\r\nDetached from Claude.\n", .{});
+            if (in.unsent > 0) try ctx.err.print("The last {d} bytes you typed were not sent: Claude is not reading.\n", .{in.unsent});
             return 0;
         }
         try ctx.err.print("\r\npelican peck live: lost the daemon ({s}); Claude keeps running\n", .{@errorName(e)});
