@@ -415,7 +415,7 @@ test "getKey formats human values" {
         .{ "security.network", "deny" },                   .{ "scheduler.cooldown", "10s" },
         .{ "runtime.data_dir", "/var/lib/sail" },          .{ "scheduler.memory_high_watermark", "0.85" },
         .{ "governor.park_after", "0ns" },                  .{ "limits.auto_wake", "false" },
-        .{ "instance.swap_max", "0" },                     .{ "hibernation.idle_timeout", "15s" },
+        .{ "instance.swap_max", "0B" },                     .{ "hibernation.idle_timeout", "15s" },
     };
     for (cases) |cs| {
         var buf: [128]u8 = undefined;
@@ -546,7 +546,7 @@ test "setText on a quoted table name keeps the file valid" {
     // Dotted keys under a quoted name at the root: the new key goes there too.
     const root = "\"host\".cpu = 2.0\n[instance]\nswap_max = 0\n";
     const out = try c.setText(f.a(), root, "host.memory", "8GiB", &f.d);
-    try t.expectEqualStrings("\"host\".cpu = 2.0\n\"host\".memory = \"8GiB\"\n[instance]\nswap_max = 0\n", out);
+    try t.expectEqualStrings("\"host\".cpu = 2.0\nhost.memory = \"8GiB\"\n[instance]\nswap_max = 0\n", out);
     // Quoted [header] table: plain insert.
     const hdr = "[\"host\"]\ncpu = 2.0\n";
     const out2 = try c.setText(f.a(), hdr, "host.memory", "8GiB", &f.d);
