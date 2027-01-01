@@ -414,30 +414,10 @@ const send_max = 16 * 1024;
 const held_max = 256 * 1024;
 
 /// Whether the daemon answers `code` before it takes any of the bytes, so the
-/// same bytes may be sent again. Any other code stops sending: the bytes may
-/// already be with the process, and sending again would type the line twice.
-///
-/// What `proc.input` answers, and how far it has got when it does
-/// (`src/daemon/server.zig:2158` is the branch):
-/// - `invalid_state`: before any byte, so safe to send again.
-///   - a failed wake: `modules.zig:3207` -> `interactive.zig:245`.
-///   - the process exited, or its stdin is gone: `proc.zig:838,840`. Sending
-///     again keeps failing, harmlessly, until the attach ends.
-/// - `not_found`: no such process (`proc.zig:916`), or a stale serial read
-///   (`server.zig:1499`). Final.
-/// - `bad_params`, `permission_denied`, `unsupported`: refused before any byte
-///   (`server.zig:1606`, its own checks at `server.zig:1495,2162,2164,2167`,
-///   the owner's at `server.zig:817`, the feature's at `server.zig:2159`), but
-///   asking again would fail alike.
-/// - `handshake_required`, `shutting_down`: the same (`server.zig:1526,1530`).
-/// - `internal`: BEFORE any byte from a decode out of memory (`server.zig:2166`,
-///   answered at `server.zig:1543`), but AFTER the bytes were taken from
-///   building the `written` reply (`server.zig:2173`, same answer). Ambiguous,
-///   so final.
-///
-/// `busy` is not listed: `proc.input` cannot answer it. The only place that
-/// sends it while input is arriving answers id 0 and closes the connection
-/// (`server.zig:1291`), which reaches the client as a lost daemon, not a code.
+/// same bytes may be sent again. `invalid_state` is a failed wake, or a process
+/// that exited (then it keeps failing until the attach ends). `internal` can
+/// come after the bytes were taken, so sending again could type the line twice.
+/// Every other code would be answered alike the second time.
 fn beforeAnyByte(code: []const u8) bool {
     return std.mem.eql(u8, code, protocol.code.invalid_state);
 }
