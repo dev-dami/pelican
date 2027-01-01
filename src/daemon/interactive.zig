@@ -962,8 +962,8 @@ test "pecks interactive: finalize counts once; revoke, stop and teardown all fin
     const l = try f.newLive();
     const e = try f.addEntry(l);
     const u: Snapshot = .{ .requests = 2, .input_tokens = 30, .output_tokens = 7, .day = day, .day_tokens = 37 };
-    l.record(m, u);
-    l.record(m, u);
+    _ = l.record(m, u);
+    _ = l.record(m, u);
     var got = session_mod.read(m, a, name, "default").?;
     try testing.expectEqual(@as(u64, 3), got.usage_requests);
     try testing.expectEqual(@as(u64, 130), got.usage_input_tokens);
@@ -1102,4 +1102,53 @@ test "pecks interactive: argv and environment" {
     }
     try testing.expectEqual(@as(usize, 1), home);
     try testing.expectEqual(@as(usize, 1), proxy);
+}
+
+test "pecks interactive: the live marker goes when Claude ends, and stays when the daemon stops" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const name = Fixture.name;
+    try testing.expect(turn_mod.setMarker(m, name, live_marker, true));
+    const stopped = try f.newLive();
+    defer stopped.destroy(m.gpa);
+    m.stopping = true;
+    stopped.finalize(m);
+    try testing.expect(turn_mod.hasMarker(m, name, live_marker));
+    m.stopping = false;
+    const ended = try f.newLive();
+    defer ended.destroy(m.gpa);
+    ended.finalize(m);
+    try testing.expect(!turn_mod.hasMarker(m, name, live_marker));
+}
+
+test "pecks interactive: a Claude that cannot start again is tried once" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    // No credentials here, so the start is refused.
+    try testing.expect(turn_mod.setMarker(m, Fixture.name, live_marker, true));
+    restartLive(m);
+    try testing.expect(!turn_mod.hasMarker(m, Fixture.name, live_marker));
+    try testing.expect(!isLive(m, Fixture.name));
+}
+
+test "pecks interactive: a reservation that settled to zero is saved, and only a save moves on" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const name = Fixture.name;
+    const l = try f.newLive();
+    defer l.destroy(m.gpa);
+    const day = l.inst_day;
+    try testing.expect(l.record(m, .{ .day = day, .day_tokens = 300 }));
+    try testing.expectEqual(@as(u64, 800), session_mod.instDayTokens(m, a, name, day));
+    try testing.expect(l.record(m, .{ .day = day, .day_tokens = 0 }));
+    try testing.expectEqual(@as(u64, 500), session_mod.instDayTokens(m, a, name, day));
+    // A directory where the count goes: the write fails and is reported.
+    const path = "instances/" ++ name ++ "/usage.json";
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.unlinkat(m.data_fd, path, 0)));
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mkdirat(m.data_fd, path, 0o700)));
+    try testing.expect(!l.record(m, .{ .day = day, .day_tokens = 10 }));
 }

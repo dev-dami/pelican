@@ -3622,16 +3622,12 @@ pub const Modules = struct {
             return be.fail(H, protocol.code.unsupported, no_containment_msg);
         }
         // The server owns the fds; isolation keeps only its policy ref.
-        var h: be.ExecHandle = .{
-            .pidfd = dupFd(child.pidfd),
-            .stdout_fd = if (child.stdout) |fd| dupFd(fd) else -1,
-            .stderr_fd = if (child.stderr) |fd| dupFd(fd) else -1,
-            .warning = describeReduced(a, child.reduced),
-            .cg_fd = cg_fd,
-        };
+        var owned = child;
+        var h = takeExec(a, &owned);
+        h.cg_fd = cg_fd;
         cg_keep = true;
         self.oomWatch(name, &h, oom_base);
-        iso_backend.destroy(child);
+        iso_backend.destroy(owned);
         meta.last_active_ms = loop_mod.wallMs();
         return .{ .ok = h };
     }
@@ -6122,6 +6118,22 @@ fn setFsizeAll(cg_fd: i32, limit: u64) void {
     cgroup.eachProcTree(cg_fd, Each{ .lim = fsizeValues(limit) }, Each.each);
 }
 
+/// The handle of a child just launched. Its descriptors move to the handle
+/// (already close-on-exec). Not duplicated: with none left a dup fails after
+/// a successful launch, and the child is then never collected.
+pub fn takeExec(a: std.mem.Allocator, child: *isolation.Child) be.ExecHandle {
+    const h: be.ExecHandle = .{
+        .pidfd = child.pidfd,
+        .stdout_fd = child.stdout orelse -1,
+        .stderr_fd = child.stderr orelse -1,
+        .warning = describeReduced(a, child.reduced),
+    };
+    child.pidfd = -1;
+    child.stdout = null;
+    child.stderr = null;
+    return h;
+}
+
 pub fn dupFd(fd: i32) i32 {
     const r = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
     return if (linux.errno(r) == .SUCCESS) @intCast(r) else -1;
@@ -7803,4 +7815,28 @@ test "jf2-root2: the daemon opens runtime.data_dir from the config and status sh
     // The store lives there; the default dir was never made.
     try cwd.access(io, moved, .{});
     try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fs.path.join(a, &.{ root, "data" }), .{}));
+}
+
+test "takeExec: with no descriptor left the child is still collectable" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var p: [2]i32 = undefined;
+    var q: [2]i32 = undefined;
+    for ([_]*[2]i32{ &p, &q }) |x| try std.testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(x, .{ .CLOEXEC = true })));
+    defer for ([_]i32{ p[0], p[1], q[0], q[1] }) |fd| {
+        _ = linux.close(fd);
+    };
+    var child: isolation.Child = .{ .pid = 1, .pidfd = p[1], .rung = .limits_only };
+    child.stdout = p[0];
+    child.stderr = q[0];
+    var old: linux.rlimit = undefined;
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &old)));
+    // Nothing can be opened or duplicated under this limit.
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &.{ .cur = 0, .max = old.max })));
+    const h = takeExec(ar.allocator(), &child);
+    _ = linux.setrlimit(.NOFILE, &old);
+    try std.testing.expectEqual(p[1], h.pidfd);
+    try std.testing.expectEqual(p[0], h.stdout_fd);
+    try std.testing.expectEqual(q[0], h.stderr_fd);
+    try std.testing.expect(child.pidfd == -1 and child.stdout == null and child.stderr == null);
 }

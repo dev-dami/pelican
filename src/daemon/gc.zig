@@ -869,3 +869,14 @@ test "sweep: the entry limit cuts the walk and switches the byte cap off" {
     try testing.expect(r.cut);
     try testing.expectEqual(@as(u64, 0), r.files);
 }
+
+test "gc: a peck's transcripts are never looked at" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try @import("modules.zig").testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer @import("modules.zig").dropTestModules(m);
+    try std.testing.expect(m.backend().spawn(a, .{ .name = "peck-gc1" }) == .ok);
+    try std.testing.expect(turn_mod.setMarker(m, "peck-gc1", @import("net.zig").peck_file, true));
+    try std.testing.expectEqualStrings("a peck keeps its conversations", runInstance(m, a, "peck-gc1", false, 100).skipped);
+}
