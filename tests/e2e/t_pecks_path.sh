@@ -711,10 +711,16 @@ look() {
   sent="$("$git_bin" rev-parse HEAD)"
   opened lookput >/dev/null
   ws="$PELICAN_DATA_DIR/instances/peck-lookput/workspace"
-  { sleep 4; cat "$work/look.bundle"; } | timeout 180 "$PELICAN" peck put lookput >/dev/null 2>"$work/look.err" & p1=$!
-  for _ in $(seq 400); do [[ -e $ws/.git/peck-partial ]] && break; sleep 0.05; done
-  out="$(opened lookput)"
-  [[ $out == *'"new":true,'* ]] && ok "open between the claim and the put says the peck is empty" || { notok "open between claim and put"; diag "$out"; }
+  # The bundle is held back until the look in the gap has answered.
+  { for _ in $(seq 1200); do [[ -e $work/look.go ]] && break; sleep 0.1; done; cat "$work/look.bundle"; } \
+    | timeout 180 "$PELICAN" peck put lookput >/dev/null 2>"$work/look.err" & p1=$!
+  t0=$(date +%s%N)
+  for _ in $(seq 1200); do [[ -e $ws/.git/peck-partial ]] && break; sleep 0.05; done
+  diag "the claim took $(( ($(date +%s%N) - t0) / 1000000 )) ms"
+  t0=$(date +%s%N); out="$(opened lookput)"
+  diag "the look in the gap took $(( ($(date +%s%N) - t0) / 1000000 )) ms"
+  [[ -e $ws/.git/peck-partial && $out == *'"new":true,'* ]] && ok "open between the claim and the put says the peck is empty" || { notok "open between claim and put"; diag "$out"; }
+  : >"$work/look.go"
   while kill -0 "$p1" 2>/dev/null; do
     t0=$(date +%s%N); out="$(opened lookput)"; ms=$(( ($(date +%s%N) - t0) / 1000000 ))
     [[ $ms -le $worst ]] || worst=$ms
