@@ -64,6 +64,8 @@ fetched back), and the commit the last `apply` made.
 - A later `run` compares the working tree's id with those trees. No match prints one line: the peck has an older copy.
 - `apply` moves an existing branch only if it is where the last `apply` left it, or is an ancestor of the new work, and no
   worktree is using it. Otherwise it refuses.
+- A second `apply` builds on the last one, with a join commit whose parents are the fetched work and the commit the last
+  `apply` made, so merging it cannot conflict with work already merged. Applying again with no new work moves nothing.
 
 ## Speed
 
