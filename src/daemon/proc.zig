@@ -376,6 +376,9 @@ fn comesBack(e: *const Entry) bool {
 /// Before an instance's processes are stopped for a hibernate: remember
 /// the ones that should come back. Removes the file when none should.
 pub fn saveForResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void {
+    // An old peck starts none of its saved services, so what it has saved
+    // stays as it is.
+    if (turn_mod.oldPeck(m, a, inst) != null) return;
     var pb: [200]u8 = undefined;
     var tb: [200]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return;
@@ -397,20 +400,32 @@ pub fn saveForResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void {
 
 /// The hibernate did not happen: forget what saveForResume wrote.
 pub fn dropResume(m: *Modules, inst: []const u8) void {
+    var ar = std.heap.ArenaAllocator.init(m.gpa);
+    defer ar.deinit();
+    if (turn_mod.oldPeck(m, ar.allocator(), inst) != null) return;
     var pb: [200]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return;
     _ = linux.unlinkat(m.data_fd, fin, 0);
 }
 
-/// After a successful resume: start the saved processes again. One that
-/// cannot start now stays saved for the next resume.
-pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void {
+/// Are there processes a resume would start again?
+pub fn hasSaved(m: *Modules, inst: []const u8) bool {
     var pb: [200]u8 = undefined;
-    const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return;
+    const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return false;
+    return (fsx.lstatAt(m.data_fd, rel.ptr) catch return true) != null;
+}
+
+/// After a successful resume: start the saved processes again. A failure is
+/// returned when the peck's first process cannot start or there is no room;
+/// the saved file is then untouched. Another process that cannot start now
+/// stays saved for the next resume.
+pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) ?protocol.ErrorBody {
+    var pb: [200]u8 = undefined;
+    const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return null;
     const fd = fsx.openat2(m.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
-    if (linux.errno(fd) != .SUCCESS) return; // nothing saved
+    if (linux.errno(fd) != .SUCCESS) return null; // nothing saved
     defer fsx.closeFd(@intCast(fd));
-    const buf = a.alloc(u8, resume_file_max) catch return;
+    const buf = a.alloc(u8, resume_file_max) catch return .{ .code = protocol.code.internal, .message = "out of memory" };
     var n: usize = 0;
     while (n < buf.len) {
         const r = linux.read(@intCast(fd), buf[n..].ptr, buf.len - n);
@@ -421,8 +436,13 @@ pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void
     const rf = std.json.parseFromSliceLeaky(ResumeFile, a, buf[0..n], .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
         m.say("proc: {s}: unreadable {s}; dropped", .{ inst, resume_file });
         _ = linux.unlinkat(m.data_fd, rel, 0);
-        return;
+        return null;
     };
+    // The first process (the namespace anchor) is what needs room.
+    if (rf.procs.len > 0 and !m.procs.contains(inst) and !m.adopted.contains(inst)) {
+        if (m.envRefusal(a, inst, "resume")) |f| return f;
+        _ = m.ensureHolder(a, inst) catch |e| return modules.launchFail(ProcRef, a, "resume", e, m.launchDiag()).fail;
+    }
     var failed: std.ArrayList(ResumeProc) = .empty;
     for (rf.procs) |rp| {
         const caller: be.Caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() };
@@ -430,6 +450,7 @@ pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void
             .ok => m.say("proc: {s}/{s}: restarted on resume", .{ inst, rp.name }),
             .fail => |f| {
                 m.say("proc: {s}/{s}: not restarted on resume: {s}", .{ inst, rp.name, f.message });
+                if (std.mem.eql(u8, f.code, protocol.code.limit_reached)) return f;
                 // A name already running is done; anything else is retried.
                 if (!std.mem.eql(u8, f.code, protocol.code.exists)) failed.append(a, rp) catch {};
             },
@@ -437,12 +458,13 @@ pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void
     }
     if (failed.items.len == 0) {
         _ = linux.unlinkat(m.data_fd, rel, 0);
-        return;
+        return null;
     }
     var tb: [200]u8 = undefined;
-    const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/procs/" ++ resume_file ++ ".tmp", .{inst}) catch return;
-    const blob = std.json.Stringify.valueAlloc(a, ResumeFile{ .procs = failed.items }, .{}) catch return;
+    const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/procs/" ++ resume_file ++ ".tmp", .{inst}) catch return null;
+    const blob = std.json.Stringify.valueAlloc(a, ResumeFile{ .procs = failed.items }, .{}) catch return null;
     turn_mod.writeFileAtomic(m, tmp, rel, blob) catch {};
+    return null;
 }
 
 /// Remove `name`'s launch record and output file (it is gone for good).
@@ -883,6 +905,8 @@ pub const ReadOut = struct {
     signal: ?i32 = null,
     /// The record read (Entry.serial).
     serial: u64 = 0,
+    /// Why it ended, when the OOM killer is known to have ended it.
+    message: ?[]const u8 = null,
 };
 
 /// Output of `proc` from absolute offset `since` (at most `max` bytes).
@@ -890,7 +914,11 @@ pub const ReadOut = struct {
 /// record under the same name (instance destroyed and re-created, process
 /// re-created) answers not_found, so its output never reaches the attach.
 pub fn read(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize, serial: u64) be.Outcome(ReadOut) {
-    const e = find(m, instance, proc) orelse return notFound(ReadOut, a, instance, proc);
+    const e = find(m, instance, proc) orelse {
+        // Removed with its namespace: if the OOM killer just did that, say so.
+        if (m.oomNotice(a, instance, loop_mod.wallMs() - 10_000)) |why| return be.fail(ReadOut, protocol.code.limit_reached, why);
+        return notFound(ReadOut, a, instance, proc);
+    };
     if (serial != 0 and e.serial != serial) return notFound(ReadOut, a, instance, proc);
     pumpEntry(m, e);
     const from = @max(since, e.ring.first());
@@ -898,7 +926,9 @@ pub fn read(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []con
     const n = e.ring.copyOut(from, buf);
     const next = from + n;
     const drained = e.out_fd < 0 and e.err_fd < 0 and e.log_fd < 0;
-    return .{ .ok = .{ .data = buf[0..n], .next = next, .from = from, .done = e.exited and e.restart_at == 0 and drained and next >= e.ring.total, .exit_code = e.exit_code, .signal = e.signal, .serial = e.serial } };
+    const done = e.exited and e.restart_at == 0 and drained and next >= e.ring.total;
+    const why = if (done and e.signal != null) m.oomNotice(a, instance, e.started_ms) else null;
+    return .{ .ok = .{ .data = buf[0..n], .next = next, .from = from, .done = done, .exit_code = e.exit_code, .signal = e.signal, .serial = e.serial, .message = why } };
 }
 
 /// Attach bookkeeping (list column `attached`), for record `serial` only.
@@ -1033,18 +1063,25 @@ pub fn pump(m: *Modules, a: std.mem.Allocator) i64 {
 
 /// A re-adopted agent instance (no program) whose re-adopted processes
 /// all ended and no turn runs: its anchor goes too (cgroup.kill), so it
-/// holds 0 processes again; `reap` then forgets it silently.
+/// holds 0 processes again; `reap` then forgets it silently. The same for
+/// an old peck whose processes were only tracked: its slot is free again.
 fn adoptedAnchorSweep(m: *Modules) void {
     var it = m.adopted.keyIterator();
     while (it.next()) |k| {
         const name = k.*;
         if (m.hasProgram(name) or liveCount(m, name) > 0 or m.turns.map.contains(name)) continue;
-        const g = m.groupFor(name) orelse continue;
-        if (cgroup.populatedBesides(g.fd, cgroup.anchor_leaf)) continue;
-        if (!(cgroup.isPopulated(g.*) catch false)) continue;
-        cgroup.killAll(g.*) catch {};
-        m.say("instance {s}: its re-adopted processes ended; namespace anchor stopped", .{name});
+        stopLeftAnchor(m, name);
     }
+    var left = m.groups.keyIterator();
+    while (left.next()) |k| if (m.leftAlone(k.*)) stopLeftAnchor(m, k.*);
+}
+
+fn stopLeftAnchor(m: *Modules, name: []const u8) void {
+    const g = m.groupFor(name) orelse return;
+    if (cgroup.populatedBesides(g.fd, cgroup.anchor_leaf)) return;
+    if (!(cgroup.isPopulated(g.*) catch false)) return;
+    cgroup.killAll(g.*) catch {};
+    m.say("instance {s}: its re-adopted processes ended; namespace anchor stopped", .{name});
 }
 
 pub fn instFor(m: *Modules, instance: []const u8) ?*Inst {

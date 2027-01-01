@@ -28,18 +28,25 @@ const Fake = struct {
     gens: std.ArrayList(i64) = .empty,
     hib: std.ArrayList(bool) = .empty,
     next_gen: i64 = 1,
-    /// K for turn_slots; a turn runs `sleep <prompt>`.
+    /// A turn runs `sleep <prompt>`.
     turn_limit: u32 = 1,
     turn_live: u32 = 0,
     turns_started: std.atomic.Value(u32) = .init(0),
     /// jf2-turn: a turn whose prompt is "flood" writes ~24 MB of text,
     /// one text_delta event per stdout chunk.
     flood: bool = false,
+    /// pecks late: a turn whose prompt is "lost" asks for the fresh-session
+    /// retry, and that retry is refused.
+    lost: bool = false,
+    /// pecks late: journaled `.agent.result` events, and the last one.
+    results: std.atomic.Value(u32) = .init(0),
+    result_code: [32]u8 = @splat(0),
+    result_msg: [512]u8 = @splat(0),
+    /// pecks late: resumes asked of the instance named "old".
+    old_resumes: std.atomic.Value(u32) = .init(0),
     /// jf2-quota: set from the test thread: exec_stop answers for every
     /// instance (a storage freeze).
     stop_execs: std.atomic.Value(bool) = .init(false),
-    /// turn_slots max_queued.
-    max_queued: u32 = 100,
     /// p6-fix: execs the backend was told ended.
     execs_ended: std.atomic.Value(u32) = .init(0),
     /// pecks e6: one named process; each start is a new record under its name.
@@ -57,7 +64,6 @@ const Fake = struct {
         .lifecycle = lifecycle,
         .emit = emit,
         .status = status,
-        .reload = reload,
         .tick = tick,
         .shutdown = shutdown,
         .owner = owner,
@@ -67,8 +73,8 @@ const Fake = struct {
         .proc_read = procRead,
         .proc_input = procInput,
         .proc_resize = procResize,
-        .turn_slots = turnSlots,
         .turn_check = turnCheck,
+        .journal_event = journalEvent,
         .fast_tick = fastTick,
         .exec_stop = execStop,
         .exec_ended = execEnded,
@@ -119,9 +125,14 @@ const Fake = struct {
         if (self.indexOf(req.name) == null) return be.fail(be.TurnHandle, protocol.code.not_found, "no such instance");
         if (std.mem.eql(u8, req.prompt, "failstart")) return be.fail(be.TurnHandle, protocol.code.turn_failed, "the fake refuses to start this turn");
         self.flood = std.mem.eql(u8, req.prompt, "flood");
+        if (std.mem.eql(u8, req.prompt, "lost")) {
+            if (self.lost) return be.fail(be.TurnHandle, protocol.code.limit_reached, "the server is full");
+            self.lost = true;
+        }
         const flood_argv = [_][]const u8{ "/bin/sh", "-c", "head -c 24000000 /dev/zero | tr '\\0' a" };
         const sleep_argv = [_][]const u8{ "sleep", req.prompt };
-        const argv: []const []const u8 = if (self.flood) &flood_argv else &sleep_argv;
+        const lost_argv = [_][]const u8{ "sleep", "0" };
+        const argv: []const []const u8 = if (self.flood) &flood_argv else if (self.lost) &lost_argv else &sleep_argv;
         const child = std.process.spawn(testing.io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) catch |e| return be.fromError(be.TurnHandle, a, "fake", "spawn", e);
         const pfd = linux.pidfd_open(child.id.?, 0);
         self.turn_live += 1;
@@ -151,31 +162,32 @@ const Fake = struct {
         _ = end;
         const self = me(p);
         self.turn_live -|= 1;
+        if (self.lost) return .{ .retry = true, .result = .{ .fail = .{ .code = protocol.code.turn_failed, .message = "stored session lost" } } };
         return .{ .result = .{ .ok = .{ .bool = true } } };
     }
-    /// K = turn_limit; a "big*" instance does not fit while any turn runs
-    /// (a kind-bound memory refusal).
-    fn turnSlots(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
+    fn turnCheck(p: *anyopaque, a: std.mem.Allocator, name: []const u8, session: ?[]const u8) be.TurnCheck {
         _ = a;
-        const self = me(p);
-        var s: be.TurnSlots = .{ .limit = self.turn_limit, .live = self.turn_live, .open = true, .max_queued = self.max_queued };
-        if (self.turn_live >= self.turn_limit) {
-            s.open = false;
-            s.why = "all slots busy";
-        } else if (std.mem.startsWith(u8, name, "big") and self.turn_live > 0) {
-            s.open = false;
-            s.kind_bound = true;
-            s.why = "memory";
-        }
-        return s;
-    }
-    fn turnCheck(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
-        _ = a;
+        _ = session;
         const self = me(p);
         const i = self.indexOf(name) orelse return .{ .err = .{ .code = protocol.code.not_found, .message = "no such instance" } };
         if (i >= self.gens.items.len) return .{};
-        if (self.hib.items[i]) return .{ .created_ms = self.gens.items[i], .err = .{ .code = protocol.code.invalid_state, .message = "instance is hibernated" } };
-        return .{ .created_ms = self.gens.items[i] };
+        if (std.mem.eql(u8, name, "old")) return .{ .err = .{ .code = protocol.code.invalid_state, .message = "peck 'old': made for something removed" }, .removed = true };
+        if (self.hib.items[i]) return .{ .err = .{ .code = protocol.code.invalid_state, .message = "instance is hibernated" } };
+        return .{};
+    }
+    fn journalEvent(p: *anyopaque, topic: []const u8, source: []const u8, payload: ?std.json.Value, who: ?u32) u64 {
+        _ = source;
+        _ = who;
+        const self = me(p);
+        self.seq += 1;
+        if (std.mem.endsWith(u8, topic, ".agent.result")) {
+            const pl = payload orelse std.json.Value.null;
+            _ = std.fmt.bufPrint(&self.result_code, "{s}", .{protocol.getStr(pl, "error") orelse ""}) catch {};
+            const msg = protocol.getStr(pl, "message") orelse "";
+            @memcpy(self.result_msg[0..@min(msg.len, self.result_msg.len)], msg[0..@min(msg.len, self.result_msg.len)]);
+            _ = self.results.fetchAdd(1, .acq_rel);
+        }
+        return self.seq;
     }
     fn owner(p: *anyopaque, name: []const u8) ?u32 {
         const self = me(p);
@@ -201,7 +213,7 @@ const Fake = struct {
     fn list(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const be.InstanceRow) {
         const self = me(p);
         const rows = a.alloc(be.InstanceRow, self.names.items.len) catch unreachable;
-        for (self.names.items, 0..) |n, i| rows[i] = .{ .name = n, .state = "active", .memory_max = 256 << 20, .memory_current = 1 << 20, .last_active_ms = 1, .agent = if (std.mem.startsWith(u8, n, "ag")) "claude" else "" };
+        for (self.names.items, 0..) |n, i| rows[i] = .{ .name = n, .state = if (std.mem.eql(u8, n, "old")) "evicted" else "active", .memory_max = 256 << 20, .memory_current = 1 << 20, .last_active_ms = 1, .agent = if (std.mem.startsWith(u8, n, "ag")) "claude" else "" };
         return .{ .ok = rows };
     }
     fn spawn(p: *anyopaque, a: std.mem.Allocator, s: be.SpawnSpec) be.Outcome(be.InstanceRow) {
@@ -256,6 +268,7 @@ const Fake = struct {
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, n: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
         _ = a;
         const self = me(p);
+        if (op == .@"resume" and std.mem.eql(u8, n, "old")) _ = self.old_resumes.fetchAdd(1, .acq_rel);
         // Only names that came through spawn (other tests append names
         // directly, without the turn fakes' parallel lists).
         if (self.indexOf(n)) |i| if (i < self.gens.items.len) switch (op) {
@@ -267,7 +280,6 @@ const Fake = struct {
             },
             .hibernate => self.hib.items[i] = true,
             .@"resume" => self.hib.items[i] = false,
-            .checkpoint => {},
         };
         return .{ .ok = @tagName(op) };
     }
@@ -284,14 +296,9 @@ const Fake = struct {
         return .{ .ok = .{ .seq = self.seq, .durable = false } };
     }
     fn status(p: *anyopaque, a: std.mem.Allocator) be.Outcome(be.Status) {
+        _ = a;
         const self = me(p);
-        const q = a.alloc(be.Status.Queued, self.names.items.len) catch return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = 0 } };
-        for (self.names.items, q) |n, *x| x.* = .{ .name = n, .reason = "memory" };
-        return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len), .queued = q } };
-    }
-    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
-        _ = p;
-        return be.fromError([]const u8, a, "config", "reload", error.NotImplemented);
+        return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len) } };
     }
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
         _ = a;
@@ -865,15 +872,10 @@ test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only met
     try testing.expectEqual(@as(usize, 1), rows.len);
     try testing.expectEqualStrings("mine", protocol.getStr(rows[0], "name").?);
     // Instance methods: own ok, others' and unknown-owner denied.
-    for ([_]protocol.Method{ .write, .checkpoint, .hibernate, .@"resume", .destroy, .read }) |m| {
+    for ([_]protocol.Method{ .write, .hibernate, .@"resume", .destroy, .read }) |m| {
         try testing.expect(denied(try c.call(m, try nameParams(&c, "theirs"))));
         try testing.expect(denied(try c.call(m, try nameParams(&c, "sys"))));
         try testing.expect(!denied(try c.call(m, try nameParams(&c, "mine"))));
-    }
-    // d5-fork: restore and fork are owner-checked on the source too.
-    for ([_]protocol.Method{ .restore, .fork }) |m| {
-        try testing.expect(denied(try c.call(m, try nameParams(&c, "theirs"))));
-        try testing.expect(denied(try c.call(m, try nameParams(&c, "sys"))));
     }
     var ex = c.obj();
     try ex.str(a, "name", "theirs");
@@ -893,7 +895,6 @@ test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only met
     try testing.expectEqual(rid, rr.id);
     try testing.expect(denied(rr));
     // Admin-only methods.
-    try testing.expect(denied(try c.call(.config_reload, null)));
     try testing.expect(denied(try c.call(.shutdown, null)));
     try testing.expect(protocol.getBool((try c.call(.ping, null)).result, "pong").?);
     // Reserved topics: emit denied, await fine.
@@ -936,12 +937,10 @@ test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only met
     const got = (try w.recv()).event;
     try testing.expectEqual(wid, got.id);
     try testing.expectEqualStrings("web.completed", got.topic);
-    // status lists only the caller's queued instances.
+    // Nothing is queued, and status does not speak of a queue.
     const st = (try c.call(.status, null)).result;
-    for (protocol.getField(st, "details").?.array.items) |d| {
-        try testing.expect(std.mem.indexOf(u8, d.string, "theirs") == null);
-        try testing.expect(std.mem.indexOf(u8, d.string, "sys") == null);
-    }
+    for (protocol.getField(st, "details").?.array.items) |d|
+        try testing.expect(std.mem.indexOf(u8, d.string, "queue") == null);
 }
 
 test "in-process daemon: admins act on any instance; backend events are drained to awaiters" {
@@ -955,7 +954,7 @@ test "in-process daemon: admins act on any instance; backend events are drained 
     var c = try hs.client();
     defer c.close();
     // The test runs as root or the daemon user: an admin.
-    try testing.expect(!denied(try c.call(.checkpoint, try nameParams(&c, "theirs"))));
+    try testing.expect(!denied(try c.call(.hibernate, try nameParams(&c, "theirs"))));
     try testing.expectEqual(@as(usize, 1), protocol.getField((try c.call(.list, null)).result, "instances").?.array.items.len);
     // A backend-produced event reaches an awaiter.
     const id = try c.send(.await, try awaitParams(&c, "web.*"));
@@ -1205,64 +1204,6 @@ fn turnUntil(c: *Conn, id: u64) !TurnSeen {
     }
 }
 
-test "in-process daemon: queued turns wait idle-safe, start deferred, and never run on a replacement" {
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50, .idle_timeout_ms = 300 });
-    defer hs.stop();
-    var c1 = try hs.client();
-    defer c1.close();
-    var c2 = try hs.client();
-    defer c2.close();
-    var c3 = try hs.client();
-    defer c3.close();
-    try spawnName(&c3, "a");
-    // A free slot: started at once (no queued event), after the request
-    // was read (dispatch is deferred to the loop, not inline).
-    // Each connection is opened right before its request: one left silent
-    // for the 300 ms idle timeout (a slow box) is closed by the daemon.
-    c1.close();
-    c1 = try hs.client();
-    const quick = try turnUntil(&c1, try c1.send(.turn, try turnParams(&c1, "a", "0.05", false)));
-    try testing.expect(quick.resp.@"error" == null);
-    try testing.expectEqual(@as(u32, 0), quick.queued);
-    try testing.expectEqual(@as(u32, 1), quick.started);
-    // K = 1: a hold, then a second turn waits longer than idle_timeout
-    // (300 ms) without input and is not dropped as idle.
-    c1.close();
-    c1 = try hs.client();
-    const hold = try c1.send(.turn, try turnParams(&c1, "a", "0.8", false));
-    nap(100);
-    c2.close();
-    c2 = try hs.client();
-    const waited = try turnUntil(&c2, try c2.send(.turn, try turnParams(&c2, "a", "0.05", false)));
-    try testing.expect(waited.resp.@"error" == null);
-    try testing.expectEqual(@as(u32, 1), waited.queued);
-    try testing.expectEqual(@as(u32, 1), waited.started);
-    _ = try turnUntil(&c1, hold);
-    // Replacement: queued behind a hold, then the instance is destroyed and
-    // a same-name one spawned. The queued turn fails; it never runs.
-    // (Fresh connections: the idle clock counts from the last input.)
-    c1.close();
-    c1 = try hs.client();
-    const hold2 = try c1.send(.turn, try turnParams(&c1, "a", "0.8", false));
-    nap(100);
-    c2.close();
-    c2 = try hs.client();
-    const victim = try c2.send(.turn, try turnParams(&c2, "a", "0.05", false));
-    nap(100);
-    const before = hs.fake.turns_started.load(.acquire);
-    c3.close();
-    c3 = try hs.client();
-    try lifecycleCall(&c3, .destroy, "a");
-    try spawnName(&c3, "a");
-    const v = try turnUntil(&c2, victim);
-    const err = v.resp.@"error" orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, err.message, "destroyed") != null);
-    try testing.expectEqual(@as(u32, 0), v.started);
-    _ = try turnUntil(&c1, hold2);
-    nap(200);
-    try testing.expectEqual(before, hs.fake.turns_started.load(.acquire));
-}
-
 test "jf2-turn: a turn client that stops reading under an event flood keeps its turn; deltas are coalesced and a notice says so" {
     var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
     defer hs.stop();
@@ -1295,141 +1236,6 @@ test "jf2-turn: a turn client that stops reading under an event flood keeps its 
     try testing.expect(deltas > 0);
     try testing.expect(notices >= 1);
     try testing.expect(coalesced >= 1);
-}
-
-test "in-process daemon: a detached queued turn dropped by hibernate emits turn.error; a non-fitting head does not block others" {
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
-    defer hs.stop();
-    var c1 = try hs.client();
-    defer c1.close();
-    var c2 = try hs.client();
-    defer c2.close();
-    var w = try hs.client();
-    defer w.close();
-    try spawnName(&c1, "h");
-    try spawnName(&c1, "b");
-    try spawnName(&c1, "big1");
-    try spawnName(&c1, "c");
-    // Watch b's turn events.
-    var ap = w.obj();
-    try ap.str(w.arena.allocator(), "topic", "b.turn.error");
-    try ap.int(w.arena.allocator(), "timeout_ms", 4000);
-    const wid = try w.send(.await, ap.value());
-    nap(100);
-    const hold = try c1.send(.turn, try turnParams(&c1, "h", "1.0", false));
-    nap(100);
-    // Detached: the reply says queued.
-    const d = try turnUntil(&c2, try c2.send(.turn, try turnParams(&c2, "b", "0.05", true)));
-    try testing.expectEqualStrings("queued", protocol.getStr(d.resp.result, "state").?);
-    try lifecycleCall(&c2, .hibernate, "b");
-    var got_err = false;
-    while (!got_err) switch (try w.recv()) {
-        .event => |e| got_err = e.id == wid and std.mem.eql(u8, e.topic, "b.turn.error"),
-        .response => break,
-        else => {},
-    };
-    try testing.expect(got_err);
-    _ = try turnUntil(&c1, hold);
-    // K = 2, one hold running: "big1" (queued first) does not fit its
-    // memory; "c" behind it starts anyway and finishes before big1 starts.
-    hs.fake.turn_limit = 2;
-    const hold2 = try c1.send(.turn, try turnParams(&c1, "h", "0.8", false));
-    nap(100);
-    const big = try c2.send(.turn, try turnParams(&c2, "big1", "0.05", false));
-    nap(50);
-    var c3 = try hs.client();
-    defer c3.close();
-    const cr = try turnUntil(&c3, try c3.send(.turn, try turnParams(&c3, "c", "0.05", false)));
-    try testing.expect(cr.resp.@"error" == null);
-    // big1 is still waiting (the hold runs): its response has not come.
-    const bg = try turnUntil(&c2, big);
-    try testing.expect(bg.resp.@"error" == null);
-    try testing.expectEqual(@as(u32, 1), bg.queued);
-    _ = try turnUntil(&c1, hold2);
-}
-
-test "jf2-author r1: a queued attached turn that fails to start sends turn.error to followers; list keeps it as last_result" {
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
-    defer hs.stop();
-    var c1 = try hs.client();
-    defer c1.close();
-    var w = try hs.client();
-    defer w.close();
-    try spawnName(&c1, "ag1");
-    var ap = w.obj();
-    try ap.str(w.arena.allocator(), "topic", "ag1.*");
-    try ap.int(w.arena.allocator(), "timeout_ms", 4000);
-    const wid = try w.send(.await, ap.value());
-    nap(100);
-    const r = try turnUntil(&c1, try c1.send(.turn, try turnParams(&c1, "ag1", "failstart", false)));
-    const err = r.resp.@"error" orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings(protocol.code.turn_failed, err.code);
-    var got = false;
-    while (!got) switch (try w.recv()) {
-        .event => |e| got = e.id == wid and std.mem.eql(u8, e.topic, "ag1.turn.error"),
-        .response => break,
-        else => {},
-    };
-    try testing.expect(got);
-    const lr = try c1.call(.list, null);
-    const rows = protocol.getField(lr.result, "instances").?.array.items;
-    const last = protocol.getField(rows[0], "last_result") orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(false, protocol.getBool(last, "ok").?);
-    try testing.expectEqualStrings(protocol.code.turn_failed, protocol.getStr(last, "code").?);
-    try testing.expect(std.mem.indexOf(u8, protocol.getStr(last, "message").?, "refuses") != null);
-    // Destroy forgets it.
-    try lifecycleCall(&c1, .destroy, "ag1");
-    try spawnName(&c1, "ag1");
-    const lr2 = try c1.call(.list, null);
-    try testing.expect(protocol.getField(protocol.getField(lr2.result, "instances").?.array.items[0], "last_result") == null);
-}
-
-test "jf2-author r1: 2000 queued turns: announce passes stay bounded, position updates batched and capped" {
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
-    defer hs.stop();
-    hs.fake.max_queued = 4096;
-    var c1 = try hs.client();
-    defer c1.close();
-    var c2 = try hs.client();
-    defer c2.close();
-    try spawnName(&c1, "h");
-    var nb: [8]u8 = undefined;
-    const n_inst = 40;
-    for (0..n_inst) |i| try spawnName(&c1, try std.fmt.bufPrint(&nb, "q{d:0>2}", .{i}));
-    const hold = try c1.send(.turn, try turnParams(&c1, "h", "4", false));
-    nap(100);
-    // 2000 detached turns, 50 per instance; each is answered "queued".
-    const total = 2000;
-    var sent: usize = 0;
-    var answered: usize = 0;
-    while (sent < total) : (sent += 1) {
-        _ = c2.arena.reset(.retain_capacity);
-        const name = try std.fmt.bufPrint(&nb, "q{d:0>2}", .{sent % n_inst});
-        _ = try c2.send(.turn, try turnParams(&c2, name, "30", true));
-    }
-    while (answered < total) {
-        _ = c2.arena.reset(.retain_capacity);
-        switch (try c2.recv()) {
-            .response => |r| {
-                try testing.expect(r.@"error" == null);
-                answered += 1;
-            },
-            else => {},
-        }
-    }
-    try testing.expectEqual(@as(usize, total), hs.srv.queuedTurns());
-    // The hold ends: one queued turn starts, every other place moves.
-    _ = try turnUntil(&c1, hold);
-    nap(2500);
-    const max_us = hs.srv.turnq_announce_max_us;
-    const upd = hs.srv.turnq_update_sent;
-    try testing.expect(upd <= server.max_queue_updates_per_pass);
-    try testing.expect(upd > 0);
-    // Boundedness is the work count above (updates per pass <= cap, so the
-    // 2000 queued turns are not all re-announced in one pass). Wall time
-    // only guards against a hang: a host under load can deschedule a debug
-    // pass for hundreds of ms, so the limit is 3 s, not a tick.
-    try testing.expect(max_us < 3_000_000);
 }
 
 test "jf2-author r1: a standalone await follower that stops reading under a flood is not dropped; deltas coalesce" {
@@ -1477,170 +1283,6 @@ test "jf2-author r1: a standalone await follower that stops reading under a floo
     try testing.expect(ended);
     try testing.expect(notices >= 1);
     try testing.expect(coalesced >= 1);
-}
-
-// ---- c4-top r1: the [metrics] listen endpoint ----
-
-const dmetrics = @import("metrics.zig");
-
-/// A loopback listener on a free port for `metrics_fd`.
-fn metricsListener() !struct { fd: i32, port: u16 } {
-    const fd = try dmetrics.listenTcp(.{ .v6 = false, .ip = .{ 127, 0, 0, 1 } ++ @as([12]u8, @splat(0)), .port = 0 });
-    var sa: linux.sockaddr.in = undefined;
-    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-    _ = linux.getsockname(fd, @ptrCast(&sa), &len);
-    return .{ .fd = fd, .port = std.mem.bigToNative(u16, sa.port) };
-}
-
-fn tcpConnect(port: u16) !i32 {
-    const r = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(r) != .SUCCESS) return error.SocketFailed;
-    const fd: i32 = @intCast(r);
-    errdefer _ = linux.close(fd);
-    const tv: linux.timeval = .{ .sec = 5, .usec = 0 };
-    _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(linux.timeval));
-    var sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
-    if (linux.errno(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.ConnectFailed;
-    return fd;
-}
-
-/// One HTTP exchange: the whole response (until the server closes).
-fn httpGet(a: std.mem.Allocator, port: u16, req: []const u8) ![]u8 {
-    const fd = try tcpConnect(port);
-    defer _ = linux.close(fd);
-    _ = linux.sendto(fd, req.ptr, req.len, linux.MSG.NOSIGNAL, null, 0);
-    var out: std.ArrayList(u8) = .empty;
-    var b: [16384]u8 = undefined;
-    while (true) {
-        const k = linux.read(fd, &b, b.len);
-        if (linux.errno(k) != .SUCCESS or k == 0) break;
-        try out.appendSlice(a, b[0..k]);
-    }
-    return out.items;
-}
-
-fn addInstance(hs: *Harness, name: []const u8, owner: u32) !void {
-    const g = hs.fake.gpa;
-    try hs.fake.names.append(g, try g.dupe(u8, name));
-    try hs.fake.owners.append(g, owner);
-}
-
-const scrape_req = "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n";
-
-test "c4-top r1: an unauthenticated (non-owner) HTTP scrape never sees instance names or owners, even with per_instance" {
-    var ar = std.heap.ArenaAllocator.init(testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const l = try metricsListener();
-    defer _ = linux.close(l.fd);
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .metrics_fd = l.fd, .metrics_per_instance = true });
-    defer hs.stop();
-    try addInstance(hs, "alpha-secret", 1000);
-    try addInstance(hs, "beta-secret", 2000);
-    const r = try httpGet(a, l.port, scrape_req);
-    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.0 200 OK\r\n"));
-    // Host-wide counts are there (both instances, from `states`)...
-    try testing.expect(std.mem.indexOf(u8, r, "pelican_instances{state=\"running\"} 2\n") != null);
-    // ...but no per-instance series, names or owner uids.
-    try testing.expect(std.mem.indexOf(u8, r, "instance=") == null);
-    try testing.expect(std.mem.indexOf(u8, r, "owner=") == null);
-    try testing.expect(std.mem.indexOf(u8, r, "secret") == null);
-    // A bearer header changes nothing when no token is configured.
-    const r2 = try httpGet(a, l.port, "GET /metrics HTTP/1.1\r\nAuthorization: Bearer anything\r\n\r\n");
-    try testing.expect(std.mem.indexOf(u8, r2, "instance=") == null);
-}
-
-test "c4-top r1: with metrics.token_file the endpoint wants the bearer token; only then per-instance series" {
-    var ar = std.heap.ArenaAllocator.init(testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const l = try metricsListener();
-    defer _ = linux.close(l.fd);
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .metrics_fd = l.fd, .metrics_per_instance = true, .metrics_token = dmetrics.tokenHash("s3cret-tok") });
-    defer hs.stop();
-    try addInstance(hs, "alpha", 1000);
-    try addInstance(hs, "beta", 2000);
-    for ([_][]const u8{
-        scrape_req,
-        "GET /metrics HTTP/1.1\r\nAuthorization: Bearer s3cret-to\r\n\r\n",
-        "GET /metrics HTTP/1.1\r\nAuthorization: Bearer s3cret-tokk\r\n\r\n",
-        "GET /metrics HTTP/1.1\r\nAuthorization: Basic czNjcmV0LXRvaw==\r\n\r\n",
-    }) |req| {
-        const r = try httpGet(a, l.port, req);
-        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.0 401 Unauthorized\r\n"));
-        try testing.expect(std.mem.indexOf(u8, r, "WWW-Authenticate: Bearer") != null);
-        try testing.expect(std.mem.indexOf(u8, r, "alpha") == null);
-    }
-    const ok = try httpGet(a, l.port, "GET /metrics HTTP/1.1\r\nAuthorization: Bearer s3cret-tok\r\n\r\n");
-    try testing.expect(std.mem.startsWith(u8, ok, "HTTP/1.0 200 OK\r\n"));
-    try testing.expect(std.mem.indexOf(u8, ok, "pelican_instance_memory_bytes{instance=\"alpha\",owner=\"1000\"} ") != null);
-    try testing.expect(std.mem.indexOf(u8, ok, "pelican_instance_memory_bytes{instance=\"beta\",owner=\"2000\"} ") != null);
-}
-
-test "c4-top r1: scrapes share one collection per TTL, are rate limited, idle slots are reclaimed, slow heads time out" {
-    var ar = std.heap.ArenaAllocator.init(testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const l = try metricsListener();
-    defer _ = linux.close(l.fd);
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .metrics_fd = l.fd, .metrics_ttl_ms = 60_000, .metrics_scrapes_per_s = 3 });
-    try addInstance(hs, "alpha", 1000);
-    // Eight idle connections fill every slot; a real scrape still gets in
-    // (the oldest idle one is reclaimed).
-    var idle: [8]i32 = undefined;
-    for (&idle) |*fd| fd.* = try tcpConnect(l.port);
-    // Idle past mconn_idle_ms (a fresh connection is never reclaimed).
-    const ts: linux.timespec = .{ .sec = 0, .nsec = 400 * std.time.ns_per_ms };
-    _ = linux.nanosleep(&ts, null);
-    var codes: [5][]const u8 = undefined;
-    for (&codes) |*cd| {
-        const r = try httpGet(a, l.port, scrape_req);
-        cd.* = r[0..@min(r.len, 24)];
-    }
-    for (codes[0..3]) |cd| try testing.expect(std.mem.startsWith(u8, cd, "HTTP/1.0 200 OK\r\n"));
-    for (codes[3..]) |cd| try testing.expect(std.mem.startsWith(u8, cd, "HTTP/1.0 429 "));
-    // The surviving idle connections are closed after the 2 s head
-    // deadline (read returns EOF, not the 5 s receive timeout).
-    const t0 = @import("loop.zig").nowMs();
-    var b: [64]u8 = undefined;
-    const k = linux.read(idle[7], &b, b.len);
-    const waited = @import("loop.zig").nowMs() - t0;
-    try testing.expect(linux.errno(k) != .SUCCESS or k == 0);
-    try testing.expect(waited < 4_000);
-    for (idle) |fd| _ = linux.close(fd);
-    // Three answered scrapes, one backend collection (the server is idle
-    // now: no concurrent writer).
-    const colls = @atomicLoad(u64, &hs.srv.metrics_collections, .acquire);
-    hs.stop();
-    try testing.expectEqual(@as(u64, 1), colls);
-}
-
-test "c4-top r1: metrics over the socket: host totals for owners, or only their own with host_totals_for_owners = false" {
-    inline for (.{ true, false }) |totals| {
-        var hs = try Harness.startAs(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .metrics_host_totals_for_owners = totals }, 4243);
-        defer hs.stop();
-        try addInstance(hs, "theirs", 777);
-        var c = try hs.client();
-        defer c.close();
-        _ = (try c.call(.spawn, try nameParams(&c, "mine"))).result.?;
-        const res = (try c.call(.metrics, null)).result.?;
-        const s = try protocol.metrics.fromJson(c.arena.allocator(), res);
-        try testing.expectEqual(@as(usize, 1), s.rows.len);
-        try testing.expectEqualStrings("mine", s.rows[0].name);
-        if (totals) {
-            try testing.expect(!s.scoped);
-            try testing.expectEqual(@as(u32, 2), s.host.instances);
-            try testing.expectEqual(@as(u32, 1), s.hidden);
-            try testing.expectEqual(@as(u64, 1 << 30), s.host.budget);
-        } else {
-            try testing.expect(s.scoped);
-            try testing.expectEqual(@as(u32, 1), s.host.instances);
-            try testing.expectEqual(@as(u32, 0), s.hidden);
-            try testing.expectEqual(@as(u64, 0), s.host.budget);
-            const n_running = s.states.?[@intFromEnum(protocol.metrics.State.running)];
-            try testing.expectEqual(@as(u64, 1), n_running);
-        }
-    }
 }
 
 test "p6-fix: the backend is told when an exec ends (the storage re-check), whatever way it ends" {
@@ -1721,4 +1363,45 @@ test "pecks e6: a client of an ended process cannot reach the one that took its 
     try testing.expect((try c.call(.proc_resize, o.value())).@"error" == null);
     try testing.expectEqual(@as(usize, 7), hs.fake.typed_len);
     try testing.expectEqual(@as(u32, 1), hs.fake.resizes);
+}
+
+test "pecks late: a turn on an old peck is refused before auto-wake resumes it" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    try spawnName(&c, "old");
+    const a = c.arena.allocator();
+    var o = c.obj();
+    try o.str(a, "instance", "old");
+    try o.str(a, "prompt", "1");
+    try o.boolean(a, "wake", true);
+    const r = try c.call(.turn, o.value());
+    try testing.expectEqualStrings("peck 'old': made for something removed", r.@"error".?.message);
+    try testing.expectEqual(@as(u32, 0), hs.fake.old_resumes.load(.acquire));
+}
+
+test "pecks late: a refused fresh-session retry still ends the turn with one journaled result" {
+    for ([_]bool{ true, false }) |detach| {
+        var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+        defer hs.stop();
+        var c = try hs.client();
+        defer c.close();
+        try spawnName(&c, "agf");
+        const id = try c.send(.turn, try turnParams(&c, "agf", "lost", detach));
+        const first = try turnUntil(&c, id);
+        if (detach) {
+            try testing.expect(first.resp.@"error" == null);
+        } else try testing.expectEqualStrings("the server is full", first.resp.@"error".?.message);
+        var waited: u32 = 0;
+        while (hs.fake.results.load(.acquire) == 0 and waited < 3000) : (waited += 20) nap(20);
+        nap(200);
+        try testing.expectEqual(@as(u32, 1), hs.fake.results.load(.acquire));
+        try testing.expectEqualStrings(protocol.code.limit_reached, std.mem.sliceTo(&hs.fake.result_code, 0));
+        try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&hs.fake.result_msg, 0), "the server is full") != null);
+        // It is the instance's last result (status, list, `await`).
+        const row = try c.call(.list, null);
+        const text = try std.json.Stringify.valueAlloc(c.arena.allocator(), row.result.?, .{});
+        try testing.expect(std.mem.indexOf(u8, text, "the server is full") != null);
+    }
 }

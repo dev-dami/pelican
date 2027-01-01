@@ -12,15 +12,15 @@
 # Soft path (data dir on the host fs, no prjquota): an instance writes past a
 # 20MiB storage_max -> instance.storage_exceeded, frozen (root: cgroup.freeze),
 # exec/growing write refused; truncating a file -> instance.storage_ok, usable;
-# over again, then a reload raising the limit -> usable; RLIMIT_FSIZE follows
+# over again, then a restart with a higher limit -> usable; RLIMIT_FSIZE follows
 # the limit; host.storage refuses a spawn once the measured total reaches it.
 # Hard path (root only): a 160MiB loop-mounted ext4 with prjquota as the data
-# dir -> status says hard, writes past the limit fail with EDQUOT, reload
+# dir -> status says hard, writes past the limit fail with EDQUOT, a restart
 # raises the project limit. TAP skip when the loop fs cannot be made.
 #
 # CLI relied on: pelican daemon --foreground [--cgroup-root DIR]; status [NAME];
 # spawn NAME -- cmd; exec NAME -- cmd; write NAME PATH < data; await TOPIC
-# --timeout Ns; config reload; destroy NAME; image create minimal.
+# --timeout Ns; destroy NAME; image create minimal.
 set -uo pipefail
 
 PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/bin/pelican}"
@@ -141,7 +141,7 @@ start_daemon() {
   cfg_dd=""
   if [[ $tag == hard ]]; then cfg_dd="$2"; unset PELICAN_DATA_DIR; fi
   write_config "$3" "$4"
-  local dargs=(daemon --foreground)
+  dargs=(daemon --foreground)
   [[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg_base-$tag")
   logf="$work/$tag/daemon-fquota.log"
   "$PELICAN" "${dargs[@]}" >"$logf" 2>&1 </dev/null &
@@ -151,6 +151,19 @@ start_daemon() {
     kill -0 "$daemon_pid" 2>/dev/null || break
     sleep 0.1
   done
+  diag "$(tail -n 20 "$logf")"
+  return 1
+}
+
+# A restarted daemon keeps a storage freeze until its first scan, so resume
+# is retried.
+thaw() { for _ in $(seq 40); do P resume "$1" >/dev/null 2>&1 && return 0; sleep 0.25; done; diag "resume $1: $(P resume "$1" 2>&1)"; }
+# A config change is read at start only. TERM stops every instance.
+bounce() {
+  stop_daemon
+  "$PELICAN" "${dargs[@]}" >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  for _ in $(seq 100); do P status >/dev/null 2>&1 && return 0; kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
   diag "$(tail -n 20 "$logf")"
   return 1
 }
@@ -258,13 +271,14 @@ revive q1
 
 # --- inode budget ---
 write_config 20MiB 60GiB 40
-P config reload >/dev/null 2>&1
+bounce; thaw q1
 await_after instance.storage_exceeded "$work/ex5.out" P exec q1 -- /bin/sh -c 'mkdir m; i=0; while [ $i -lt 60 ]; do : > m/f$i; i=$((i+1)); done'
 arc=$?
 if [[ $arc -eq 0 ]] && grep -q '"reason":"inodes_max"' "$work/ex5.out"; then ok "instance.inodes_max enforced (soft)"; else notok "inodes_max"; diag "$(cat "$work/ex5.out")"; fi
 write_config 20MiB 60GiB 1000000
-await_after instance.storage_ok "$work/ok5.out" P config reload
-[[ $? -eq 0 ]] && ok "raising inodes_max: storage_ok" || { notok "inodes recover"; diag "$(cat "$work/ok5.out")"; }
+bounce; thaw q1; sleep 2.5
+out="$(P exec q1 -- echo alive 2>&1)"
+[[ "$out" == alive ]] && ok "raising inodes_max and restarting: exec works" || { notok "inodes recover"; diag "$out"; }
 revive q1
 
 # --- a tree too deep to vouch for fails closed ---
@@ -275,23 +289,16 @@ await_after instance.storage_ok "$work/ok6.out" rm -rf "$soft/data/instances/q1/
 [[ $? -eq 0 ]] && ok "removing it: storage_ok" || { notok "deep recover"; diag "$(cat "$work/ok6.out")"; }
 revive q1
 
-# --- over again, then raise the limit with a reload ---
+# --- over again, then raise the limit and restart ---
 await_after instance.storage_exceeded "$work/ex2.out" P exec q1 -- dd if=/dev/zero of=c bs=1M count=12
 arc=$?
 [[ $arc -eq 0 ]] && ok "over the limit again" || { notok "over again"; diag "$(cat "$work/ex2.out")"; }
 write_config 40MiB 64MiB
-P await instance.storage_ok --timeout 20s >"$work/ok2.out" 2>&1 & ap=$!
-sleep 0.3
-P config reload >/dev/null 2>&1
-# jf2-root2: the verdict follows the new limit at once, not at the next scan.
-st_now="$(P status q1 2>&1)"; ex_now="$(P exec q1 -- echo now 2>&1)"
-wait "$ap"; arc=$?
-if ! grep -q 'OVER LIMIT' <<<"$st_now" && ! grep -q 'over its storage limit' <<<"$ex_now"; then ok "right after the reload: status not over the limit, exec not refused for storage"; else notok "verdict lags the reload"; diag "$st_now"; diag "$ex_now"; fi
-revive q1
+bounce; thaw q1; sleep 2.5
 out="$(P exec q1 -- echo alive 2>&1)"
-if [[ $arc -eq 0 && "$out" == alive ]]; then ok "reload raising storage_max: storage_ok, exec works"; else notok "recover by reload"; diag "await rc=$arc $(cat "$work/ok2.out")"; diag "$out"; fi
+if [[ "$out" == alive ]]; then ok "raising storage_max and restarting: exec works"; else notok "recover by restart"; diag "$out"; fi
 lim="$(P exec q1 -- cat /proc/self/limits 2>&1 | grep 'Max file size')"
-if grep -q '41943040' <<<"$lim"; then ok "RLIMIT_FSIZE follows the reloaded limit"; else notok "RLIMIT_FSIZE after reload"; diag "$lim"; fi
+if grep -q '41943040' <<<"$lim"; then ok "RLIMIT_FSIZE follows the new limit"; else notok "RLIMIT_FSIZE after restart"; diag "$lim"; fi
 st="$(P status q1 2>&1)"
 grep -q ' / 40MiB (soft' <<<"$st" && ok "status q1 shows the new limit" || { notok "status shows 40MiB"; diag "$st"; }
 
@@ -367,12 +374,12 @@ else
     out="$(head -c 4194304 /dev/zero | P write h1 wq.bin 2>&1)"; rc=$?
     if [[ $rc -ne 0 ]] && grep -q 'storage limit' <<<"$out" && ! grep -q 'no space left on device' <<<"$out"; then ok "a write at the project limit names the instance storage limit, not a full disk"; else notok "write at the project limit message"; diag "rc=$rc $out"; fi
     write_config 64MiB 100MiB
-    P config reload >/dev/null 2>&1
+    bounce; thaw h1
     out="$(P exec h1 -- dd if=/dev/zero of=b bs=1M count=30 2>&1)"; rc=$?
-    [[ $rc -eq 0 ]] && ok "reload raises the project limit live" || { notok "reload raises project limit"; diag "$out"; }
+    [[ $rc -eq 0 ]] && ok "a restart raises the project limit" || { notok "restart raises project limit"; diag "$out"; }
     # The project quota caps inodes too.
     write_config 64MiB 100MiB 50
-    P config reload >/dev/null 2>&1
+    bounce; thaw h1
     out="$(P exec h1 -- /bin/sh -c 'mkdir m; i=0; while [ $i -lt 100 ]; do : > m/f$i || exit 1; i=$((i+1)); done' 2>&1)"; rc=$?
     if [[ $rc -ne 0 ]] && grep -qiE 'quota|no space' <<<"$out"; then ok "project quota caps inodes (instance.inodes_max)"; else notok "hard inode cap"; diag "rc=$rc $out"; fi
     P destroy h1 >/dev/null 2>&1

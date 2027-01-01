@@ -118,6 +118,10 @@ sandbox_user = "$sb"
 socket_group = "$og"
 network = "deny"
 
+# Every sandbox below must fit on the server at once.
+[instance]
+memory_default = "128MiB"
+
 [networks.db]
 outbound = "none"
 forward = ["127.0.0.2:5432"]

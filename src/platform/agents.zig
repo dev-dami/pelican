@@ -1,10 +1,9 @@
-//! Host discovery for the `agent` base image and the agent CLIs: git (plus
-//! the git-remote-http helper), CA certificates, ssh, rg, and the claude and
-//! codex binaries with their versions. Read-only: nothing here executes a
+//! Host discovery for the `agent` base image and Claude Code: git (plus the
+//! git-remote-http helper), CA certificates, ssh, rg, and the claude binary
+//! with its version. Read-only: nothing here executes a
 //! found binary (versions come from the install layout), so `pelican doctor`
 //! stays fast and side-effect free. Used by doctor (probe) and by
-//! images (the `agent` build) and later by turns (where to bind claude/codex
-//! from).
+//! images (the `agent` build) and later by turns (where to bind claude from).
 const std = @import("std");
 const Io = std.Io;
 const Dir = std.Io.Dir;
@@ -29,8 +28,8 @@ pub const cert_bundles = [_][]const u8{
 /// Where git's exec path (git-remote-http and friends) usually lives.
 pub const git_core_dirs = [_][]const u8{ "/usr/lib/git-core", "/usr/libexec/git-core" };
 
-/// Mountpoint dir inside the agent image under which turns bind the agent
-/// CLIs: `<agents_mount>/claude`, `<agents_mount>/codex`.
+/// Mountpoint dir inside the agent image under which turns bind Claude:
+/// `<agents_mount>/claude`.
 pub const agents_mount = "/opt/pelican/agents";
 
 pub const Host = struct {
@@ -41,24 +40,21 @@ pub const Host = struct {
     certs: ?Tool = null,
     ssh: ?Tool = null,
     rg: ?Tool = null,
-    /// The agent CLIs' shell: claude refuses to run a Bash tool call
-    /// without a bash or zsh, and codex runs its commands through bash.
+    /// Claude's shell: it refuses to run a Bash tool call without a bash or
+    /// zsh.
     bash: ?Tool = null,
     claude: ?Tool = null,
-    /// The native codex binary (behind the npm wrapper when there is one).
-    codex: ?Tool = null,
 };
 
 pub const Lookup = struct {
     path_env: []const u8 = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    /// Searched as `<home>/.local/bin` after PATH for claude/codex, only
+    /// Searched as `<home>/.local/bin` after PATH for claude, only
     /// when not running as root.
     home: ?[]const u8 = null,
-    /// Configured `[agents] claude` / `codex` paths: when set, the only
-    /// place that CLI is looked up (no PATH or HOME search).
+    /// Configured `[agents] claude` path: when set, the only place it is
+    /// looked up (no PATH or HOME search).
     claude_path: []const u8 = "",
-    codex_path: []const u8 = "",
-    /// Running as root: every file used (binaries, package.json, the CA
+    /// Running as root: every file used (binaries, the CA
     /// bundle) must be owned by root or `invoking_uid` (sudo's SUDO_UID).
     privileged: bool = false,
     invoking_uid: ?u32 = null,
@@ -114,7 +110,6 @@ pub fn find(arena: std.mem.Allocator, io: Io, l: Lookup) error{OutOfMemory}!Host
     h.rg = try which(arena, io, l, "rg", false);
     h.bash = try which(arena, io, l, "bash", false);
     h.claude = try findClaude(arena, io, l);
-    h.codex = try findCodex(arena, io, l);
     return h;
 }
 
@@ -134,38 +129,19 @@ pub const Resolved = union(enum) {
     ok: Tool,
     /// No usable file (as root: none owned by root).
     not_found,
-    /// Found, but a script (npm wrapper) whose native binary is not there.
+    /// Found, but a script, not the native binary.
     wrapper,
 };
 
-/// How the daemon resolves an agent CLI for a turn (daemon/turn.zig), and
-/// what `pelican doctor` reports: the configured `[agents]` path, else
+/// How the daemon resolves Claude for a turn (daemon/turn.zig), and what
+/// `pelican doctor` reports: the configured `[agents] claude`, else
 /// `path_env` only (never a HOME dir); a regular executable, as root owned
-/// by root; symlinks resolved; codex's npm wrapper resolved to its native
-/// binary; the result must be an ELF binary.
-pub fn resolveDaemonCli(arena: std.mem.Allocator, io: Io, codex: bool, configured: []const u8, path_env: []const u8, privileged: bool) error{OutOfMemory}!Resolved {
-    const l: Lookup = .{
-        .path_env = path_env,
-        .claude_path = if (codex) "" else configured,
-        .codex_path = if (codex) configured else "",
-        .privileged = privileged,
-    };
-    const name: []const u8 = if (codex) "codex" else "claude";
-    _ = (if (configured.len > 0) try fileTool(arena, io, l, configured, true) else try which(arena, io, l, name, false)) orelse return .not_found;
-    const t = (if (codex) try findCodex(arena, io, l) else try findClaude(arena, io, l)) orelse return .wrapper;
+/// by root; symlinks resolved; the result must be an ELF binary.
+pub fn resolveDaemonCli(arena: std.mem.Allocator, io: Io, configured: []const u8, path_env: []const u8, privileged: bool) error{OutOfMemory}!Resolved {
+    const l: Lookup = .{ .path_env = path_env, .claude_path = configured, .privileged = privileged };
+    const t = try findClaude(arena, io, l) orelse return .not_found;
     if (!isElf(t.real)) return .wrapper;
     return .{ .ok = t };
-}
-
-/// A generic harness adapter's `command` (dx-harness): an absolute path, or
-/// a bare name looked up in `path_env`; a regular executable (as root
-/// owned by root); symlinks resolved. null = not found / not usable.
-pub fn resolveCommand(arena: std.mem.Allocator, io: Io, command: []const u8, path_env: []const u8, privileged: bool) error{OutOfMemory}!?Tool {
-    const l: Lookup = .{ .path_env = path_env, .privileged = privileged };
-    if (command.len == 0) return null;
-    if (command[0] == '/') return fileTool(arena, io, l, command, true);
-    if (std.mem.indexOfScalar(u8, command, '/') != null) return null;
-    return which(arena, io, l, command, false);
 }
 
 pub fn claudeVersion(real: []const u8) ?[]const u8 {
@@ -174,69 +150,6 @@ pub fn claudeVersion(real: []const u8) ?[]const u8 {
     const v = std.fs.path.basename(real);
     if (v.len == 0 or !std.ascii.isDigit(v[0])) return null;
     return v;
-}
-
-/// `[agents] codex` when configured, else `codex` in PATH (or
-/// `~/.local/bin` when not root). The npm package's `bin/codex.js` is a
-/// node wrapper; the real binary is a static musl build under
-/// `node_modules/@openai/codex-linux-<arch>/vendor/<triple>/bin/codex` (or
-/// `vendor/<triple>/bin/codex` in older packages). Version: the package's
-/// package.json.
-pub fn findCodex(arena: std.mem.Allocator, io: Io, l: Lookup) error{OutOfMemory}!?Tool {
-    const w = (if (l.codex_path.len > 0) try fileTool(arena, io, l, l.codex_path, true) else try which(arena, io, l, "codex", true)) orelse return null;
-    if (isElf(w.real)) return w;
-    // <pkg>/bin/codex.js -> <pkg>
-    const pkg = std.fs.path.dirname(std.fs.path.dirname(w.real) orelse return null) orelse return null;
-    const arch = switch (@import("builtin").cpu.arch) {
-        .x86_64 => .{ "x64", "x86_64-unknown-linux-musl" },
-        .aarch64 => .{ "arm64", "aarch64-unknown-linux-musl" },
-        else => return null,
-    };
-    const cands = [_][]const u8{
-        try std.fmt.allocPrint(arena, "{s}/node_modules/@openai/codex-linux-{s}/vendor/{s}/bin/codex", .{ pkg, arch[0], arch[1] }),
-        try std.fmt.allocPrint(arena, "{s}/vendor/{s}/bin/codex", .{ pkg, arch[1] }),
-        try std.fmt.allocPrint(arena, "{s}/vendor/{s}/codex/codex", .{ pkg, arch[1] }),
-    };
-    for (cands) |c| {
-        var t = (try fileTool(arena, io, l, c, true)) orelse continue;
-        if (!isElf(t.real)) continue;
-        t.version = try packageVersion(arena, l, pkg);
-        return t;
-    }
-    return null;
-}
-
-/// `"version"` from `<pkg>/package.json`, validated as a short version
-/// string. The file is opened O_NOFOLLOW|O_NONBLOCK, must be a regular file
-/// (as root: owned by root or the invoking user) and at most 256 KiB is read.
-pub fn packageVersion(arena: std.mem.Allocator, l: Lookup, pkg: []const u8) error{OutOfMemory}!?[]const u8 {
-    const p = try std.fs.path.join(arena, &.{ pkg, "package.json" });
-    const data = (try readCapped(arena, l, p, 256 * 1024)) orelse return null;
-    const V = struct { version: []const u8 = "" };
-    const v = std.json.parseFromSliceLeaky(V, arena, data, .{ .ignore_unknown_fields = true }) catch return null;
-    if (v.version.len == 0 or v.version.len > 64) return null;
-    for (v.version) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '+')) return null;
-    return v.version;
-}
-
-/// Open `p` O_NOFOLLOW|O_NONBLOCK, require a regular file with an accepted
-/// owner, read at most `cap` bytes (a longer file: null).
-pub fn readCapped(arena: std.mem.Allocator, l: Lookup, p: []const u8, cap: usize) error{OutOfMemory}!?[]const u8 {
-    const fd = openNoFollow(arena, p, false) orelse return null;
-    defer _ = linux.close(fd);
-    const st = fdStat(fd) orelse return null;
-    if (!linux.S.ISREG(st.mode) or !l.ownerOk(st.uid)) return null;
-    if (st.size > cap) return null;
-    const buf = try arena.alloc(u8, cap + 1);
-    var n: usize = 0;
-    while (n < buf.len) {
-        const r = linux.read(fd, buf[n..].ptr, buf.len - n);
-        if (linux.errno(r) != .SUCCESS) return null;
-        if (r == 0) break;
-        n += r;
-    }
-    if (n > cap) return null;
-    return buf[0..n];
 }
 
 const FdStat = struct { mode: u32, uid: u32, size: u64 };
@@ -316,37 +229,6 @@ test "find: real host lookup never fails, and git-less PATH finds no git" {
     try testing.expect(none.git == null and none.ssh == null and none.claude == null);
 }
 
-test "findCodex: npm wrapper layout resolves to the native binary and package version" {
-    var a = std.heap.ArenaAllocator.init(testing.allocator);
-    defer a.deinit();
-    const ar = a.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = testing.io;
-    const arch = switch (@import("builtin").cpu.arch) {
-        .x86_64 => .{ "x64", "x86_64-unknown-linux-musl" },
-        .aarch64 => .{ "arm64", "aarch64-unknown-linux-musl" },
-        else => return error.SkipZigTest,
-    };
-    const nat = try std.fmt.allocPrint(ar, "pkg/node_modules/@openai/codex-linux-{s}/vendor/{s}/bin", .{ arch[0], arch[1] });
-    try tmp.dir.createDirPath(io, nat);
-    try tmp.dir.createDirPath(io, "pkg/bin");
-    try tmp.dir.createDirPath(io, "bin");
-    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/package.json", .data = "{\"name\":\"@openai/codex\",\"version\":\"0.171.0\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/bin/codex.js", .data = "#!/usr/bin/env node\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(ar, &.{ nat, "codex" }), .data = "\x7fELF fake" });
-    const base = try tmp.dir.realPathFileAlloc(io, ".", ar);
-    for ([_][]const u8{ "pkg/bin/codex.js", try std.fs.path.join(ar, &.{ nat, "codex" }) }) |f| {
-        const fp = try std.fs.path.join(ar, &.{ base, f });
-        _ = std.os.linux.chmod(try ar.dupeZ(u8, fp), 0o755);
-    }
-    try tmp.dir.symLink(io, try std.fs.path.join(ar, &.{ base, "pkg/bin/codex.js" }), "bin/codex", .{});
-    const t = (try findCodex(ar, io, .{ .path_env = try std.fs.path.join(ar, &.{ base, "bin" }) })).?;
-    try testing.expect(std.mem.endsWith(u8, t.real, "/bin/codex"));
-    try testing.expect(std.mem.indexOf(u8, t.real, "vendor") != null);
-    try testing.expectEqualStrings("0.171.0", t.version.?);
-}
-
 test "certs: only PEM certificates under the cert roots" {
     try testing.expect(certPathAllowed("/etc/ssl/certs/ca-certificates.crt"));
     try testing.expect(certPathAllowed("/usr/share/ca-certificates/x.crt"));
@@ -358,36 +240,9 @@ test "certs: only PEM certificates under the cert roots" {
     try testing.expectError(error.NotCertificates, checkCertPem("-----BEGIN CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n"));
 }
 
-test "readCapped: no symlinks, regular files only, size cap, owner check as root" {
-    var a = std.heap.ArenaAllocator.init(testing.allocator);
-    defer a.deinit();
-    const ar = a.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = testing.io;
-    try tmp.dir.writeFile(io, .{ .sub_path = "p.json", .data = "{\"version\":\"1.2.3\"}" });
-    try tmp.dir.symLink(io, "p.json", "link.json", .{});
-    try tmp.dir.createDirPath(io, "d");
-    const base = try tmp.dir.realPathFileAlloc(io, ".", ar);
-    const l: Lookup = .{};
-    try testing.expect((try readCapped(ar, l, try std.fs.path.join(ar, &.{ base, "p.json" }), 1024)) != null);
-    try testing.expect((try readCapped(ar, l, try std.fs.path.join(ar, &.{ base, "link.json" }), 1024)) == null);
-    try testing.expect((try readCapped(ar, l, try std.fs.path.join(ar, &.{ base, "d" }), 1024)) == null);
-    try testing.expect((try readCapped(ar, l, try std.fs.path.join(ar, &.{ base, "p.json" }), 4)) == null);
-    // Privileged lookup refuses a file owned by someone else.
-    const st = try tmp.dir.statFile(io, "p.json", .{});
-    _ = st;
-    const mine = std.os.linux.getuid();
-    const strict: Lookup = .{ .privileged = true, .invoking_uid = null };
-    const got = try readCapped(ar, strict, try std.fs.path.join(ar, &.{ base, "p.json" }), 1024);
-    try testing.expectEqual(mine == 0, got != null);
-    const foreign: Lookup = .{ .privileged = true, .invoking_uid = mine };
-    try testing.expect((try readCapped(ar, foreign, try std.fs.path.join(ar, &.{ base, "p.json" }), 1024)) != null);
-}
-
 test "find: configured claude path is the only one used" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
-    const h = try find(a.allocator(), testing.io, .{ .claude_path = "/nonexistent-a2image/claude", .codex_path = "/nonexistent-a2image/codex" });
-    try testing.expect(h.claude == null and h.codex == null);
+    const h = try find(a.allocator(), testing.io, .{ .claude_path = "/nonexistent-a2image/claude" });
+    try testing.expect(h.claude == null);
 }

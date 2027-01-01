@@ -183,7 +183,7 @@ pub fn forget(m: *Modules, name: []const u8) void {
 
 /// The instance's effective policy. A record naming a network that is no
 /// longer in the config, or one whose `owners` no longer lists the
-/// instance's owner (a reload), falls back to deny (never wider).
+/// instance's owner (a config change), falls back to deny (never wider).
 pub fn policyOf(m: *Modules, name: []const u8) Policy {
     return effectivePolicy(&m.cfg, netName(m, name), m.owners.get(name) orelse linux.geteuid());
 }

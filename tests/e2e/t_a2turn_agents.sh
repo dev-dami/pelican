@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
 # Process hygiene: no kill by name on this shared host.
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
-# a2-turn: Claude Code and Codex as per-turn agents in Pelican instances,
+# a2-turn: Claude Code as a per-turn agent in Pelican instances,
 # against a real daemon and the local mock LLM (tests/e2e/a2_agent_mock.js).
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_a2turn_agents.sh             # root: full rung
 #   PELICAN=/path/to/pelican bash tests/e2e/t_a2turn_agents.sh --rootless  # root re-runs it as temp user pta2t<pid>: light rung
 #
-# Per agent (claude, codex): spawn --agent; turn 1 -> session saved in the
+# The claude leg: spawn --agent; turn 1 -> session saved in the
 # instance's agent.json; the mock's tool call runs a shell command in the
 # instance (side effect in the workspace); turn 2 resumes the same session
 # (the mock's request log shows turn 1's prompt in turn 2's history); no
 # process left in the instance between turns; hibernate + resume, then
 # turn 3 still resumes. Claude also: a second concurrent turn waits in the
-# admission queue (a2-admit) and then runs, and a turn whose tool hangs is killed at its timeout with its whole
+# is refused as busy, and a turn whose tool hangs is killed at its timeout with its whole
 # process tree. The fake API key reaches the mock but never the daemon log,
 # the instance meta or the journal.
 # Creates: mktemp dirs, cgroup /sys/fs/cgroup/pelican-test-a2turn-<pid>
 # (root), users ptsb<pid> (sandbox) / pta2t<pid> (--rootless); removes
 # exactly those. No real API is called (fake keys, 127.0.0.1 only).
-# SKIP (exit 0) when node, claude or codex is missing.
+# SKIP (exit 0) when node, or claude is missing.
 set -uo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PELICAN="${PELICAN:-$repo/zig-out/bin/pelican}"
@@ -28,15 +28,8 @@ MOCK="${A2T_MOCK:-$repo/tests/e2e/a2_agent_mock.js}"
 
 find_bins() {
   command -v node >/dev/null || return 1
-  CL="${A2T_CLAUDE:-}"; CX="${A2T_CODEX:-}"
+  CL="${A2T_CLAUDE:-}";
   if [[ -z $CL ]]; then command -v claude >/dev/null || return 1; CL="$(readlink -f "$(command -v claude)")"; fi
-  if [[ -z $CX ]]; then
-    command -v codex >/dev/null || return 1
-    local js; js="$(readlink -f "$(command -v codex)")"
-    CX="$(dirname "$js")/../node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
-    [[ -x $CX ]] || CX="$js"
-    CX="$(readlink -f "$CX")"
-  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -45,7 +38,7 @@ find_bins() {
 # ---------------------------------------------------------------------------
 if [[ "${1:-}" == "--rootless" ]]; then
   [[ $(id -u) -eq 0 ]] || { echo "t_a2turn: --rootless is run as root" >&2; exit 2; }
-  find_bins || { echo "SKIP: needs node, claude, codex"; exit 0; }
+  find_bins || { echo "SKIP: needs node, claude"; exit 0; }
   command -v setpriv >/dev/null || { echo "SKIP: no setpriv"; exit 0; }
   rl_user="pta2t$$"; rl_user="${rl_user:0:31}"; rl_created=0 rl_cg="/sys/fs/cgroup/pelican-test-a2turn-rl-$$" rl_cg_created=0
   rl_work="$(mktemp -d /tmp/pelican-a2turn-rl-XXXX)"
@@ -65,14 +58,6 @@ if [[ "${1:-}" == "--rootless" ]]; then
   cp "$PELICAN" "$rl_work/bin/pelican"; cp "${BASH_SOURCE[0]}" "$rl_work/bin/t.sh"; cp "$MOCK" "$rl_work/bin/mock.js"
   # Same filesystem: a hard link costs nothing (claude is ~400 MB).
   ln "$CL" "$rl_work/bin/claude" 2>/dev/null || cp "$CL" "$rl_work/bin/claude"
-  # codex finds its helpers next to it: link its whole vendored package dir.
-  cxpkg="$(dirname "$(dirname "$CX")")"
-  if [[ -f $cxpkg/codex-package.json ]]; then
-    cp -al "$cxpkg" "$rl_work/codexpkg" 2>/dev/null || cp -a "$cxpkg" "$rl_work/codexpkg"
-    rl_cx="$rl_work/codexpkg/bin/codex"
-  else
-    ln "$CX" "$rl_work/bin/codex" 2>/dev/null || cp "$CX" "$rl_work/bin/codex"; rl_cx="$rl_work/bin/codex"
-  fi
   chmod 755 "$rl_work" "$rl_work/bin"; chmod 644 "$rl_work/bin/mock.js"
   chown "$rl_user:" "$rl_work/home"
   mkdir "$rl_cg" && rl_cg_created=1 && echo 768M >"$rl_cg/memory.max"
@@ -80,12 +65,12 @@ if [[ "${1:-}" == "--rootless" ]]; then
   bash -c 'echo $$ >"$1/cgroup.procs"; shift; exec "$@"' _ "$rl_cg" \
     setpriv --reuid "$rl_user" --regid "$(id -g "$rl_user")" --clear-groups \
     env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$rl_work/home" A2T_WORK_PARENT="$rl_work/home" \
-    A2T_CLAUDE="$rl_work/bin/claude" A2T_CODEX="$rl_cx" A2T_MOCK="$rl_work/bin/mock.js" \
+    A2T_CLAUDE="$rl_work/bin/claude" A2T_MOCK="$rl_work/bin/mock.js" \
     PELICAN="$rl_work/bin/pelican" bash "$rl_work/bin/t.sh"
   exit $?
 fi
 
-find_bins || { echo "SKIP: needs node, claude, codex"; exit 0; }
+find_bins || { echo "SKIP: needs node, claude"; exit 0; }
 is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
 work="$(mktemp -d "${A2T_WORK_PARENT:-/tmp}/pelican-a2turn-XXXX")"; chmod 755 "$work"
 export PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_DIR="$work/run"
@@ -124,7 +109,7 @@ notok() { n=$((n + 1)); failed=$((failed + 1)); echo "not ok $n - $*"; }
 check() { local what="$1"; shift; if "$@"; then ok "$what"; else notok "$what"; return 1; fi; }
 diag()  { sed 's/^/# /' <<<"$*"; }
 P()     { timeout 120 "$PELICAN" "$@"; }
-echo "# t_a2turn: uid=$(id -u) work=$work claude=$CL codex=$CX"
+echo "# t_a2turn: uid=$(id -u) work=$work claude=$CL"
 
 PORT=$((21000 + $$ % 20000))
 REQLOG="$reqlog" PORT=$PORT STREAM_SECS=1 setsid node "$MOCK" >"$work/mock.log" 2>&1 </dev/null &
@@ -132,9 +117,9 @@ mock_pid=$!
 for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.1; done
 mockset() { (exec 3<>/dev/tcp/127.0.0.1/$PORT; printf 'GET %s HTTP/1.0\r\n\r\n' "$1" >&3; cat <&3 >/dev/null); }
 
-key_cl="sk-ant-fake-$$-$RANDOM-claudekey"; key_cx="sk-fake-$$-$RANDOM-openaikey"
-printf '%s\n' "$key_cl" >"$work/etc/claude.key"; printf '%s\n' "$key_cx" >"$work/etc/openai.key"
-chmod 600 "$work/etc/claude.key" "$work/etc/openai.key"
+key_cl="sk-ant-fake-$$-$RANDOM-claudekey"
+printf '%s\n' "$key_cl" >"$work/etc/claude.key"
+chmod 600 "$work/etc/claude.key"
 cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
 [instance]
 memory_min = "32MiB"
@@ -151,14 +136,11 @@ $([[ $is_root -eq 1 ]] && echo "sandbox_user = \"$sb\"")
 
 [agents]
 claude = "$CL"
-codex = "$CX"
 claude_base_url = "http://127.0.0.1:$PORT"
-codex_base_url = "http://127.0.0.1:$PORT/v1"
 turn_timeout = "120s"
 
 [agents.creds]
 claude_api_key_file = "$work/etc/claude.key"
-openai_api_key_file = "$work/etc/openai.key"
 
 [agents.gateway]
 # a2-creds: the base URLs above are the gateway's upstreams; plain http only
@@ -183,7 +165,7 @@ diag "rung: $rung"
 agent_procs() {
   # Root: everything in any instance cgroup of this run (not by uid: the
   # host may run unrelated processes under the uid useradd picks).
-  if [[ $is_root -eq 1 ]]; then find "$cg" -path "*/i-*" -name cgroup.procs -exec cat {} + 2>/dev/null; else pgrep -f "^($CL|$CX)( |$)" 2>/dev/null; fi
+  if [[ $is_root -eq 1 ]]; then find "$cg" -path "*/i-*" -name cgroup.procs -exec cat {} + 2>/dev/null; else pgrep -f "^$CL( |$)" 2>/dev/null; fi
   pgrep -f "dev/null -s 3$$" 2>/dev/null
 }
 procs_of() {
@@ -201,12 +183,9 @@ meta_session() { sed -n 's/.*"\(harness_\)\{0,1\}session":"\([^"]*\)".*/\2/p' "$
 # Last LLM request whose body mentions $1: does it also carry $2 (history)?
 history_has() { grep -F -- "$1" "$reqlog" | tail -1 | grep -qF -- "$2"; }
 
-leg() { # $1 = claude|codex  $2 = instance name
+leg() { # $1 = claude  $2 = instance name
   local kind=$1 i=$2 out rc s1 s2 s3
-  # codex 0.171 sends no tools for a model it does not know: name a real one
-  # (also checks that the recorded model reaches the CLI).
-  local model=(); [[ $kind == codex ]] && model=(--model gpt-5.1-codex)
-  out="$(P spawn "$i" --agent "$kind" "${model[@]}" 2>&1)"; check "$kind: spawn $i --agent $kind ${model[*]}" test $? -eq 0 || diag "$out"
+  out="$(P spawn "$i" --agent "$kind" 2>&1)"; check "$kind: spawn $i --agent $kind" test $? -eq 0 || diag "$out"
   mockset "/__set?cmd=echo%20side-effect-$kind%20%3E%20marker-$kind.txt"
   out="$(P turn "$i" "first-$kind-$$ look around" 2>"$work/$i.t1.err")"; rc=$?
   check "$kind: turn 1 exits 0" test $rc -eq 0 || { diag "$out"; diag "$(cat "$work/$i.t1.err")"; diag "$(tail -15 "$logf")"; }
@@ -234,18 +213,20 @@ leg() { # $1 = claude|codex  $2 = instance name
 }
 
 leg claude c1
-leg codex x1
 
 # --- claude: busy, timeout --------------------------------------------------
+# always=1: an old session streams the full slow reply again, not a 1 s one.
 mockset "/__set?secs=4"
+mockset "/__set?always=1"
 P turn c1 "slow-$$" >/dev/null 2>&1 &
 bg=$!
 sleep 1.5
 out="$(P turn c1 "concurrent-$$" 2>&1)"; rc=$?
-# a2-admit: one turn at a time per instance; a second one waits its turn.
-queued_then_ran() { [[ $1 -eq 0 ]] && grep -q '^\[queued\]' <<<"$2"; }
-check "a second concurrent turn on the same instance queues behind the first, then runs" queued_then_ran $rc "$out" || diag "$out"
+# One turn at a time per instance: a second one is refused.
+refused_busy() { [[ $1 -ne 0 ]] && grep -q 'a turn is already running' <<<"$2"; }
+check "a second concurrent turn on the same instance is refused while the first runs" refused_busy $rc "$out" || diag "$out"
 wait $bg
+mockset "/__set?always=0"
 mockset "/__set?secs=1"
 # A fresh session: the mock only asks for a tool when the history has no tool result yet.
 P spawn c2 --agent claude >/dev/null 2>&1
@@ -300,8 +281,7 @@ check "no agent process left after destroy killed the turn" test -z "$(agent_pro
 
 # --- prompt over one argv element (dx-limits) ----------------------------------
 # Inline prompts stop at limits.max_prompt (124 KiB) with the upload hint; the
-# same prompt by upload (turn --prompt-file) reaches claude on stdin. The
-# argv-only refusal for configured adapters is checked in t_dx_harness.sh.
+# same prompt by upload (turn --prompt-file) reaches claude on stdin.
 big="$(head -c 128000 /dev/zero | tr '\0' a)"
 out="$(P turn c3 "$big" 2>&1)"; rc=$?
 check "an inline prompt over limits.max_prompt is refused with the upload hint" test $rc -ne 0 -a -n "$(grep 'limits.max_prompt' <<<"$out" | grep 'upload')" || diag "rc=$rc ${out:0:300}"
@@ -322,17 +302,16 @@ rm -f "$PELICAN_DATA_DIR/instances/c3/workspace/big"
 
 # --- credentials --------------------------------------------------------------
 check "the mock saw the configured claude key" grep -qF "\"key\":\"$key_cl\"" "$reqlog"
-check "the mock saw the configured openai key" grep -qF "\"key\":\"$key_cx\"" "$reqlog"
-check "no key in the daemon log" bash -c "! grep -qF -e '$key_cl' -e '$key_cx' '$logf'"
+check "no key in the daemon log" bash -c "! grep -qF -e '$key_cl' '$logf'"
 check "no key in instance meta or the journal (data dir minus agent homes)" \
-  bash -c "! grep -rlF -e '$key_cl' -e '$key_cx' --exclude-dir=agent '$PELICAN_DATA_DIR'"
+  bash -c "! grep -rlF -e '$key_cl' --exclude-dir=agent '$PELICAN_DATA_DIR'"
 
 out="$(P turn nosuch "hi" 2>&1)"; check "turn on a missing instance fails cleanly" grep -q "not_found" <<<"$out" || diag "$out"
 P spawn plain >/dev/null 2>&1
 out="$(P turn plain "hi" 2>&1)"; check "turn on a non-agent instance says how to make one" grep -q "spawn <name> --agent" <<<"$out" || diag "$out"
 out="$(P spawn bad --agent gemini 2>&1)"; check "spawn --agent with an unknown kind is refused" grep -q "unknown agent" <<<"$out" || diag "$out"
 
-for i in c1 c2 c3 x1 plain; do P destroy "$i" >/dev/null 2>&1; done
+for i in c1 c2 c3 plain; do P destroy "$i" >/dev/null 2>&1; done
 check "no agent CLI or tool process left running" test -z "$(agent_procs)"
 if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(grep -av "^ " "$logf" | tail -40)"; fi
 echo "1..$n"

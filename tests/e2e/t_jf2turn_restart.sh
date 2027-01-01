@@ -16,7 +16,7 @@
 # CLI printed its session id never bricks the instance (session not saved
 # or healed); a stored session with no session file is dropped with a
 # notice; an evicted (not user-hibernated) instance is resumed by a turn;
-# an OOM-killed turn says "out of memory (memory_max ...)"; a full data dir
+# an OOM-killed turn says "This peck reached its memory limit"; a full data dir
 # says "no space left on device (data dir ...)"; a client cannot forge
 # `<i>.agent.*` events.
 # Creates: mktemp dir (a 512 MiB tmpfs mounted on its data dir), cgroup
@@ -240,6 +240,51 @@ check "a turn with a lost stored session heals and works" test $rc -eq 0 || diag
 check "... with a notice saying the session could not be resumed" grep -q 'cannot be resumed' <<<"$out"
 check "... and a fresh session is stored" test -n "$(meta_session d3)" -a "$(meta_session d3)" != "$bogus"
 
+# --- a lost session the CLI itself reports: one agent.result per turn --------------
+# The session file is there (so the turn resumes it) but holds nothing claude
+# can resume: claude prints a failed result, and the turn is retried.
+lose_session() {
+  local mf sk=session lost="11111111-dead-beef-0000-000000000000" f
+  mf="$(meta_file d3)"; [[ $mf == */sessions/default.json ]] && sk=harness_session
+  f="$(ls "$PELICAN_DATA_DIR"/instances/d3/agent/.claude/projects/*/*.jsonl | head -1)"
+  : >"${f%/*}/$lost.jsonl"; chown --reference="$f" "${f%/*}/$lost.jsonl"
+  sed -i "s/\"$sk\":\"[^\"]*\"/\"$sk\":\"$lost\"/" "$mf"
+  # A refused retry leaves no session in the file at all.
+  grep -q "$lost" "$mf" || sed -i "s/}\$/,\"$sk\":\"$lost\"}/" "$mf"
+}
+lost_seen() { grep -c 'has no record of session' "$logf"; }
+results() { grep -c '"topic":"d3.agent.result"' "$1"; }
+# The refusal of the retry: the API key goes away while the first try runs.
+hide_key_when_running() {
+  for _ in $(seq 200); do [[ -n $(inst_procs d3) ]] && break; sleep 0.02; done
+  mv "$work/etc/claude.key" "$work/etc/claude.key.away"
+}
+# Waits for the turn's result (up to 50 s, a busy box is slow to start claude
+# twice), then 3 s more for a second one that must not come.
+journaled() {
+  for _ in $(seq 250); do [[ $(results "$work/d3.ev") -ge 1 ]] && break; sleep 0.2; done
+  sleep 3; kill "$aw" 2>/dev/null; wait "$aw" 2>/dev/null; results "$work/d3.ev"
+}
+follow() { "$PELICAN" await d3.agent.result --count 0 --timeout 60s --json >"$work/d3.ev" 2>&1 & aw=$!; sleep 0.5; }
+for mode in attached detached; do
+  for retry in works refused; do
+    lose_session; follow; seen="$(lost_seen)"
+    if [[ $mode == detached ]]; then P turn d3 "lost-$mode-$retry-$$" --detach >/dev/null 2>&1
+    else P turn d3 "lost-$mode-$retry-$$" --json >"$work/d3.out" 2>&1 & bg=$!; fi
+    [[ $retry == refused ]] && hide_key_when_running
+    [[ $mode == attached ]] && wait "$bg"
+    got="$(journaled)"
+    [[ $retry == refused ]] && mv "$work/etc/claude.key.away" "$work/etc/claude.key"
+    check "lost session, $mode, retry $retry: claude reported it lost" test "$(lost_seen)" -gt "$seen"
+    check "lost session, $mode, retry $retry: one agent.result" test "$got" = 1 || diag "got=$got $(cat "$work/d3.ev" | head -c 1500)"
+    if [[ $retry == refused ]]; then
+      check "... and it says the retry was refused" grep -q 'retry with a fresh one was refused' "$work/d3.ev"
+    else
+      check "... and it is the retry's success" grep -q '"ok":true' "$work/d3.ev"
+    fi
+  done
+done
+
 # --- evicted by the daemon vs hibernated by the user ------------------------------
 P hibernate d2 >/dev/null 2>&1
 out="$(P turn d2 "user-hib-$$" 2>&1)"
@@ -257,7 +302,7 @@ check "emit of <name>.agent.* is refused even with no such instance" grep -qi "d
 P spawn d4 --agent claude --memory 160M >/dev/null 2>&1
 mockset "/__set?cmd=head%20-c%20600M%20%2Fdev%2Fzero%20%7C%20tail%20%3E%2Fdev%2Fnull"
 out="$(P turn d4 "oom-$$" 2>&1)"; rc=$?
-check "an OOM-killed turn says out of memory with memory_max" test $rc -ne 0 -a -n "$(grep 'out of memory (memory_max' <<<"$out")" || diag "rc=$rc ${out:0:600}"
+check "an OOM-killed turn names the memory limit" test $rc -ne 0 -a -n "$(grep 'This peck reached its memory limit of 160 MiB' <<<"$out")" || diag "rc=$rc ${out:0:600}"
 mockset "/__set?cmd=true"
 
 # --- full data dir -----------------------------------------------------------------
@@ -287,30 +332,14 @@ check "... until the first scan releases it" test -n "$got" || diag "${out:0:400
 
 for i in d1 d2 d3 d4; do P destroy "$i" >/dev/null 2>&1; done
 
-# --- no cgroup (the cgroup root is not a cgroup): pid record path ---------------
+# --- no cgroup (the cgroup root is not a cgroup): nothing runs uncapped -------
 stop_daemon TERM
 mkdir -p "$work/nocg"; CGROOT="$work/nocg"
 check "daemon starts without an instance cgroup tree" start_daemon || diag "$(tail -20 "$logf")"
 P spawn n1 --agent claude >/dev/null 2>&1
-mockset "/__set?secs=8"; mockset "/__set?always=1"
-P turn n1 "nocg-$$" >"$work/nocg.out" 2>&1 &
-bg=$!
-rec="$PELICAN_RUN_DIR/instance-pid-n1"
-for _ in $(seq 100); do [[ -s $rec ]] && break; sleep 0.1; done
-check "a cgroup-less turn with no egress and no gateway commits its pid record" test -s "$rec" || diag "$(cat "$work/nocg.out"; tail -5 "$logf")"
-cli_pid="$(awk '{print $3}' "$rec" 2>/dev/null)"
-sleep 1.5
-stop_daemon KILL
-wait $bg 2>/dev/null
-check "the cgroup-less CLI outlives the killed daemon (precondition)" kill -0 "${cli_pid:-0}" 2>/dev/null
-mockset "/__set?secs=1"; mockset "/__set?always=0"
-check "daemon restarts without cgroups after a mid-turn SIGKILL" start_daemon || diag "$(tail -20 "$logf")"
-gone=0; for _ in $(seq 30); do kill -0 "${cli_pid:-0}" 2>/dev/null || { gone=1; break; }; sleep 0.1; done
-check "the cgroup-less orphan turn was killed from its pid record" test $gone -eq 1
-check "... and recorded as failed" bash -c "grep -q 'agent instance n1: its interrupted turn is recorded as failed' '$logf'"
-out="$(P turn n1 "nocg-after-$$" 2>&1)"; check "the next cgroup-less turn works" test $? -eq 0 || diag "${out:0:400}"
+out="$(P turn n1 "nocg-$$" 2>&1)"; rc=$?
+check "without cgroups a turn is refused: no memory cap can be enforced" test $rc -ne 0 -a -n "$(grep 'cannot enforce a peck' <<<"$out")" || diag "rc=$rc ${out:0:400}"
 P destroy n1 >/dev/null 2>&1
-[[ -n ${cli_pid:-} ]] && kill -KILL "$cli_pid" 2>/dev/null
 check "no process left in any instance cgroup" test -z "$(find "$cg" -path '*/i-*' -name cgroup.procs -exec cat {} + 2>/dev/null)"
 if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(grep -av '^ ' "$logf" | tail -40)"; fi
 echo "1..$n"

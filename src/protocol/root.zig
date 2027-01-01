@@ -10,7 +10,6 @@
 //!   chunk     {"v":1,"id":7,"chunk":{"stream":"stdout","data":"<base64>"}}
 //! Events and chunks are streamed before the final response of request `id`.
 const std = @import("std");
-pub const metrics = @import("metrics.zig");
 
 /// Bump on any incompatible change. Peers reject other versions.
 pub const version: u32 = 1;
@@ -33,7 +32,7 @@ pub const max_raw: usize = 16 << 20;
 pub const max_depth: usize = 32;
 
 /// Request methods. CLI primitives map 1:1 (see src/main.zig routes).
-/// Wire names are the tag names, except `config_reload` = "config.reload".
+/// Wire names are the tag names, except the dotted ones.
 pub const Method = enum {
     spawn,
     exec,
@@ -41,25 +40,17 @@ pub const Method = enum {
     write,
     emit,
     await,
-    checkpoint,
     hibernate,
     @"resume",
     destroy,
     list,
     status,
-    config_reload,
     shutdown,
     ping,
     /// Version handshake; must be the first request on a connection.
     hello,
     /// One agent turn (card a2-turn): streams `<inst>.agent.*` events.
     turn,
-    /// Compact numbers for `pelican top` / `pelican metrics` (card c4-top).
-    metrics,
-    /// Roll an instance back to one of its checkpoints (card d5-fork).
-    restore,
-    /// A new instance from a checkpoint or the current state (card d5-fork).
-    fork,
     /// Named processes of an instance (card dx-env, feature `proc`).
     proc_start,
     proc_list,
@@ -74,8 +65,6 @@ pub const Method = enum {
     session_open,
     session_list,
     session_close,
-    /// Disk GC of agent session transcripts (card c4-gc, feature `gc`).
-    gc,
     /// Streamed uploads (card dx-limits, feature `uploads`): a prompt or a
     /// workspace file sent in chunks, resumable by offset.
     upload_begin,
@@ -90,9 +79,8 @@ pub const Method = enum {
     /// Let a peck reach one more domain.
     peck_allow,
 
-    /// Dotted wire names (`config.reload`, `proc.start`, `upload.begin`, ...).
+    /// Dotted wire names (`proc.start`, `upload.begin`, ...).
     const dotted = [_]struct { m: Method, w: []const u8 }{
-        .{ .m = .config_reload, .w = "config.reload" },
         .{ .m = .proc_start, .w = "proc.start" },
         .{ .m = .proc_list, .w = "proc.list" },
         .{ .m = .proc_attach, .w = "proc.attach" },
@@ -130,7 +118,7 @@ pub const Method = enum {
 
 /// Features this daemon implements (hello/status `features`; ADR 0002
 /// "protocol negotiation"): dx-limits, dx-env, dx-net.
-pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "ports", "gc" };
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "ports" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -161,13 +149,6 @@ pub const code = struct {
     pub const no_program = "no_program";
     /// An agent turn ended without a result (card a2-turn).
     pub const turn_failed = "turn_failed";
-    /// config.reload loaded a valid config but some changed settings are
-    /// not live (the message lists each and why); the rest are applied.
-    pub const not_applied = "not_applied";
-    /// config.reload loaded a valid config and nothing failed, but some
-    /// settings are pending (a governor shrink waiting for usage to drop,
-    /// running instances on the old launch policy, a needed restart).
-    pub const apply_pending = "apply_pending";
 };
 
 /// Lifecycle event names the daemon publishes as `<instance>.<verb>`.
@@ -586,19 +567,10 @@ const ParamRule = struct { method: Method, key: []const u8, kind: ParamKind };
 /// await.timeout_ms must not become an indefinite wait. JSON null is
 /// absent; fields a method does not read are ignored.
 const param_rules = [_]ParamRule{
-    .{ .method = .metrics, .key = "rows", .kind = .boolean },
     .{ .method = .spawn, .key = "name", .kind = .string },
     .{ .method = .exec, .key = "name", .kind = .string },
     .{ .method = .read, .key = "name", .kind = .string },
     .{ .method = .write, .key = "name", .kind = .string },
-    .{ .method = .checkpoint, .key = "name", .kind = .string },
-    .{ .method = .checkpoint, .key = "checkpoint", .kind = .string },
-    .{ .method = .checkpoint, .key = "op", .kind = .string },
-    .{ .method = .restore, .key = "name", .kind = .string },
-    .{ .method = .restore, .key = "checkpoint", .kind = .string },
-    .{ .method = .fork, .key = "name", .kind = .string },
-    .{ .method = .fork, .key = "new", .kind = .string },
-    .{ .method = .fork, .key = "checkpoint", .kind = .string },
     .{ .method = .hibernate, .key = "name", .kind = .string },
     .{ .method = .@"resume", .key = "name", .kind = .string },
     .{ .method = .destroy, .key = "name", .kind = .string },
@@ -610,9 +582,6 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "agent", .kind = .string },
     .{ .method = .spawn, .key = "model", .kind = .string },
     .{ .method = .spawn, .key = "tools", .kind = .str_array },
-    .{ .method = .spawn, .key = "mcp", .kind = .str_array },
-    .{ .method = .spawn, .key = "hooks", .kind = .string },
-    .{ .method = .spawn, .key = "settings", .kind = .string },
     .{ .method = .spawn, .key = "network", .kind = .string },
     .{ .method = .port_forward, .key = "instance", .kind = .string },
     .{ .method = .port_forward, .key = "port", .kind = .uint },
@@ -674,8 +643,6 @@ const param_rules = [_]ParamRule{
     .{ .method = .session_list, .key = "instance", .kind = .string },
     .{ .method = .session_close, .key = "instance", .kind = .string },
     .{ .method = .session_close, .key = "session", .kind = .string },
-    .{ .method = .gc, .key = "instance", .kind = .string },
-    .{ .method = .gc, .key = "dry_run", .kind = .boolean },
     .{ .method = .turn, .key = "prompt_upload", .kind = .string },
     .{ .method = .turn, .key = "wake", .kind = .boolean },
     .{ .method = .exec, .key = "wake", .kind = .boolean },
@@ -862,8 +829,6 @@ fn roundTrip(arena: std.mem.Allocator, msg: Message) !Message {
 test "version and method names are stable" {
     try testing.expectEqual(@as(u32, 1), version);
     try testing.expectEqualStrings("resume", @tagName(Method.@"resume"));
-    try testing.expectEqualStrings("config.reload", Method.config_reload.wireName());
-    try testing.expectEqual(Method.config_reload, Method.fromWire("config.reload").?);
     try testing.expectEqual(Method.await, Method.fromWire("await").?);
     try testing.expect(Method.fromWire("nope") == null);
     try testing.expectEqual(Method.proc_start, Method.fromWire("proc.start").?);
@@ -885,9 +850,9 @@ test "request round trip keeps id, method and params" {
     var p = Obj.init(a);
     try p.str(a, "name", "web");
     try p.int(a, "memory", 256 << 20);
-    const m = try roundTrip(a, .{ .request = .{ .id = 42, .method = .config_reload, .params = p.value() } });
+    const m = try roundTrip(a, .{ .request = .{ .id = 42, .method = .status, .params = p.value() } });
     try testing.expectEqual(@as(u64, 42), m.request.id);
-    try testing.expectEqual(Method.config_reload, m.request.method);
+    try testing.expectEqual(Method.status, m.request.method);
     try testing.expectEqualStrings("web", getStr(m.request.params, "name").?);
     try testing.expectEqual(@as(u64, 256 << 20), getU64(m.request.params, "memory").?);
 }
@@ -1044,4 +1009,9 @@ test "topic matching" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "round2-services: removed methods are unknown" {
+    for ([_][]const u8{ "checkpoint", "restore", "fork", "metrics", "gc", "config.reload" }) |w|
+        try testing.expect(Method.fromWire(w) == null);
 }

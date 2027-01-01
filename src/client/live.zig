@@ -196,6 +196,7 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         try ctx.err.print("\r\npelican: {s}\n", .{try peck.plainMessage(a, parsed.id, e)});
         return 1;
     }
+    if (protocol.getStr(r.result orelse .null, "message")) |why| try ctx.err.print("\r\npelican: {s}\n", .{why});
     return exitCode(r.result);
 }
 

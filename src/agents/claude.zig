@@ -17,10 +17,8 @@ pub const default_tools = [_][]const u8{ "Bash", "Edit", "Write", "Read", "Noteb
 /// `CLAUDE_CONFIG_DIR`, relative to the agent's home.
 pub const config_dir = ".claude";
 
-/// d5-mcp: the `--mcp-config` file (relative to the home), written only
-/// when the turn has MCP servers. Not `.mcp.json` in the workspace: the
-/// instance can write that file, so claude never reads it (see `argv`).
-pub const mcp_file = config_dir ++ "/pelican-mcp.json";
+/// The `--mcp-config` file an earlier version wrote: removed before a launch.
+pub const stale_mcp_file = config_dir ++ "/pelican-mcp.json";
 
 /// d5-mcp r1: flags on every turn so a turn cannot plant configuration for
 /// the next one. The workspace is instance-writable, and claude would load
@@ -54,36 +52,17 @@ pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, paths: root.Paths) error{
     try out.appendSlice(a, &.{ paths.bin, "-p", "--output-format", "stream-json", "--verbose" });
     if (spec.partial) try out.append(a, "--include-partial-messages");
     try out.appendSlice(a, &isolation_flags);
-    // `=`: --mcp-config is variadic; one attached value swallows nothing.
-    if (spec.mcp.len > 0) try out.append(a, try std.fmt.allocPrint(a, "--mcp-config={s}/{s}", .{ paths.home, mcp_file }));
     try out.appendSlice(a, &.{ "--permission-mode", "dontAsk" });
-    var tools = spec.allowed_tools orelse &default_tools;
-    if (spec.mcp.len > 0) {
-        // The operator configured these servers: their tools are allowed
-        // (`mcp__<server>` covers every tool of that server). Claude 2.1.333
-        // defers MCP tools behind ToolSearch (observed: the first request
-        // offers ToolSearch, not mcp__*), so that read-only tool is allowed too.
-        const has_ts = for (tools) |x| {
-            if (std.mem.eql(u8, x, "ToolSearch")) break true;
-        } else false;
-        const extra: usize = spec.mcp.len + @intFromBool(!has_ts);
-        const all = try a.alloc([]const u8, tools.len + extra);
-        @memcpy(all[0..tools.len], tools);
-        for (spec.mcp, 0..) |m, i| all[tools.len + i] = try std.fmt.allocPrint(a, "mcp__{s}", .{m.name});
-        if (!has_ts) all[all.len - 1] = "ToolSearch";
-        tools = all;
-    }
+    const tools = spec.allowed_tools orelse &default_tools;
     if (tools.len > 0) {
         // One comma-joined value: a variadic flag must not swallow the next args.
         try out.appendSlice(a, &.{ "--allowedTools", try std.mem.join(a, ",", tools) });
     }
     if (spec.session) |id| {
         try out.appendSlice(a, &.{ "--resume", id });
-        if (spec.fork_session) try out.append(a, "--fork-session");
     }
     if (spec.model) |m| try out.appendSlice(a, &.{ "--model", m });
     if (spec.max_turns) |n| try out.appendSlice(a, &.{ "--max-turns", try std.fmt.allocPrint(a, "{d}", .{n}) });
-    try out.appendSlice(a, spec.extra_args);
     if (!spec.prompt_stdin) try out.appendSlice(a, &.{ "--", root.argPrompt(spec.prompt) });
     return out.toOwnedSlice(a);
 }
@@ -112,7 +91,6 @@ pub fn env(a: std.mem.Allocator, spec: root.TurnSpec, home: []const u8, creds: r
         .none => {},
         .api_key => |k| try out.append(a, .{ .name = "ANTHROPIC_API_KEY", .value = k, .secret = true }),
         .oauth_token => |t| try out.append(a, .{ .name = "CLAUDE_CODE_OAUTH_TOKEN", .value = t, .secret = true }),
-        .codex_auth_json => return error.CredsMismatch,
     }
     return out.toOwnedSlice(a);
 }
@@ -121,31 +99,15 @@ pub fn env(a: std.mem.Allocator, spec: root.TurnSpec, home: []const u8, creds: r
 /// after 30 days would break `--resume` for idle agents) and repeat the quiet
 /// env so a manual `claude` inside the instance behaves the same. Only known
 /// keys: `-p` silently ignores a settings file that fails validation.
-/// d5-mcp: an operator settings fragment is merged in (deep, objects merge;
-/// `native.checkSettings` refuses the security keys first), then `"hooks"`.
-/// A fragment claude rejects makes `-p` ignore the whole file.
-/// With MCP servers, `pelican-mcp.json` (see `mcp_file`).
-pub fn homeFiles(a: std.mem.Allocator, spec: root.TurnSpec, creds: root.Creds) root.Error![]const root.File {
-    if (creds == .codex_auth_json) return error.CredsMismatch;
+pub fn homeFiles(a: std.mem.Allocator) error{OutOfMemory}![]const root.File {
     var s: std.json.ObjectMap = .empty;
     try s.put(a, "cleanupPeriodDays", .{ .integer = 3650 });
     var env_o: std.json.ObjectMap = .empty;
     for (quiet_env) |e| try env_o.put(a, e.name, .{ .string = e.value });
     try s.put(a, "env", .{ .object = env_o });
-    if (spec.settings) |text| {
-        var why: []const u8 = "";
-        const frag = try root.native.checkSettings(a, .claude, text, &why) orelse return error.InvalidSpec;
-        try root.native.mergeInto(a, &s, frag);
-    }
-    if (spec.hooks) |h| {
-        const v = std.json.parseFromSliceLeaky(std.json.Value, a, h, .{}) catch return error.InvalidSpec;
-        if (v != .object) return error.InvalidSpec;
-        try s.put(a, "hooks", v);
-    }
-    var files: std.ArrayList(root.File) = .empty;
     const settings = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = s }, .{ .whitespace = .indent_2 });
+    var files: std.ArrayList(root.File) = .empty;
     try files.append(a, .{ .path = config_dir ++ "/settings.json", .contents = try std.mem.concat(a, u8, &.{ settings, "\n" }) });
-    if (spec.mcp.len > 0) try files.append(a, .{ .path = mcp_file, .contents = try root.native.claudeMcpJson(a, spec.mcp) });
     return files.toOwnedSlice(a);
 }
 

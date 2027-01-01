@@ -335,10 +335,12 @@ fn wake(ctx: *Ctx, c: *Client, name: []const u8, state: []const u8) anyerror![]c
     if (!sleeps(state)) return state;
     var p = protocol.Obj.init(ctx.arena);
     try p.str(ctx.arena, "name", name);
-    _ = c.call(ctx.arena, .@"resume", p.value()) catch null;
+    const resumed = c.call(ctx.arena, .@"resume", p.value()) catch null;
     const r = try callOk(ctx, c, .list, null);
-    if (rowNamed(r, name)) |row| return protocol.getStr(row, "state") orelse "?";
-    return "?";
+    const now = if (rowNamed(r, name)) |row| protocol.getStr(row, "state") orelse "?" else "?";
+    // Still asleep: say why (a full server), not what the next step would say.
+    if (sleeps(now)) if (resumed) |x| if (x.@"error") |e| return die(ctx, "{s}", .{e.message});
+    return now;
 }
 
 // ---- verbs ----

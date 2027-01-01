@@ -41,18 +41,20 @@ const File = struct {
     agent: []const u8,
     model: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
-    /// d5-mcp: the session's own MCP servers, hooks and settings fragment.
-    mcp: ?[]const @import("../agents/root.zig").McpServer = null,
-    hooks: ?[]const u8 = null,
-    settings: ?[]const u8 = null,
     harness_session: ?[]const u8 = null,
-    /// d5-fork: the next turn resumes `harness_session` as a fork.
-    fork_session: bool = false,
     usage_requests: u64 = 0,
     usage_input_tokens: u64 = 0,
     usage_output_tokens: u64 = 0,
     usage_day: u64 = 0,
     usage_day_tokens: u64 = 0,
+};
+
+/// Fields of older files that were removed (`turn.removedState`).
+const Removed = struct {
+    mcp: ?std.json.Value = null,
+    hooks: ?std.json.Value = null,
+    settings: ?std.json.Value = null,
+    fork_session: bool = false,
 };
 
 /// Session names: `[a-z0-9-]{1,32}`, not starting with '-'.
@@ -76,11 +78,7 @@ pub fn encode(a: std.mem.Allocator, name: []const u8, m: turn.Meta) ![]u8 {
         .agent = m.kind,
         .model = m.model,
         .tools = m.tools,
-        .mcp = m.mcp,
-        .hooks = m.hooks,
-        .settings = m.settings,
         .harness_session = m.session,
-        .fork_session = m.fork_session,
         .usage_requests = m.usage_requests,
         .usage_input_tokens = m.usage_input_tokens,
         .usage_output_tokens = m.usage_output_tokens,
@@ -93,17 +91,16 @@ pub fn encode(a: std.mem.Allocator, name: []const u8, m: turn.Meta) ![]u8 {
 /// Parse a v2 session file; null = malformed, another version, or a name
 /// that does not match `name`.
 pub fn decode(a: std.mem.Allocator, name: []const u8, bytes: []const u8) ?turn.Meta {
-    const f = std.json.parseFromSliceLeaky(File, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    const f = std.json.parseFromSliceLeaky(File, a, bytes, opts) catch return null;
     if (f.v != 2 or !std.mem.eql(u8, f.session, name) or !validAgent(f.agent)) return null;
+    const old = std.json.parseFromSliceLeaky(Removed, a, bytes, opts) catch return null;
     return .{
         .kind = f.agent,
         .model = f.model,
         .tools = f.tools,
-        .mcp = f.mcp,
-        .hooks = f.hooks,
-        .settings = f.settings,
         .session = f.harness_session,
-        .fork_session = f.fork_session,
+        .refused = turn.removedState(f.agent, old.mcp, old.hooks, old.settings, old.fork_session),
         .usage_requests = f.usage_requests,
         .usage_input_tokens = f.usage_input_tokens,
         .usage_output_tokens = f.usage_output_tokens,
@@ -112,7 +109,7 @@ pub fn decode(a: std.mem.Allocator, name: []const u8, bytes: []const u8) ?turn.M
     };
 }
 
-/// Adapter names (ADR §2): `[a-z][a-z0-9-]{0,31}`.
+/// A stored agent name: `[a-z][a-z0-9-]{0,31}` (older pecks have others).
 pub fn validAgent(s: []const u8) bool {
     if (s.len == 0 or s.len > 32 or s[0] < 'a' or s[0] > 'z') return false;
     for (s) |c| switch (c) {
@@ -146,9 +143,14 @@ pub fn read(m: *Modules, a: std.mem.Allocator, inst: []const u8, name: []const u
     if (!validName(name)) return null;
     var pb: [192]u8 = undefined;
     const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/sessions/{s}.json", .{ inst, name }) catch return null;
-    if (readAt(m, a, rel)) |bytes| return decode(a, name, bytes);
-    if (std.mem.eql(u8, name, default_name)) return turn.readLegacyMeta(m, a, inst);
-    return null;
+    var meta = blk: {
+        if (readAt(m, a, rel)) |bytes| break :blk decode(a, name, bytes) orelse return null;
+        if (!std.mem.eql(u8, name, default_name)) return null;
+        break :blk turn.readLegacyMeta(m, a, inst) orelse return null;
+    };
+    // The refusal names the peck: it is shown away from any request for it.
+    if (meta.refused) |why| meta.refused = std.fmt.allocPrint(a, "peck '{s}': {s}", .{ inst, why }) catch why;
+    return meta;
 }
 
 /// The instance's sessions: names (sorted), at most `max_sessions`.
@@ -219,6 +221,8 @@ fn ensureDir(m: *Modules, inst: []const u8) !void {
 /// `default` retires a v0.2 `agent.json` once the new file is in place.
 pub fn write(m: *Modules, a: std.mem.Allocator, inst: []const u8, name: []const u8, meta: turn.Meta) !void {
     if (!validName(name)) return error.BadPath;
+    // A refused record stays on disk as it is.
+    if (meta.refused != null) return error.RemovedSession;
     try ensureDir(m, inst);
     const blob = try encode(a, name, meta);
     var tb: [200]u8 = undefined;
@@ -312,23 +316,21 @@ test "session file round trip and name check" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const m: turn.Meta = .{ .kind = "codex", .model = "o4", .session = "abc-1", .fork_session = true, .hooks = "{}", .usage_requests = 3, .usage_day = 9, .usage_day_tokens = 70 };
+    const m: turn.Meta = .{ .kind = "claude", .model = "o4", .session = "abc-1", .usage_requests = 3, .usage_day = 9, .usage_day_tokens = 70 };
     const b = try encode(a, "review", m);
     try std.testing.expect(std.mem.indexOf(u8, b, "\"v\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, b, "\"harness_session\":\"abc-1\"") != null);
     const back = decode(a, "review", b).?;
-    try std.testing.expectEqualStrings("codex", back.kind);
+    try std.testing.expectEqualStrings("claude", back.kind);
     try std.testing.expectEqualStrings("abc-1", back.session.?);
     try std.testing.expectEqual(@as(u64, 70), back.usage_day_tokens);
-    // Every agent.json field survives (fork lineage, hooks).
-    try std.testing.expect(back.fork_session);
-    try std.testing.expectEqualStrings("{}", back.hooks.?);
+    try std.testing.expect(back.refused == null);
     // A file renamed to another session's name is refused.
     try std.testing.expect(decode(a, "other", b) == null);
     try std.testing.expect(decode(a, "review", "{\"v\":1,\"session\":\"review\",\"agent\":\"claude\"}") == null);
     try std.testing.expect(decode(a, "review", "not json") == null);
     const sm = toSessionMeta("review", back);
-    try std.testing.expectEqualStrings("codex", sm.agent);
+    try std.testing.expectEqualStrings("claude", sm.agent);
     try std.testing.expectEqualStrings("abc-1", sm.harness_session.?);
 }
 

@@ -18,132 +18,48 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     try t.expectEqualStrings("/etc/pelican/claude.key", cfg.agents.@"creds.claude_api_key_file");
     // jf2-author r1: relative key paths are refused (daemon and doctor
     // would resolve them against different working directories).
-    try f.bad("[agents]\ncreds.openai_api_key_file = \"keys/k\"\n", 2, "must be an absolute path");
-    const dotted = try f.ok("[agents]\ncreds.openai_api_key_file = \"/k\"\n");
-    try t.expectEqualStrings("/k", dotted.agents.@"creds.openai_api_key_file");
+    try f.bad("[agents]\ncreds.claude_api_key_file = \"keys/k\"\n", 2, "must be an absolute path");
+    const dotted = try f.ok("[agents]\ncreds.claude_api_key_file = \"/k\"\n");
+    try t.expectEqualStrings("/k", dotted.agents.@"creds.claude_api_key_file");
     var aw: std.Io.Writer.Allocating = .init(f.a());
     try c.writeToml(&cfg, &aw.writer);
     const again = try f.ok(aw.written());
     try t.expect(!c.diff(&cfg, &again).any());
 }
 
-test "dx-harness: [agents.<name>] adapter tables, built-in command alias, validation" {
+test "round2-gateway: old provider, secret and project tables fail to load, and no value is printed" {
     var f = Fx.init();
     defer f.deinit();
-    const cfg = try f.ok(
-        \\[agents]
-        \\turn_timeout = "90s"
-        \\[agents.creds]
-        \\claude_api_key_file = "/k"
-        \\[agents.claude]
-        \\command = "/opt/claude"
-        \\[agents.aider]
-        \\command = "/opt/aider/bin/aider"
-        \\args = ["--yes-always", "--message-file", "{prompt_file}"]
-        \\resume_args = ["--restore-chat-history", "--message-file", "{prompt_file}"]
-        \\env = ["AIDER_ANALYTICS=false"]
-        \\protocol = "text"
-        \\prompt = "file"
-        \\session_id = "none"
-        \\result = "exit-code"
-        \\max_line = "64KiB"
-        \\[agents.pytest]
-        \\command = "python3"
-        \\args = ["-m", "pytest", "-q", "{prompt}"]
-        \\protocol = "text"
-        \\result = "exit-code"
-        \\
-    );
-    try t.expectEqual(@as(usize, 1), f.d.warnings.len); // agents.turn_timeout
-    // [agents.claude] command is the v0.2 path key; no adapter entry.
-    try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
-    try t.expectEqualStrings("/k", cfg.agents.@"creds.claude_api_key_file");
-    try t.expectEqual(@as(usize, 2), cfg.agent_adapters.len);
-    const ai = cfg.agent_adapters[0];
-    try t.expectEqualStrings("aider", ai.name);
-    try t.expectEqualStrings("{prompt_file}", ai.args[2]);
-    try t.expectEqualStrings("text", ai.protocol);
-    try t.expectEqual(@as(u64, 64 * 1024), ai.max_line);
-    try t.expectEqualStrings("pelican-jsonl", (try f.ok("[agents.x]\ncommand = \"/x\"\n")).agent_adapters[0].protocol);
-    // Dump round-trips.
-    var aw: std.Io.Writer.Allocating = .init(f.a());
-    try c.writeToml(&cfg, &aw.writer);
-    const again = try f.ok(aw.written());
-    try t.expect(!c.diff(&cfg, &again).any());
-    // The legacy scalar still works alone.
-    try t.expectEqualStrings("/c", (try f.ok("[agents]\ncodex = \"/c\"\n")).agents.codex);
-    try f.bad("[agents.claude]\ncommand = \"/c\"\nargs = [\"x\"]\n", 3, "takes only 'command'");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprotocol = \"text\"\n", 0, "result = \"exit-code\"");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprotocol = \"claude-stream-json\"\n", 3, "built-in claude/codex parser");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprotocol = \"pelican_jsonl\"\n", 3, "protocol must be");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nargs = [\"{prompt_file}\"]\n", 3, "'{prompt_file}' is not a placeholder");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nargs = [\"{shell}\"]\n", 3, "'{shell}'");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nenv = [\"1A=b\"]\n", 3, "NAME=value");
-    try f.bad("[agents.x]\ncommand = \"bin/x\"\n", 2, "absolute path or a bare program name");
-    try f.bad("[agents.x]\nargs = [\"a\"]\n", 0, "needs command");
-    try f.bad("[agents.Bad]\ncommand = \"/x\"\n", 0, "adapter name");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nsession = \"persistent\"\n", 0, "prompt = \"stdin\"");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"openai\"\n", 3, "serve the claude / codex adapters only");
+    const old = [_][]const u8{
+        "[providers.anthropic]\ngrant = [\"owner:1000\"]\n",
+        "[providers.anthropic]\n",
+        "[providers.or]\nupstream = \"https://sk-very-secret\"\n",
+        "[providers]\n",
+        "providers.anthropic.grant = [\"owner:1000\"]\n",
+        "providers = {}\n",
+        "providers.anthropic = {}\n",
+        "providers = { anthropic = { grant = [] } }\n",
+        "[secrets.k]\nfile = \"/sk-very-secret\"\n",
+        "[secrets.k]\n",
+        "secrets = {}\n",
+        "secrets.k.from_env = \"sk-very-secret\"\n",
+        "[projects.web]\nowners = [\"1000\"]\n",
+        "[projects]\n",
+        "projects.web = {}\n",
+    };
+    for (old) |text| {
+        var d: c.Diag = .{};
+        try t.expectError(error.InvalidConfig, c.parseDiag(f.a(), text, &d));
+        try t.expect(std.mem.indexOf(u8, d.msg, "This config uses old provider grants or secrets. This Pelican serves Claude only. Review those permissions before removing them.") != null);
+        try t.expect(std.mem.indexOf(u8, d.msg, "sk-very-secret") == null);
+    }
+    try f.bad("[agents]\ngateway.extra_paths = [\"POST /openai/v1/batches\"]\n", 2, "METHOD /anthropic/<path>");
+    try f.bad("[agents]\ngateway.extra_paths = [\"POST /anthropicx/v1/batches\"]\n", 2, "METHOD /anthropic/<path>");
+    _ = try f.ok("[agents]\ngateway.extra_paths = [\"POST /anthropic/v1/messages/batches\"]\n");
 }
 
-test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
-    var f = Fx.init();
-    defer f.deinit();
-    const good =
-        \\[projects.web]
-        \\owners = ["1000", "alice"]
-        \\[secrets.k]
-        \\file = "/etc/k"
-        \\grant = ["project:web"]
-        \\[providers.or]
-        \\preset = "openrouter"
-        \\secret = "k"
-        \\instance_requests_per_day = 2
-        \\models = ["a/b"]
-        \\[agents.x]
-        \\command = "/x"
-        \\provider = "or"
-        \\key_env = "K"
-        \\base_url_env = "B"
-        \\
-    ;
-    const cf = try f.ok(good);
-    try t.expectEqual(@as(usize, 1), cf.providers.len);
-    try t.expectEqualStrings("openrouter", cf.providers[0].preset);
-    try t.expectEqual(@as(u64, 2), cf.providers[0].instance_requests_per_day);
-    try t.expectEqualStrings("project:web", cf.secrets[0].grant[0]);
-    try f.bad("[providers.p]\nupstream = \"https://h\"\n", 0, "needs secret");
-    try f.bad("[secrets.s]\nfile = \"/x\"\n", 0, "needs grant");
-    try f.bad("[secrets.s]\nfile = \"/x\"\nfrom_env = \"V\"\ngrant = [\"*\"]\n", 2, "exactly one of file");
-    try f.bad("[secrets.s]\nkind = \"env\"\nfile = \"/x\"\ngrant = [\"*\"]\n", 2, "never placed inside");
-    try f.bad("[secrets.s]\nkind = \"git-token\"\nfile = \"/x\"\ngrant = [\"*\"]\n", 0, "needs 1 to 16 hosts");
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"team:x\"]\n", 3, "grant entry");
-    try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://ollama.lan:1/v1\"\n", 3, "IP address you write down");
-    _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:11434/v1\"\n");
-    try f.bad("[providers.p]\npreset = \"nope\"\n", 2, "preset must be");
-    try f.bad("[providers.anthropic]\nupstream = \"https://h\"\n", 2, "built-in provider takes only");
-    _ = try f.ok("[providers.anthropic]\ninstance_tokens_per_day = 5\ngrant = [\"owner:1000\"]\n");
-    try f.bad("[secrets.k]\nfile = \"/k\"\ngrant = [\"*\"]\n[providers.p]\nupstream = \"https://h\"\nsecret = \"k\"\nheaders = [\"Authorization: x\"]\n", 7, "Name: value");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"nope\"\n", 3, "is not configured");
-    // r1: projects are declared; instance: takes the unique id; agent: only narrows.
-    try t.expectEqualStrings("alice", cf.projects[0].owners[1]);
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"project:web\"]\n", 3, "grant entry");
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"instance:web-1\"]\n", 3, "16-hex id");
-    _ = try f.ok("[secrets.s]\nfile = \"/x\"\ngrant = [\"instance:0123456789abcdef\"]\n");
-    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"agent:aider\"]\n", 3, "agent: alone");
-    _ = try f.ok("[secrets.s]\nfile = \"/x\"\ngrant = [\"agent:aider\", \"owner:1000\"]\n");
-    try f.bad("[projects.web]\nowners = []\n", 2, "needs 1 to 64 owners");
-    try f.bad("[projects.web]\nowners = [\"Bad Name\"]\n", 2, "not a uid or a user name");
-    // usage = "none" cannot carry a token budget.
-    try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_tokens_per_day = 5\n", 4, "token budget cannot be enforced");
-    _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_requests_per_day = 5\n");
-    // codex auth.json mode: OpenAI controls cannot hold.
-    try f.bad("[agents]\ncreds.codex_auth_json_file = \"/a\"\n[providers.openai]\nmodels = [\"gpt-5\"]\n", 0, "switch to the gateway key mode");
-    _ = try f.ok("[agents]\ncreds.codex_auth_json_file = \"/a\"\ncreds.openai_api_key_file = \"/k\"\n[providers.openai]\nmodels = [\"gpt-5\"]\n");
-}
-
-const GiB: u64 = 1 << 30;
-const MiB: u64 = 1 << 20;
+const MiB = 1 << 20;
+const GiB = 1 << 30;
 
 const Fx = struct {
     arena: std.heap.ArenaAllocator,
@@ -190,14 +106,8 @@ const arch_example =
     \\memory_default = "1GiB"
     \\memory_min = "32MiB"
     \\memory_max = "4GiB"
-    \\memory_elastic = true
     \\cpu_weight = 100
     \\storage_max = "5GiB"
-    \\
-    \\[scheduler]
-    \\memory_high_watermark = 0.85
-    \\memory_low_watermark = 0.65
-    \\preemption = true
     \\
     \\[hibernation]
     \\enabled = true
@@ -217,7 +127,6 @@ test "defaults are the documented ones" {
     try t.expectEqual(6 * GiB, d.host.memory);
     try t.expectEqual(@as(u32, 1000), d.runtime.max_instances);
     try t.expectEqual(c.Network.deny, d.security.network);
-    try t.expectEqual(@as(u64, 0), d.governor.park_after_ms);
     try t.expectEqual(@as(u64, 300_000), d.hibernation.idle_timeout_ms);
     try t.expect(!d.limits.auto_wake);
 }
@@ -232,11 +141,9 @@ test "every documented key parses" {
     try t.expectEqualStrings("/var/lib/sail", cfg.runtime.data_dir);
     try t.expectEqual(32 * MiB, cfg.instance.memory_min);
     try t.expectEqual(@as(u64, 15_000), cfg.hibernation.idle_timeout_ms);
-    try t.expectEqual(c.Compression.lz4, cfg.hibernation.compression);
     // Same values as the defaults apart from data_dir.
     var want: c.Config = .{};
     want.runtime.data_dir = "/var/lib/sail";
-    want.scheduler.preemption = true; // the §2 example predates the default change
     want.hibernation.idle_timeout_ms = 15_000; // so does its idle_timeout (default now 5m)
     try t.expect(!c.diff(&want, &cfg).any());
 }
@@ -248,27 +155,8 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     try t.expect(!d.security.allow_host_exec);
     try t.expectEqualStrings("pelican-sandbox", d.security.sandbox_user);
     try t.expectEqual(@as(?[]const u8, null), d.security.socket_group);
-    try t.expect(!d.scheduler.preemption);
-    try t.expectEqual(c.HardLimitMode.overcommit, d.scheduler.hard_limit_mode);
-    try t.expectEqual(@as(u64, 10_000), d.scheduler.cooldown_ms);
-    try t.expectEqual(@as(f64, 0.10), d.scheduler.lend_reserve);
-    try t.expectEqual(@as(u64, 60_000), d.scheduler.backfill_window_ms);
-    try t.expectEqual(@as(u64, 180_000), d.scheduler.head_timeout_ms);
-    try t.expectEqual(@as(u64, 30_000), d.scheduler.resume_backoff_ms);
-    try t.expectEqual(@as(u32, 3), d.scheduler.calm_ticks);
-    try t.expect(!d.hibernation.suspend_enabled);
 
     const text =
-        \\[scheduler]
-        \\hard_limit_mode = "strict"
-        \\cooldown = "5s"
-        \\lend_reserve = 0
-        \\backfill_window = "30s"
-        \\head_timeout = "0s"
-        \\resume_backoff = "1m"
-        \\calm_ticks = 5
-        \\[hibernation]
-        \\suspend_enabled = true
         \\[security]
         \\allow_host_exec = true
         \\sandbox_user = "agents"
@@ -277,13 +165,6 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     ;
     const cfg = try f.ok(text);
     try t.expectEqual(@as(usize, 0), f.d.warnings.len);
-    try t.expectEqual(c.HardLimitMode.strict, cfg.scheduler.hard_limit_mode);
-    try t.expectEqual(@as(u64, 5_000), cfg.scheduler.cooldown_ms);
-    try t.expectEqual(@as(f64, 0), cfg.scheduler.lend_reserve);
-    try t.expectEqual(@as(u64, 0), cfg.scheduler.head_timeout_ms);
-    try t.expectEqual(@as(u64, 60_000), cfg.scheduler.resume_backoff_ms);
-    try t.expectEqual(@as(u32, 5), cfg.scheduler.calm_ticks);
-    try t.expect(cfg.hibernation.suspend_enabled);
     try t.expect(cfg.security.allow_host_exec);
     try t.expectEqualStrings("agents", cfg.security.sandbox_user);
     try t.expectEqualStrings("pelican", cfg.security.socket_group.?);
@@ -292,7 +173,6 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     var aw: std.Io.Writer.Allocating = .init(f.a());
     try c.writeToml(&d, &aw.writer);
     try t.expect(std.mem.indexOf(u8, aw.written(), "socket_group") == null);
-    try t.expect(std.mem.indexOf(u8, aw.written(), "head_timeout = \"3m\"\n") != null);
     const again = try f.ok(aw.written());
     try t.expect(!c.diff(&d, &again).any());
     var aw2: std.Io.Writer.Allocating = .init(f.a());
@@ -303,11 +183,6 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     const set = try c.setText(f.a(), "[security]\nnetwork = \"deny\"\n", "security.socket_group", "pelican", &f.d);
     try t.expectEqualStrings("pelican", (try f.ok(set)).security.socket_group.?);
 
-    try f.bad("[scheduler]\nlend_reserve = 1.0\n", 2, "scheduler.lend_reserve must be in [0, 1)");
-    try f.bad("[scheduler]\nlend_reserve = -0.1\n", 2, "lend_reserve");
-    try f.bad("[scheduler]\nhead_timeout = \"30s\"\n", 2, "must be 0 (never) or at least scheduler.backfill_window");
-    try f.bad("[scheduler]\ncalm_ticks = 0\n", 2, "calm_ticks must be at least 1");
-    try f.bad("[scheduler]\nhard_limit_mode = \"lenient\"\n", 2, "one of: \"overcommit\" \"strict\"");
     try f.bad("[security]\nsandbox_user = \"\"\n", 2, "security.sandbox_user must be a user name");
     try f.bad("[security]\nuid_range = \"100000\"\n", 2, "security.uid_range must be");
     try f.bad("[security]\nuid_range = \"10:65536\"\n", 2, "security.uid_range must be");
@@ -315,7 +190,7 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     try f.bad("[security]\nuid_range = \"4294967000:1000\"\n", 2, "security.uid_range must be");
     try f.bad("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/../x\"]\n", 2, "agents.gateway.extra_paths");
     try f.bad("[agents.gateway]\nextra_paths = [\"post /openai/v1/files\"]\n", 2, "upper-case method");
-    _ = try f.ok("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/messages/batches\", \"GET /openai/v1/files\"]\n");
+    _ = try f.ok("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/messages/batches\", \"GET /anthropic/v1/files\"]\n");
     try t.expectEqual(@as(u64, 8 << 20), (try f.ok("")).agents.@"gateway.max_request_body");
     try t.expectEqual(@as(u64, 32 << 20), (try f.ok("[agents.gateway]\nmax_request_body = \"32MiB\"\n")).agents.@"gateway.max_request_body");
     try f.bad("[agents.gateway]\nmax_request_body = \"1KiB\"\n", 2, "between 64KiB and 32MiB");
@@ -347,11 +222,11 @@ test "dump round-trips" {
 test "unknown keys warn, do not fail" {
     var f = Fx.init();
     defer f.deinit();
-    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[providers.p]\nupstream = \"https://x.example\"\nauth = \"none\"\nextra = true\n");
+    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[future.p]\nextra = true\n");
     try t.expectEqual(6 * GiB, cfg.host.memory);
     try t.expectEqual(@as(usize, 3), f.d.warnings.len);
     try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "2:1: unknown key 'host.memroy'") != null);
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[2], "providers.p.extra") != null);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[2], "future.p.extra") != null);
 }
 
 test "type errors carry the key position" {
@@ -365,7 +240,7 @@ test "type errors carry the key position" {
     try f.bad("[runtime]\nmax_instances = 4294967296\n", 2, "fits in u32");
     try f.bad("[security]\nnetwork = \"open\"\n", 2, "one of: \"deny\" \"allow\" \"host\"");
     try f.bad("[host]\ncpu = \"3\"\n", 2, "a number");
-    try f.bad("[providers.p]\nextra_calls = \"POST /x\"\n", 2, "array of strings");
+    try f.bad("[security]\negress_allow = \"api.anthropic.com\"\n", 2, "array of strings");
     try f.bad("[host]\nmemory = \"6GiB\" junk\n", 2, "expected end of line");
 }
 
@@ -384,9 +259,6 @@ test "validation rules" {
     try f.bad("[instance]\nmemory_default = \"8GiB\"\n", 2, "memory_default (8GiB) exceeds instance.memory_max (4GiB)");
     try f.bad("[instance]\nmemory_min = \"2GiB\"\n", 2, "memory_min (2GiB) exceeds instance.memory_default");
     try f.bad("[host]\nmemory = \"2GiB\"\n", 0, "memory_max (4GiB) exceeds the host budget");
-    try f.bad("[scheduler]\nmemory_low_watermark = 0.9\n", 2, "0 < scheduler.memory_low_watermark");
-    try f.bad("[scheduler]\nmemory_high_watermark = 1.0\n", 0, "< 1");
-    try f.bad("[scheduler]\nmemory_low_watermark = 0.0\n", 2, "watermarks");
     try f.bad("[runtime]\nmax_active_instances = 2000\n", 2, "exceeds runtime.max_instances");
     try f.bad("[runtime]\nmax_instances = 0\n", 2, "at least 1");
     try f.bad("[instance]\nmemory_min = \"256MiB\"\nmemory_default=\"1GiB\"\n[runtime]\nmax_active_instances = 64\n", 5, "budget");
@@ -396,11 +268,6 @@ test "validation rules" {
     try f.bad("[instance]\nstorage_max = \"100GiB\"\n", 2, "exceeds host.storage");
     try f.bad("[hibernation]\nidle_timeout = \"0s\"\n", 2, "idle_timeout must be greater");
     // c4-top r1: per-instance series over HTTP need a token.
-    try f.bad("[metrics]\nlisten = \"127.0.0.1:9464\"\nper_instance = true\n", 3, "set metrics.token_file");
-    try f.bad("[metrics]\ntoken_file = \"rel/tok\"\n", 2, "absolute path");
-    try f.bad("[metrics]\nlisten = \"127.0.0.1:9_464\"\n", 2, "numeric host:port");
-    _ = try f.ok("[metrics]\nlisten = \"127.0.0.1:9464\"\nper_instance = true\ntoken_file = \"/etc/pelican/metrics.token\"\n");
-    _ = try f.ok("[metrics]\nper_instance = true\nhost_totals_for_owners = false\n");
     // Disabled hibernation may have a zero timeout.
     _ = try f.ok("[hibernation]\nenabled = false\nidle_timeout = \"0ms\"\n");
 }
@@ -412,9 +279,8 @@ test "getKey formats human values" {
     const cases = [_][2][]const u8{
         .{ "host.memory", "6GiB" },                        .{ "host.cpu", "3.0" },
         .{ "host.network_bandwidth", "100Mbps" },          .{ "hibernation.idle_timeout", "15s" },
-        .{ "security.network", "deny" },                   .{ "scheduler.cooldown", "10s" },
-        .{ "runtime.data_dir", "/var/lib/sail" },          .{ "scheduler.memory_high_watermark", "0.85" },
-        .{ "governor.park_after", "0ns" },                  .{ "limits.auto_wake", "false" },
+        .{ "security.network", "deny" },                   .{ "runtime.data_dir", "/var/lib/sail" },
+        .{ "limits.auto_wake", "false" },
         .{ "instance.swap_max", "0B" },                     .{ "hibernation.idle_timeout", "15s" },
     };
     for (cases) |cs| {
@@ -442,9 +308,9 @@ test "setKey parses each type" {
     try c.setKey(f.a(), &cfg, "hibernation.idle_timeout", "100ms");
     try t.expectEqual(@as(u64, 100), cfg.hibernation.idle_timeout_ms);
     try c.setKey(f.a(), &cfg, "security.network", "allow");
-    try c.setKey(f.a(), &cfg, "instance.memory_elastic", "false");
+    try c.setKey(f.a(), &cfg, "hibernation.enabled", "false");
     try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "host.memory", "lots"));
-    try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "instance.memory_elastic", "yes"));
+    try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "hibernation.enabled", "yes"));
     try t.expectError(error.UnknownKey, c.setKey(f.a(), &cfg, "host.colour", "red"));
     try t.expectError(error.UnknownKey, c.setKey(f.a(), &cfg, "profiles.new.memory_max", "1GiB"));
 }
@@ -533,7 +399,7 @@ test "setText refuses invalid results and invalid files" {
     defer f.deinit();
     try t.expectError(error.InvalidConfig, c.setText(f.a(), "", "instance.memory_max", "8GiB", &f.d));
     try t.expect(std.mem.indexOf(u8, f.d.msg, "exceeds the host budget") != null);
-    try t.expectError(error.InvalidConfig, c.setText(f.a(), "", "scheduler.memory_low_watermark", "0.9", &f.d));
+    try t.expectError(error.InvalidConfig, c.setText(f.a(), "", "instance.pids_max", "0", &f.d));
     try t.expectError(error.InvalidConfig, c.setText(f.a(), "[host\n", "host.cpu", "2", &f.d));
     try t.expect(std.mem.indexOf(u8, f.d.msg, "current file is invalid") != null);
     try t.expectEqual(@as(u32, 1), f.d.line);
@@ -570,11 +436,11 @@ test "setText: [host.future] alone makes host implicit; set host.cpu adds a [hos
 test "inline tables load through the schema; set edits in place, never adds inside" {
     var f = Fx.init();
     defer f.deinit();
-    const text = "host = { cpu = 2, memory = \"8GiB\" }\nproviders = { fix = { upstream = \"https://x.example\", auth = \"none\" } }\n";
+    const text = "host = { cpu = 2, memory = \"8GiB\" }\nruntime = { data_dir = \"/srv/x\" }\n";
     const cfg = try f.ok(text);
     try t.expectEqual(@as(f64, 2.0), cfg.host.cpu);
     try t.expectEqual(8 * GiB, cfg.host.memory);
-    try t.expectEqualStrings("https://x.example", cfg.providers[0].upstream);
+    try t.expectEqualStrings("/srv/x", cfg.runtime.data_dir);
     const out = try c.setText(f.a(), text, "host.cpu", "3", &f.d);
     try t.expect(std.mem.startsWith(u8, out, "host = { cpu = 3.0, memory"));
     try t.expectError(error.InvalidConfig, c.setText(f.a(), text, "host.swap", "1GiB", &f.d));
@@ -904,10 +770,10 @@ test "diff names changed sections" {
     var new = old;
     try t.expect(!c.diff(&old, &new).any());
     try c.setKey(f.a(), &new, "host.memory", "8GiB");
-    try c.setKey(f.a(), &new, "governor.park_after", "30s");
+    try c.setKey(f.a(), &new, "hibernation.idle_timeout", "30s");
     const ch = c.diff(&old, &new);
-    try t.expect(ch.host and ch.governor and ch.any());
-    try t.expect(!ch.runtime and !ch.instance and !ch.scheduler and !ch.hibernation and !ch.security);
+    try t.expect(ch.host and ch.hibernation and ch.any());
+    try t.expect(!ch.runtime and !ch.instance and !ch.security);
     // Strings compare by content, not pointer.
     var x: c.Config = .{};
     x.runtime.data_dir = try f.a().dupe(u8, "/d");
@@ -1052,11 +918,10 @@ test "mutated input never panics" {
     }
 }
 
-test "jf-cli: new defaults: pids_max 4096, swap_max 0, no cross-owner preemption, idle_timeout 5m" {
+test "jf-cli: new defaults: pids_max 4096, swap_max 0, idle_timeout 5m" {
     const cfg: c.Config = .{};
     try t.expectEqual(@as(u32, 4096), cfg.instance.pids_max);
     try t.expectEqual(@as(u64, 0), cfg.instance.swap_max);
-    try t.expect(!cfg.scheduler.cross_owner_preemption);
     try t.expectEqual(@as(u64, 5 * 60 * 1000), cfg.hibernation.idle_timeout_ms);
     var f = Fx.init();
     defer f.deinit();
@@ -1069,13 +934,12 @@ test "jf-cli: new defaults: pids_max 4096, swap_max 0, no cross-owner preemption
 test "jf-cli: swap_max and memory keys take human units; pids_max must be >= 1" {
     var f = Fx.init();
     defer f.deinit();
-    const cfg = try f.ok("[instance]\nswap_max = \"512M\"\npids_max = 100\nmemory_min = \"64M\"\nmemory_default = \"512M\"\nmemory_max = \"1G\"\n[scheduler]\ncross_owner_preemption = true\n");
+    const cfg = try f.ok("[instance]\nswap_max = \"512M\"\npids_max = 100\nmemory_min = \"64M\"\nmemory_default = \"512M\"\nmemory_max = \"1G\"\n");
     try t.expectEqual(512 * MiB, cfg.instance.swap_max);
     try t.expectEqual(@as(u32, 100), cfg.instance.pids_max);
     try t.expectEqual(64 * MiB, cfg.instance.memory_min);
     try t.expectEqual(512 * MiB, cfg.instance.memory_default);
     try t.expectEqual(1 * GiB, cfg.instance.memory_max);
-    try t.expect(cfg.scheduler.cross_owner_preemption);
     try f.bad("[instance]\npids_max = 0\n", 2, "pids_max must be at least 1");
     try f.bad("[instance]\nswap_max = \"lots\"\n", 2, "a size like");
     var cfg2: c.Config = .{};
@@ -1113,19 +977,6 @@ test "d5-migrate: config set agents.claude on the [agents.claude] command form e
     try t.expectEqualStrings("/new", cfg.agents.claude);
 }
 
-test "the scheduler keeps its resource controls and takes no policy selector" {
-    var f = Fx.init();
-    defer f.deinit();
-    const d = try f.ok("");
-    try t.expectEqual(@as(u64, 10_000), d.scheduler.cooldown_ms);
-    // A policy or reservation the daemon no longer applies is refused
-    // (removed.zig). The proposer's socket selected nothing by itself.
-    for ([_][]const u8{ "[scheduler]\npolicy = \"priority\"\n", "[scheduler.reserved.a]\nmemory = \"1GiB\"\n" }) |text|
-        try t.expectError(error.InvalidConfig, f.ok(text));
-    _ = try f.ok("[scheduler.external]\nsocket = \"/run/s.sock\"\n");
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "unknown") != null);
-}
-
 test "a host-mode named network is refused without mentioning removed profiles" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -1133,38 +984,4 @@ test "a host-mode named network is refused without mentioning removed profiles" 
     try t.expectError(error.InvalidConfig, c.parseDiag(ar.allocator(), "[networks.lan]\nmode = \"host\"\n", &d));
     try t.expect(std.mem.indexOf(u8, d.msg, "spawn may not reach the host") != null);
     try t.expect(std.mem.indexOf(u8, d.msg, "profile") == null);
-}
-
-test "c4-gc: [gc] defaults, parse, validation, round trip" {
-    var f = Fx.init();
-    defer f.deinit();
-    const d: c.Config = .{};
-    try t.expect(d.gc.enabled);
-    try t.expectEqual(@as(u32, 30), d.gc.transcript_keep_days);
-    try t.expectEqual(@as(u64, 256 * MiB), d.gc.transcript_max_bytes_per_instance);
-    try t.expectEqual(@as(u32, 7), d.gc.closed_session_keep_days);
-    try t.expectEqual(@as(u64, 3_600_000), d.gc.interval_ms);
-    const cfg = try f.ok(
-        \\[gc]
-        \\enabled = false
-        \\transcript_keep_days = 3
-        \\transcript_max_bytes_per_instance = "64MiB"
-        \\closed_session_keep_days = 1
-        \\interval = "5m"
-        \\
-    );
-    try t.expect(!cfg.gc.enabled);
-    try t.expectEqual(@as(u32, 3), cfg.gc.transcript_keep_days);
-    try t.expectEqual(@as(u64, 64 * MiB), cfg.gc.transcript_max_bytes_per_instance);
-    try t.expectEqual(@as(u32, 1), cfg.gc.closed_session_keep_days);
-    try t.expectEqual(@as(u64, 300_000), cfg.gc.interval_ms);
-    try t.expect(c.diff(&d, &cfg).gc);
-    var aw: std.Io.Writer.Allocating = .init(f.a());
-    try c.writeToml(&cfg, &aw.writer);
-    const again = try f.ok(aw.written());
-    try t.expect(!c.diff(&cfg, &again).any());
-    try f.bad("[gc]\ninterval = \"500ms\"\n", 2, "gc.interval must be at least 1s");
-    try f.bad("[gc]\ntranscript_keep_days = -1\n", 2, "transcript_keep_days");
-    _ = try f.ok("[gc]\ncompress = true\n");
-    try t.expectEqual(@as(usize, 1), f.d.warnings.len);
 }

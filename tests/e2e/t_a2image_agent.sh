@@ -2,7 +2,7 @@
 # Process hygiene: no kill by name on this shared host.
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # a2-image: the built-in `agent` base image (busybox + git + CA certs + ssh/rg,
-# copied from the host with their ELF closure; claude/codex bound at turn time).
+# copied from the host with their ELF closure; claude bound at turn time).
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_a2image_agent.sh             # root: full rung
 #   PELICAN=/path/to/pelican bash tests/e2e/t_a2image_agent.sh --rootless  # root re-runs it as temp user pta2i<pid>
@@ -11,7 +11,7 @@
 # Root (full rung, real daemon, instance on the image):
 #   build agent; size < 50 MB; git init+commit inside an instance; TLS: git
 #   against a local HTTPS server with a test CA (verifies with the CA, refuses
-#   without); the host claude/codex bound at /opt/pelican/agents/<kind> via
+#   without); the host claude bound at /opt/pelican/agents/<kind> via
 #   `image extend --with bind:` start (--version); doctor reports the image.
 # Light rung (rootless): the light rung has no private rootfs, so it builds
 #   the image as the user and runs the copied git through the copied loader
@@ -116,17 +116,9 @@ P()     { timeout 60 "$PELICAN" "$@"; }
 echo "# t_a2image: uid=$(id -u) work=$work"
 
 # Host agent CLIs (root may see them; the rootless temp user usually not).
-claude_bin="" codex_bin=""
+claude_bin=""
 if c="$(command -v claude 2>/dev/null)"; then claude_bin="$(readlink -f "$c")"; fi
 [[ -z "$claude_bin" && -x "$HOME/.local/bin/claude" ]] && claude_bin="$(readlink -f "$HOME/.local/bin/claude")"
-if c="$(command -v codex 2>/dev/null)" || { [[ -x "$HOME/.local/bin/codex" ]] && c="$HOME/.local/bin/codex"; }; then
-  r="$(readlink -f "$c")"
-  if [[ "$(head -c4 "$r" | od -An -c | tr -d ' ')" == *ELF* ]]; then codex_bin="$r"
-  else
-    pkg="$(dirname "$(dirname "$r")")"
-    codex_bin="$(ls "$pkg"/node_modules/@openai/codex-linux-*/vendor/*/bin/codex 2>/dev/null | head -1)"
-  fi
-fi
 
 # --- 1. build ------------------------------------------------------------------
 if out="$(P image build --base agent 2>&1)"; then ok "image build --base agent"; else notok "image build --base agent"; diag "$out"; fi
@@ -139,7 +131,7 @@ missing=""
 for f in bin/busybox bin/sh usr/bin/git usr/lib/git-core/git-remote-http etc/ssl/certs/ca-certificates.crt etc/gitconfig etc/passwd etc/group etc/profile; do
   [[ -e "$L/$f" || -L "$L/$f" ]] || missing+=" $f"
 done
-for d in tmp workspace opt/pelican/agents/claude opt/pelican/agents/codex; do [[ -d "$L/$d" ]] || missing+=" $d/"; done
+for d in tmp workspace opt/pelican/agents/claude; do [[ -d "$L/$d" ]] || missing+=" $d/"; done
 [[ -z "$missing" ]] && ok "layer has git, https helper, certs, passwd, /tmp, agent mountpoints" || notok "layer is missing:$missing"
 [[ -L "$L/usr/lib/git-core/git-remote-https" ]] && ok "git-remote-https links to git-remote-http" || notok "no git-remote-https link"
 grep -q '^root:x:0:0:[^:]*:/workspace:/bin/sh$' "$L/etc/passwd" && ok "passwd: instance user root, HOME=/workspace" || notok "passwd root entry"
@@ -166,7 +158,6 @@ if [[ -n "$claude_bin" && -r "$claude_bin" ]]; then
   # this shell finds (e.g. ~/.local/bin as root) is a named warning.
   grep -Eq "✓ claude: [0-9]|! claude: found at .* but the daemon will not find it" <<<"$dout" && ok "doctor: claude line (daemon view)" || { notok "doctor claude line"; diag "$(grep claude <<<"$dout")"; }
 else grep -q "claude:" <<<"$dout" && ok "doctor: claude line present" || notok "doctor: claude line"; fi
-grep -q "codex:" <<<"$dout" && ok "doctor: codex line present" || notok "doctor: codex line"
 djson="$(P doctor --json 2>&1)"
 grep -q '"agent":{' <<<"$djson" && ok "doctor --json has agent" || notok "doctor --json agent"
 
@@ -178,10 +169,9 @@ fi
 # --- 2. full rung: instances on the image -----------------------------------------
 withs=()
 [[ -n "$claude_bin" ]] && withs+=(--with "bind:$(dirname "$claude_bin"):/opt/pelican/agents/claude")
-[[ -n "$codex_bin" ]] && withs+=(--with "bind:$(dirname "$(dirname "$codex_bin")"):/opt/pelican/agents/codex")
 img=agent
 if [[ ${#withs[@]} -gt 0 ]]; then
-  if out="$(P image extend agent "${withs[@]}" --name agent-clis 2>&1)"; then ok "extend agent with bind: claude/codex"; img=agent-clis
+  if out="$(P image extend agent "${withs[@]}" --name agent-clis 2>&1)"; then ok "extend agent with bind: claude"; img=agent-clis
   else notok "extend agent with bind:"; diag "$out"; fi
   out="$(P image extend agent --with bind:/proc:/proc 2>&1)"; [[ "$out" == *reserved* ]] && ok "bind: onto /proc refused" || { notok "bind: /proc not refused"; diag "$out"; }
   badfail=0
@@ -216,13 +206,13 @@ out="$(X 'id -u; echo $HOME; . /etc/profile; echo $LANG; printf "\303\251" | wc 
 diag "$out"
 [[ "$out" == *C.UTF-8* ]] && ok "profile gives C.UTF-8" || notok "profile LANG in instance"
 out="$(X 'ls /opt/pelican/agents/; test -d /tmp && touch /tmp/x && echo tmp-ok')"
-[[ "$out" == *claude*codex*tmp-ok* ]] && ok "/opt/pelican/agents/{claude,codex} and writable /tmp" || { notok "mountpoints/tmp"; diag "$out"; }
+[[ "$out" == *claude*tmp-ok* ]] && ok "/opt/pelican/agents/claude and writable /tmp" || { notok "mountpoints/tmp"; diag "$out"; }
 
 # Agent CLIs bound at /opt/pelican/agents/<kind> through the image's binds,
 # mounted read-only by the full rung (isolation Rootfs.binds).
 out="$(X 'grep " /opt/pelican/agents/" /proc/self/mountinfo')"
 if [[ $img == agent-clis ]]; then
-  want=claude; [[ -z "$claude_bin" ]] && want=codex
+  want=claude
   if grep -Eq " /opt/pelican/agents/$want ro,nosuid,nodev[, ]" <<<"$out"; then ok "binds mounted read-only, nosuid, nodev"; else notok "bind mount flags"; diag "$out"; fi
 fi
 if [[ -n "$claude_bin" && $img == agent-clis ]]; then
@@ -231,10 +221,6 @@ if [[ -n "$claude_bin" && $img == agent-clis ]]; then
   out="$(X "touch /opt/pelican/agents/claude/x 2>&1 || echo refused")"
   [[ "$out" == *refused* ]] && ok "bound claude dir is read-only" || { notok "bound dir writable"; diag "$out"; }
 else skip "no host claude"; fi
-if [[ -n "$codex_bin" && $img == agent-clis ]]; then
-  out="$(X "/opt/pelican/agents/codex/bin/codex --version")"
-  [[ "$out" == codex-cli* ]] && ok "bound codex starts in the instance: $out" || { notok "bound codex --version in the instance"; diag "$out"; }
-else skip "no host codex"; fi
 
 # A bind whose source is gone must refuse the launch, never start without it.
 mkdir -p "$work/tooldir"; echo t >"$work/tooldir/t"

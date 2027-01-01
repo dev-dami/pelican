@@ -134,16 +134,12 @@ pub const Live = struct {
         gpa.destroy(l);
     }
 
-    /// Save counts `u` (since the start): the provider ledger, the session's
-    /// totals and the instance's day count. Each is "count at start + u", so
+    /// Save counts `u` (since the start): the session's totals and the
+    /// instance's day count. Each is "count at start + u", so
     /// saving again never counts twice.
     /// False: something was not written, so `saved` must not move on.
     fn record(l: *Live, m: *Modules, u: Snapshot) bool {
         var ok = true;
-        egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| {
-            m.say("peck live {s}: cannot save the gateway ledger: {s}", .{ l.instance, @errorName(e) });
-            ok = false;
-        };
         const im = m.st.get(l.instance) catch return ok;
         if (im.created_ms != l.created_ms) return ok;
         var ar = std.heap.ArenaAllocator.init(m.gpa);
@@ -231,8 +227,8 @@ pub fn persistUsage(m: *Modules, now_ms: i64) void {
         if (l.gw == null) continue;
         if (now_ms - l.saved_ms < turn_mod.usage_save_ms) continue;
         l.saved_ms = now_ms;
-        // A key file replaced with no reload: turns read it each time.
-        if (!e.exited) revalidate(m, kv.key_ptr.*, e, false);
+        // A replaced key file: turns read it each time.
+        if (!e.exited) revalidate(m, kv.key_ptr.*, e);
         const snap = (l.gw orelse continue).snapshot();
         if (std.meta.eql(snap, l.saved)) continue;
         m.touch(kv.key_ptr.*);
@@ -399,27 +395,21 @@ fn refuse(a: std.mem.Allocator, c: []const u8, comptime fmt: []const u8, args: a
     return be.fail(R, c, std.fmt.allocPrint(a, fmt, args) catch "live Claude refused");
 }
 
-/// The credential and grants a live Claude's gateway serves now. The strings
-/// are the arena's; `wipe` them once the gateway has its copies.
+/// The credential a live Claude's gateway serves now. The strings are the
+/// arena's; `wipe` them once the gateway has its copies.
 const Grants = struct {
-    routes: []const gateway.ProviderRoute,
-    sx: egress.secrets.Turn,
-    key: []const u8,
+    route: gateway.Route,
     /// The variable that carries the placeholder: it names the login kind.
     token_env: []const u8,
 
     fn wipe(g: *Grants) void {
-        g.sx.wipe();
-        std.crypto.secureZero(u8, @constCast(g.key));
+        std.crypto.secureZero(u8, @constCast(g.route.key));
     }
 
     /// Changes when a running gateway's copy is out of date.
     fn hash(g: *const Grants, m: *Modules) u64 {
         var h = std.hash.Wyhash.init(0);
-        for (g.routes) |r| {
-            std.hash.autoHashStrat(&h, .{ r.name, r.kind, r.route.upstream, r.route.key, r.route.style, r.route.extra_headers, r.calls, r.extra_calls, r.errors, r.meter, r.cap_field, r.cap_insert, r.models, r.hosts, r.builtin }, .Deep);
-            for (r.scopes) |x| std.hash.autoHash(&h, @intFromPtr(x));
-        }
+        std.hash.autoHashStrat(&h, .{ g.route.upstream, g.route.key, g.route.style }, .Deep);
         const ag = m.cfg.agents;
         std.hash.autoHashStrat(&h, .{ ag.@"gateway.extra_paths", ag.@"gateway.max_request_body", ag.max_tokens_per_day }, .Deep);
         return h.final();
@@ -433,57 +423,36 @@ fn resolveGrants(m: *Modules, a: std.mem.Allocator, instance: []const u8, log: b
             return .{ .code = c, .message = std.fmt.allocPrint(al, fmt, args) catch "live Claude refused" };
         }
     }.no;
-    if (!turn_mod.credsConfigured(m, .claude)) return .{ .fail = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage(.claude) } };
+    if (!turn_mod.credsConfigured(m)) return .{ .fail = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage() } };
     var cw: turn_mod.CredsWhy = .{};
-    const creds = turn_mod.readCreds(m, a, .claude, &cw) catch |e| {
+    const creds = turn_mod.readCreds(m, a, &cw) catch |e| {
         // Path and errno are for the operator's log, not the caller.
         if (log) m.say("peck live {s}: {s} = \"{s}\": key file not usable ({s})", .{ instance, cw.key, cw.path, @errorName(e) });
-        return .{ .fail = .{ .code = protocol.code.permission_denied, .message = turn_mod.credsFailMessage(.claude) } };
+        return .{ .fail = .{ .code = protocol.code.permission_denied, .message = turn_mod.credsFailMessage() } };
     };
     const real_key, const style: gateway.AuthStyle, const token_env = switch (creds) {
         .api_key => |k| .{ k, .x_api_key, "ANTHROPIC_AUTH_TOKEN" },
         .oauth_token => |k| .{ k, .bearer, "CLAUDE_CODE_OAUTH_TOKEN" },
-        .none, .codex_auth_json => return .{ .fail = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage(.claude) } },
+        .none => return .{ .fail = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage() } },
     };
     // The arena copy, wiped however this ends (the gateway keeps its own).
     var keep = false;
     defer if (!keep) std.crypto.secureZero(u8, @constCast(real_key));
-    const oom: protocol.ErrorBody = .{ .code = protocol.code.internal, .message = "out of memory" };
-    const url = turn_mod.upstreamUrl(m, .claude);
+    const url = turn_mod.upstreamUrl(m);
     const up = gateway.parseUpstream(url, m.cfg.agents.@"gateway.allow_http_loopback") catch |e|
         return .{ .fail = no(a, protocol.code.bad_params, "agents.gateway.anthropic_upstream: '{s}' is not usable ({s})", .{ url, @errorName(e) }) };
     if (up.tls) gateway.loadCa(m.gpa, m.io) catch |e|
         return .{ .fail = no(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)}) };
 
-    const idn = m.idents.get(instance);
-    const who: egress.secrets.Who = .{ .owner = m.owners.get(instance), .instance = instance, .iid = if (idn) |d| d.iid else "", .project = if (idn) |d| d.project else "", .agent = proc_name };
-    const led = egress.secrets.ledgerAt(m.gpa, m.data_fd);
-    var sx = egress.secrets.forTurn(a, &m.cfg, led, who) catch return .{ .fail = oom };
-    defer if (!keep) sx.wipe();
-    const bg = egress.secrets.builtinGrant(&m.cfg, "anthropic", who);
-    if (!bg.ok) return .{ .fail = no(a, protocol.code.permission_denied, "provider 'anthropic' is not granted to instance '{s}' ([providers.anthropic] grant)", .{instance}) };
-    var builtin_route = gateway.Gateway.builtinRoute(.anthropic, .{ .upstream = up, .key = real_key, .style = style });
-    builtin_route.models = bg.models;
-    builtin_route.route.upstream.allow_private = bg.allow_private;
-    builtin_route.scopes = egress.secrets.scopes(a, led, &m.cfg, "anthropic", who) catch return .{ .fail = oom };
-    var routes: std.ArrayList(gateway.ProviderRoute) = .empty;
-    routes.append(a, builtin_route) catch return .{ .fail = oom };
-    routes.appendSlice(a, sx.routes.items) catch return .{ .fail = oom };
-    for (sx.routes.items) |r| if (r.route.upstream.tls) {
-        gateway.loadCa(m.gpa, m.io) catch |e|
-            return .{ .fail = no(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)}) };
-        break;
-    };
     keep = true;
-    return .{ .ok = .{ .routes = routes.items, .sx = sx, .key = real_key, .token_env = token_env } };
+    return .{ .ok = .{ .route = .{ .upstream = up, .key = real_key, .style = style }, .token_env = token_env } };
 }
 
 /// Takes `lfd`, also when it fails.
-fn startGateway(m: *Modules, instance: []const u8, lfd: i32, token: gateway.Token, routes: []const gateway.ProviderRoute, day: u64, day_base: u64) !*gateway.Gateway {
+fn startGateway(m: *Modules, instance: []const u8, lfd: i32, token: gateway.Token, route: gateway.Route, day: u64, day_base: u64) !*gateway.Gateway {
     return gateway.Gateway.startOn(m.gpa, lfd, .{
         .token = token,
-        .providers = routes,
-        .ledger = egress.secrets.ledgerAt(m.gpa, m.data_fd),
+        .anthropic = route,
         .global_max = m.cfg.security.egress_max_connections,
         .extra_paths = m.cfg.agents.@"gateway.extra_paths",
         .max_request_body = m.cfg.agents.@"gateway.max_request_body",
@@ -497,29 +466,22 @@ fn startGateway(m: *Modules, instance: []const u8, lfd: i32, token: gateway.Toke
     });
 }
 
-// ---- a key or grant changed under a live Claude ---------------------------------
-
-/// After a config reload: no live Claude keeps a key or grant that is gone.
-pub fn reloaded(m: *Modules) void {
-    var it = m.env_procs.map.iterator();
-    while (it.next()) |kv| for (kv.value_ptr.*.list.items) |e| if (e.live != null and !e.exited) revalidate(m, kv.key_ptr.*, e, true);
-}
+// ---- the key changed under a live Claude ---------------------------------
 
 /// The gateway holds copies of what it started with. When that has changed it
 /// is replaced under the running Claude (same token and port). Claude is ended
 /// when it cannot be: its conversation and files stay for the next start.
-/// `strict` (a reload): also when it may no longer be served at all. Without
-/// it a key file caught mid-edit changes nothing.
-fn revalidate(m: *Modules, instance: []const u8, e: *proc_mod.Entry, strict: bool) void {
+/// A key file caught mid-edit changes nothing.
+fn revalidate(m: *Modules, instance: []const u8, e: *proc_mod.Entry) void {
     const l = e.live.?;
     if (l.gw == null) return;
     var ar = std.heap.ArenaAllocator.init(m.gpa);
     defer ar.deinit();
     const a = ar.allocator();
-    if (!strict and !turn_mod.credsConfigured(m, .claude)) return;
-    var got = switch (resolveGrants(m, a, instance, strict)) {
+    if (!turn_mod.credsConfigured(m)) return;
+    var got = switch (resolveGrants(m, a, instance, false)) {
         .ok => |g| g,
-        .fail => |f| return if (strict) end(m, e, f.message),
+        .fail => return,
     };
     defer got.wipe();
     const h = got.hash(m);
@@ -531,7 +493,7 @@ fn revalidate(m: *Modules, instance: []const u8, e: *proc_mod.Entry, strict: boo
     l.handOver(m, g.stopWithUsage());
     const lfd = m.listenInChildNs(instance, holder.child.pid, holder.net_id, gateway.default_port) catch
         return end(m, e, "its credential gateway cannot be replaced");
-    l.gw = startGateway(m, instance, lfd, l.token, got.routes, l.inst_day, l.inst_day_base) catch
+    l.gw = startGateway(m, instance, lfd, l.token, got.route, l.inst_day, l.inst_day_base) catch
         return end(m, e, "its credential gateway cannot be replaced");
     l.grants_h = h;
     m.say("peck live {s}: the key or grants changed; Claude now uses the new ones", .{instance});
@@ -567,15 +529,15 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
     }
     // Before envRefusal, which words a running turn differently.
     if (m.turns.map.contains(instance)) return be.fail(R, protocol.code.busy, busy_msg);
+    // An old peck's record is refused before anything is woken or launched.
+    const sess = session_mod.implicit(m, a, instance) orelse session_mod.default_name;
+    if (session_mod.read(m, a, instance, sess)) |x| if (x.refused) |why| return be.fail(R, protocol.code.invalid_state, why);
     if (m.envRefusal(a, instance, "proc.start")) |f| return .{ .fail = f };
 
     const meta = m.st.get(instance) catch |e| return be.lookupError(R, a, instance, e);
     const created_ms = meta.created_ms;
-    const sess = session_mod.implicit(m, a, instance) orelse session_mod.default_name;
     const am = session_mod.read(m, a, instance, sess) orelse
         return refuse(a, protocol.code.invalid_state, "instance '{s}' has no Claude session; it must be spawned with --agent claude", .{instance});
-    if (!std.mem.eql(u8, am.kind, proc_name))
-        return refuse(a, protocol.code.invalid_state, "instance '{s}' runs agent '{s}', not claude", .{ instance, am.kind });
 
     const rung = m.rung orelse return be.fail(R, protocol.code.unsupported, "isolation rung unknown; see pelican doctor");
     if (rung == .limits_only or !m.wantNetnsFor(instance))
@@ -583,8 +545,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
     if (rung == .full) if (images.agentImageProblem(a, m.io, m.paths.data_dir, meta.imageSlice())) |why|
         return be.fail(R, protocol.code.unsupported, why);
 
-    // ---- binary, credential and grants (as turn.start) ----
-    const real_bin = turn_mod.resolveBin(m, a, .claude) catch |e| return switch (e) {
+    // ---- binary and credential (as turn.start) ----
+    const real_bin = turn_mod.resolveBin(m, a) catch |e| return switch (e) {
         error.WrapperNotResolved => be.fail(R, protocol.code.unsupported, "claude: found a wrapper script, not the native binary; set [agents] claude = \"/path/to/native/claude\""),
         else => refuse(a, protocol.code.not_found, "Claude Code was not found on the server ({s}). There, run `curl -fsSL https://claude.ai/install.sh | bash`, then `pelican setup`", .{@errorName(e)}),
     };
@@ -593,7 +555,6 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
         .fail => |f| return .{ .fail = f },
     };
     defer got.wipe();
-    for (got.sx.skipped.items) |why| m.say("peck live {s}: {s}", .{ instance, why });
     const token_env = got.token_env;
 
     // ---- the namespaces it joins ----
@@ -618,24 +579,17 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
     const cwd: []const u8 = if (rung == .full) "/workspace" else realWorkspace(m, a, instance) orelse return be.fail(R, protocol.code.internal, "cannot resolve the workspace");
     var bin: []const u8 = real_bin;
     if (rung == .full) {
-        const root_dir = turn_mod.packageRoot(a, .claude, real_bin) orelse (std.fs.path.dirname(real_bin) orelse "/");
+        const root_dir = turn_mod.packageRoot(real_bin) orelse (std.fs.path.dirname(real_bin) orelse "/");
         bin = std.fmt.allocPrint(a, "/" ++ turn_mod.full_bin_dir ++ "/" ++ proc_name ++ "{s}", .{real_bin[root_dir.len..]}) catch return be.fail(R, protocol.code.internal, "out of memory");
     }
 
-    var nwhy: []const u8 = "";
-    const nat = turn_mod.nativeFor(m, a, .claude, am, true, &nwhy) catch |e| return switch (e) {
-        error.OutOfMemory => be.fail(R, protocol.code.internal, "out of memory"),
-        error.InvalidSpec => be.fail(R, protocol.code.bad_params, nwhy),
-    };
-    prepareHome(a, home_fd, ids.uid, ids.gid, nat, cwd) catch |e|
+    prepareHome(a, home_fd, ids.uid, ids.gid, cwd) catch |e|
         return refuse(a, protocol.code.internal, "agent home: cannot write Claude's settings ({s})", .{@errorName(e)});
-    const argv = buildArgv(a, bin, home, am.model, nat.mcp.len > 0, hasTranscript(a, home_fd, cwd), spec.argv) catch return be.fail(R, protocol.code.internal, "out of memory");
+    const argv = buildArgv(a, bin, am.model, hasTranscript(a, home_fd, cwd), spec.argv) catch return be.fail(R, protocol.code.internal, "out of memory");
 
     const base_url = std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ gateway.default_port, gateway.anthropic_prefix }) catch return be.fail(R, protocol.code.internal, "out of memory");
-    const git_env = egress.secrets.gitEnv(a, std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{gateway.default_port}) catch return be.fail(R, protocol.code.internal, "out of memory"), &token, got.sx.gits.items) catch
-        return be.fail(R, protocol.code.internal, "out of memory");
     const tmpdir: ?[]const u8 = if (rung == .full) null else std.fmt.allocPrint(a, "{s}/tmp", .{inst_dir}) catch return be.fail(R, protocol.code.internal, "out of memory");
-    const env = buildEnv(a, instance, home, base_url, token_env, &token, git_env, tmpdir) catch return be.fail(R, protocol.code.internal, "out of memory");
+    const env = buildEnv(a, instance, home, base_url, token_env, &token, tmpdir) catch return be.fail(R, protocol.code.internal, "out of memory");
 
     // ---- the gateway, then the process ----
     // Listening in the holder's namespace, verified by its identity, before
@@ -644,7 +598,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
         return modules.launchFail(R, a, "peck live (gateway listener)", e, m.launchDiag());
     const inst_day = turn_mod.utcDay();
     const inst_day_base = session_mod.instDayTokens(m, a, instance, inst_day);
-    const gw = startGateway(m, instance, lfd, token, got.routes, inst_day, inst_day_base) catch
+    const gw = startGateway(m, instance, lfd, token, got.route, inst_day, inst_day_base) catch
         return be.fail(R, protocol.code.internal, "credential gateway: cannot start (out of memory or threads)");
     const live = Live.create(m.gpa, instance, created_ms, sess, am, inst_day, inst_day_base, gw) catch {
         gw.stop();
@@ -687,6 +641,11 @@ pub fn restartLive(m: *Modules) void {
     const ids = m.st.reg.list(a) catch return;
     for (ids) |id| {
         if (!turn_mod.hasMarker(m, id, live_marker)) continue;
+        // Before its markers go and anything resumes it.
+        if (turn_mod.oldPeck(m, a, id)) |why| {
+            m.say("peck live: claude was not restarted: {s}", .{why});
+            continue;
+        }
         if (!turn_mod.setMarkerDurable(m, id, live_marker, false)) continue;
         // It was idle with nobody there, frozen or about to be: it stays gone.
         if (turn_mod.hasMarker(m, id, idle_marker)) {
@@ -715,13 +674,12 @@ fn restartOne(m: *Modules, a: std.mem.Allocator, instance: []const u8) ?[]const 
 }
 
 /// The interactive command line. `extra` (e.g. `--`, prompt) comes last.
-fn buildArgv(a: std.mem.Allocator, bin: []const u8, home: []const u8, model: ?[]const u8, mcp: bool, resume_last: bool, extra: []const []const u8) error{OutOfMemory}![]const []const u8 {
+fn buildArgv(a: std.mem.Allocator, bin: []const u8, model: ?[]const u8, resume_last: bool, extra: []const []const u8) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     try out.append(a, bin);
     // `--add-dir` is variadic: a flag must follow it.
     try out.appendSlice(a, &claude.isolation_flags);
     try out.append(a, "--dangerously-skip-permissions");
-    if (mcp) try out.append(a, try std.fmt.allocPrint(a, "--mcp-config={s}/{s}", .{ home, claude.mcp_file }));
     if (model) |x| try out.appendSlice(a, &.{ "--model", x });
     if (resume_last) try out.append(a, "--continue");
     try out.appendSlice(a, extra);
@@ -746,7 +704,7 @@ pub fn mergeEnv(a: std.mem.Allocator, base: []const []const u8, over: []const []
     return out.items;
 }
 
-fn buildEnv(a: std.mem.Allocator, instance: []const u8, home: []const u8, base_url: []const u8, token_env: []const u8, token: []const u8, git_env: anytype, tmpdir: ?[]const u8) error{OutOfMemory}![]const []const u8 {
+fn buildEnv(a: std.mem.Allocator, instance: []const u8, home: []const u8, base_url: []const u8, token_env: []const u8, token: []const u8, tmpdir: ?[]const u8) error{OutOfMemory}![]const []const u8 {
     var env: std.ArrayList([]const u8) = .empty;
     try env.appendSlice(a, &.{
         modules.default_path,
@@ -759,7 +717,6 @@ fn buildEnv(a: std.mem.Allocator, instance: []const u8, home: []const u8, base_u
     try env.append(a, try std.fmt.allocPrint(a, "ANTHROPIC_BASE_URL={s}", .{base_url}));
     // The placeholder token: the gateway swaps in the real credential.
     try env.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ token_env, token }));
-    for (git_env) |e| try env.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ e[0], e[1] }));
     try env.append(a, try std.fmt.allocPrint(a, "PELICAN_INSTANCE={s}", .{instance}));
     try env.appendSlice(a, &turn_mod.agent_env);
     if (tmpdir) |d| try env.append(a, try std.fmt.allocPrint(a, "TMPDIR={s}", .{d}));
@@ -868,10 +825,10 @@ fn seedConfig(a: std.mem.Allocator, old: ?[]const u8, workspace: []const u8) err
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 }
 
-/// The files a turn writes (settings.json, MCP config), rewritten so nothing
-/// planted in them applies, plus `.claude.json`.
-fn prepareHome(a: std.mem.Allocator, home_fd: i32, uid: u32, gid: u32, nat: turn_mod.Native, cwd: []const u8) !void {
-    const files = try claude.homeFiles(a, .{ .kind = .claude, .prompt = "-", .sandboxed = true, .mcp = nat.mcp, .hooks = nat.hooks, .settings = nat.settings }, .none);
+/// The files a turn writes (settings.json), rewritten so nothing planted in
+/// them applies, plus `.claude.json`.
+fn prepareHome(a: std.mem.Allocator, home_fd: i32, uid: u32, gid: u32, cwd: []const u8) !void {
+    const files = try claude.homeFiles(a);
     for (files) |f| {
         var out = f;
         if (std.mem.eql(u8, f.path, claude.config_dir ++ "/settings.json")) {
@@ -882,7 +839,7 @@ fn prepareHome(a: std.mem.Allocator, home_fd: i32, uid: u32, gid: u32, nat: turn
         }
         try turn_mod.writeHomeFile(home_fd, out, uid, gid);
     }
-    if (nat.mcp.len == 0) try turn_mod.unlinkHomeFile(home_fd, claude.mcp_file);
+    try turn_mod.unlinkHomeFile(home_fd, claude.stale_mcp_file);
     const old = readHome(a, home_fd, config_file, uid, config_max, true);
     try turn_mod.writeHomeFile(home_fd, .{ .path = config_file, .contents = try seedConfig(a, old, cwd), .secret = true }, uid, gid);
 }
@@ -1098,7 +1055,7 @@ test "pecks interactive: a live screen and a headless turn exclude each other" {
     m.turns.map.clearAndFree(m.gpa);
     // The screen first: turns are refused at admission and at start.
     _ = try f.addEntry(try f.newLive());
-    const ck = b.vt.turn_check.?(b.ptr, a, name);
+    const ck = b.vt.turn_check.?(b.ptr, a, name, null);
     try testing.expectEqualStrings(protocol.code.busy, ck.err.?.code);
     try testing.expectEqualStrings(busy_msg, ck.err.?.message);
     const tr = turn_mod.start(m, a, .{ .uid = linux.geteuid(), .gid = linux.getegid() }, .{ .name = name, .prompt = "hi" });
@@ -1215,7 +1172,7 @@ test "pecks interactive: nothing in the agent home is followed or can block the 
     try testing.expectEqual(.SUCCESS, linux.errno(linux.unlinkat(home, config_file, 0)));
     // Writing the home replaces a planted link instead of writing through it.
     try testing.expectEqual(.SUCCESS, linux.errno(linux.symlinkat("../../outside/secret.json", home, config_file)));
-    try prepareHome(a, home, uid, linux.getegid(), .{}, "/workspace");
+    try prepareHome(a, home, uid, linux.getegid(), "/workspace");
     try testing.expectEqualStrings("{\"secret\":\"x\"}", readHome(a, top, "outside/secret.json", null, 100, true).?);
     const cfg = readHome(a, home, config_file, uid, config_max, true).?;
     try testing.expect(std.mem.indexOf(u8, cfg, "hasTrustDialogAccepted") != null);
@@ -1245,11 +1202,10 @@ test "pecks interactive: argv and environment" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const argv = try buildArgv(a, "/bin/claude", "/home/agent", "m1", false, true, &.{ "--", "do it" });
+    const argv = try buildArgv(a, "/bin/claude", "m1", true, &.{ "--", "do it" });
     const line = try std.mem.join(a, " ", argv);
     try testing.expectEqualStrings("/bin/claude --setting-sources user --strict-mcp-config --add-dir . --dangerously-skip-permissions --model m1 --continue -- do it", line);
-    const git_env: []const [2][]const u8 = &.{};
-    const env = try buildEnv(a, "peck-live1", "/home/agent", "http://127.0.0.1:3129/anthropic", "ANTHROPIC_AUTH_TOKEN", "sk-pelican-gw-x", git_env, null);
+    const env = try buildEnv(a, "peck-live1", "/home/agent", "http://127.0.0.1:3129/anthropic", "ANTHROPIC_AUTH_TOKEN", "sk-pelican-gw-x", null);
     var home: usize = 0;
     var proxy: usize = 0;
     for (try mergeEnv(a, &.{ "HOME=/workspace", "HTTP_PROXY=http://127.0.0.1:3128" }, env)) |kv| {
@@ -1553,37 +1509,6 @@ test "pecks x4: a request that arrives as Claude is being frozen keeps it awake"
     try testing.expectEqual(peck_idle.Stage.awake, l.idle.stage);
 }
 
-test "pecks interactive: an eviction inside the wake is a refusal, and the freed Claude is not touched" {
-    const Evict = struct {
-        fn gone(m: *Modules, instance: []const u8) void {
-            proc_mod.stopInstance(m, instance);
-        }
-        fn replaced(m: *Modules, instance: []const u8) void {
-            proc_mod.find(m, instance, proc_name).?.serial += 1;
-        }
-    };
-    for ([_]*const fn (*Modules, []const u8) void{ Evict.gone, Evict.replaced }) |hook| {
-        var f = try Fixture.init();
-        defer f.deinit();
-        const m = f.m;
-        const a = f.ar.allocator();
-        const name = Fixture.name;
-        const e = try f.addEntry(try f.newLive());
-        e.serial = 7;
-
-        const root = std.fs.path.dirname(m.paths.data_dir).?;
-        const g = try modules.fakeGroup(a, root, "cg-evict", 0);
-        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cgroup.freeze" }), .data = "0\n" });
-        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cgroup.events" }), .data = "populated 1\nfrozen 0\n" });
-        try m.trackGroup(name, g);
-        try m.park.recs.put(m.gpa, try m.gpa.dupe(u8, name), .{ .stage = .parked });
-        m.park.after_plan = hook;
-
-        const why = wake(m, a, name) orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings(gone_msg, why);
-    }
-}
-
 test "pecks interactive: counts a failed save could not write carry over to the next gateway" {
     var f = try Fixture.init();
     defer f.deinit();
@@ -1631,4 +1556,172 @@ test "pecks interactive: counts a failed save could not write carry over to the 
     try testing.expectEqual(@as(u64, 165), got.usage_input_tokens);
     try testing.expectEqual(@as(u64, 24), got.usage_output_tokens);
     try testing.expectEqual(@as(u64, 0), got.usage_day_tokens);
+}
+
+test "round2-claude: removed agents and settings are refused by request, and a claude session keeps the fixed isolation flags" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.ar.allocator();
+    const removed = @import("../config/removed.zig");
+    for ([_][]const u8{ "codex", "aider", "Claude", "" }) |kind| {
+        try testing.expect(turn_mod.checkSpawn(a, .{ .kind = kind }) != null);
+        try testing.expect(f.m.backend().spawn(a, .{ .name = "web", .agent = .{ .kind = kind } }) == .fail);
+        try testing.expectError(error.NotFound, f.m.st.get("web"));
+    }
+    for ([_]protocol.Method{ .spawn, .session_open }) |method| for ([_][]const u8{ "{\"mcp\":[\"a=b\"]}", "{\"hooks\":\"{}\"}", "{\"settings\":{}}", "{\"mcp\":7}" }) |raw| {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        try testing.expect(try removed.inParams(a, method, v) != null);
+    };
+    try testing.expect(session_mod.read(f.m, a, Fixture.name, "default").?.refused == null);
+    const flags = [_][]const u8{ "--setting-sources", "user", "--strict-mcp-config", "--add-dir", "." };
+    try testing.expectEqual(flags.len, claude.isolation_flags.len);
+    for (flags, claude.isolation_flags) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "round2-claude: an old peck's record in either version is refused, not run and not rewritten" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const name = Fixture.name;
+    const io = testing.io;
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    const v2 = "instances/" ++ name ++ "/sessions/default.json";
+    const v1 = "instances/" ++ name ++ "/agent.json";
+    const old = [_][]const u8{
+        "\"agent\":\"codex\"",
+        "\"agent\":\"aider\"",
+        "\"agent\":\"claude\",\"mcp\":[{\"name\":\"d\",\"command\":\"x\"}]",
+        "\"agent\":\"claude\",\"hooks\":\"{}\"",
+        "\"agent\":\"claude\",\"settings\":\"{}\"",
+        "\"agent\":\"claude\",\"harness_session\":\"abc\",\"fork_session\":true",
+    };
+    for ([_]bool{ false, true }) |legacy| for (old) |fields| {
+        const path: []const u8 = if (legacy) v1 else v2;
+        const bytes = if (legacy)
+            try std.fmt.allocPrint(a, "{{\"pelican_agent\":1,{s}}}", .{try std.mem.replaceOwned(u8, a, fields, "\"agent\"", "\"kind\"")})
+        else
+            try std.fmt.allocPrint(a, "{{\"v\":2,\"session\":\"default\",{s}}}", .{fields});
+        data.deleteFile(io, v2) catch {};
+        data.deleteFile(io, v1) catch {};
+        try data.writeFile(io, .{ .sub_path = path, .data = bytes });
+        // A second, good session is not a way around a refused `default`.
+        const am = turn_mod.readMeta(m, a, name).?;
+        const why = am.refused.?;
+        const turn = turn_mod.start(m, a, .{ .uid = linux.geteuid(), .gid = linux.getegid() }, .{ .name = name, .prompt = "hi" });
+        try testing.expectEqualStrings(why, turn.fail.message);
+        const live = f.startVt(name, .{ .name = proc_name, .argv = &.{}, .pty = .{ .rows = 24, .cols = 80 }, .agent = true });
+        try testing.expectEqualStrings(why, live.fail.message);
+        try testing.expect(!isLive(m, name));
+        try testing.expectError(error.RemovedSession, session_mod.write(m, a, name, "default", am));
+        try testing.expectEqualStrings(bytes, try data.readFileAlloc(io, path, a, .limited(4096)));
+    };
+    // The only session, under another name: the implicit one is refused too.
+    data.deleteFile(io, v1) catch {};
+    try data.writeFile(io, .{ .sub_path = "instances/" ++ name ++ "/sessions/review.json", .data = "{\"v\":2,\"session\":\"review\",\"agent\":\"codex\"}" });
+    const turn = turn_mod.start(m, a, .{ .uid = linux.geteuid(), .gid = linux.getegid() }, .{ .name = name, .prompt = "hi" });
+    try testing.expect(std.mem.indexOf(u8, turn.fail.message, "removed") != null);
+}
+
+// ---- pecks late: refusals that come before anything is touched -------------
+
+const old_session = "{\"v\":2,\"session\":\"default\",\"agent\":\"claude\",\"hooks\":\"{}\"}";
+/// Not how this daemon writes it, so a rewrite shows.
+const saved_file = "{ \"procs\": [ {\"name\":\"web\",\"restart\":\"always\",\"argv\":[\"/bin/true\"],\"env\":[],\"cwd\":\"\"} ] }";
+const saved_path = "instances/" ++ Fixture.name ++ "/procs/_resume.json";
+
+/// Put the fixture's peck to sleep as `pelican hibernate` does, with one
+/// saved service.
+fn sleepWithSaved(f: *Fixture) !void {
+    const m = f.m;
+    try testing.expect(m.backend().lifecycle(f.ar.allocator(), Fixture.name, .hibernate) == .ok);
+    try testing.expect(turn_mod.hasMarker(m, Fixture.name, turn_mod.user_hold_file));
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    try data.createDirPath(testing.io, "instances/" ++ Fixture.name ++ "/procs");
+    try data.writeFile(testing.io, .{ .sub_path = saved_path, .data = saved_file });
+}
+
+fn expectAsleepAndSaved(f: *Fixture) !void {
+    const m = f.m;
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    try testing.expectEqual(.evicted, (try m.st.get(Fixture.name)).state);
+    try testing.expect(turn_mod.hasMarker(m, Fixture.name, turn_mod.user_hold_file));
+    try testing.expectEqualStrings(saved_file, try data.readFileAlloc(testing.io, saved_path, f.ar.allocator(), .limited(4096)));
+}
+
+test "pecks late: a daemon start leaves an old peck's live marker and says why" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    try data.writeFile(testing.io, .{ .sub_path = "instances/" ++ Fixture.name ++ "/sessions/default.json", .data = old_session });
+    const why = session_mod.read(m, f.ar.allocator(), Fixture.name, "default").?.refused.?;
+    try testing.expect(std.mem.indexOf(u8, why, "peck '" ++ Fixture.name ++ "'") != null);
+    try testing.expect(std.mem.indexOf(u8, why, "pelican rm") != null);
+    for ([_]bool{ false, true }) |idle| {
+        try testing.expect(turn_mod.setMarker(m, Fixture.name, live_marker, true));
+        try testing.expect(turn_mod.setMarker(m, Fixture.name, idle_marker, idle));
+        restartLive(m);
+        try testing.expect(turn_mod.hasMarker(m, Fixture.name, live_marker));
+        try testing.expectEqual(idle, turn_mod.hasMarker(m, Fixture.name, idle_marker));
+    }
+}
+
+test "pecks late: an old peck wakes for its work to be copied out, but its saved services and hold stay" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    try data.writeFile(testing.io, .{ .sub_path = "instances/" ++ Fixture.name ++ "/sessions/default.json", .data = old_session });
+    try sleepWithSaved(&f);
+    try testing.expect(m.backend().lifecycle(a, Fixture.name, .@"resume") == .ok);
+    try testing.expect(turn_mod.hasMarker(m, Fixture.name, turn_mod.user_hold_file));
+    try testing.expectEqualStrings(saved_file, try data.readFileAlloc(testing.io, saved_path, a, .limited(4096)));
+    // A second sleep does not forget them either.
+    try testing.expect(m.backend().lifecycle(a, Fixture.name, .hibernate) == .ok);
+    try expectAsleepAndSaved(&f);
+    const ck = m.backend().turnCheck(a, Fixture.name, null).?;
+    try testing.expect(ck.removed);
+}
+
+test "pecks late: resume on a full server fails and leaves the peck as it was" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    try sleepWithSaved(&f);
+    m.cfg.runtime.max_active_instances = 0;
+    const r = m.backend().lifecycle(a, Fixture.name, .@"resume");
+    try testing.expect(r == .fail);
+    try testing.expectEqualStrings(protocol.code.limit_reached, r.fail.code);
+    try expectAsleepAndSaved(&f);
+}
+
+test "pecks late: a resume whose saved services cannot get a first process is undone" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // No isolation rung in this fixture, so no first process can start.
+    try sleepWithSaved(&f);
+    const r = f.m.backend().lifecycle(f.ar.allocator(), Fixture.name, .@"resume");
+    try testing.expect(r == .fail);
+    try expectAsleepAndSaved(&f);
+}
+
+test "pecks turns: one removed session among several makes the whole peck old" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const data: std.Io.Dir = .{ .handle = m.data_fd };
+    try data.writeFile(testing.io, .{ .sub_path = "instances/" ++ Fixture.name ++ "/sessions/review.json", .data = "{\"v\":2,\"session\":\"review\",\"agent\":\"claude\",\"hooks\":\"{}\"}" });
+    // The default session is fine.
+    try testing.expect(session_mod.read(m, a, Fixture.name, "default").?.refused == null);
+    try testing.expect(turn_mod.setMarker(m, Fixture.name, live_marker, true));
+    restartLive(m);
+    try testing.expect(turn_mod.hasMarker(m, Fixture.name, live_marker));
+    try sleepWithSaved(&f);
+    try testing.expect(m.backend().lifecycle(a, Fixture.name, .@"resume") == .ok);
+    try testing.expect(turn_mod.hasMarker(m, Fixture.name, turn_mod.user_hold_file));
+    try testing.expectEqualStrings(saved_file, try data.readFileAlloc(testing.io, saved_path, a, .limited(4096)));
 }

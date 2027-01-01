@@ -2,16 +2,16 @@
 # Process hygiene: no kill by name on this shared host.
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/safe.sh"
 # dx-limits: configurable protocol limits within operator ceilings (ADR 0002
-# §7), against a real daemon and the local mock LLM with real claude/codex.
+# §7), against a real daemon and the local mock LLM with real claude.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_dx_limits.sh             # root: full rung
 #   PELICAN=/path/to/pelican bash tests/e2e/t_dx_limits.sh --rootless  # root re-runs it as temp user ptdxl<pid>: light rung
 #
 # Checks: hello.limits asks are clamped to [limits] ceilings (raised and
-# lowered, live after config reload) and the exec cap follows the ask; a
+# lowered, after a daemon restart) and the exec cap follows the ask; a
 # v0.2 exec is unchanged; an inline prompt over limits.max_prompt is refused
 # with the upload hint; `pelican turn --prompt-file` with a 1 MiB prompt
-# (upload, then stdin) succeeds on claude and codex; `pelican upload` of a
+# (upload, then stdin) succeeds on claude; `pelican upload` of a
 # file; a 64 MiB streamed upload interrupted mid-chunk resumes with
 # `pelican upload --resume` at the daemon's offset and commits
 # byte-identical, no temp left; an upload past the instance's storage limit
@@ -24,7 +24,7 @@
 # Creates: mktemp dirs, cgroup /sys/fs/cgroup/pelican-test-dxlimits-<pid>
 # (root) or -rl-<pid> (--rootless), users ptsb<pid> (sandbox, root) /
 # ptdxl<pid> (--rootless); removes exactly those. No real API is called.
-# SKIP (exit 0) when node, claude or python3 is missing; codex is optional.
+# SKIP (exit 0) when node, claude or python3 is missing.
 set -uo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PELICAN="${PELICAN:-$repo/zig-out/bin/pelican}"
@@ -32,14 +32,8 @@ PELICAN="${PELICAN:-$repo/zig-out/bin/pelican}"
 MOCK="${DXL_MOCK:-$repo/tests/e2e/a2_agent_mock.js}"
 CLIENT="${DXL_CLIENT:-$repo/tests/e2e/dx_limits_client.py}"
 command -v node >/dev/null && command -v python3 >/dev/null || { echo "1..0 # SKIP needs node, python3"; exit 0; }
-CL="${DXL_CLAUDE:-}"; CX="${DXL_CODEX:-}"
+CL="${DXL_CLAUDE:-}";
 if [[ -z $CL ]]; then command -v claude >/dev/null || { echo "1..0 # SKIP needs claude"; exit 0; }; CL="$(readlink -f "$(command -v claude)")"; fi
-if [[ -z $CX && -z ${DXL_ROOTLESS_CHILD:-} ]] && command -v codex >/dev/null; then
-  js="$(readlink -f "$(command -v codex)")"
-  CX="$(dirname "$js")/../node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
-  [[ -x $CX ]] || CX="$js"
-  CX="$(readlink -f "$CX")"
-fi
 
 # --rootless (as root): hard-link the CLIs where a temp user can read them,
 # then re-run this script as that user inside a test cgroup.
@@ -65,16 +59,6 @@ if [[ "${1:-}" == "--rootless" ]]; then
   cp "$MOCK" "$rl_work/bin/mock.js"; cp "$CLIENT" "$rl_work/bin/client.py"
   # Same filesystem: a hard link costs nothing (claude is ~400 MB).
   ln "$CL" "$rl_work/bin/claude" 2>/dev/null || cp "$CL" "$rl_work/bin/claude"
-  rl_cx=""
-  if [[ -n $CX ]]; then
-    cxpkg="$(dirname "$(dirname "$CX")")"
-    if [[ -f $cxpkg/codex-package.json ]]; then
-      cp -al "$cxpkg" "$rl_work/codexpkg" 2>/dev/null || cp -a "$cxpkg" "$rl_work/codexpkg"
-      rl_cx="$rl_work/codexpkg/bin/codex"
-    else
-      ln "$CX" "$rl_work/bin/codex" 2>/dev/null || cp "$CX" "$rl_work/bin/codex"; rl_cx="$rl_work/bin/codex"
-    fi
-  fi
   chmod 755 "$rl_work" "$rl_work/bin"; chmod 644 "$rl_work/bin/mock.js" "$rl_work/bin/client.py"
   chown "$rl_user:" "$rl_work/home"
   mkdir "$rl_cg" && rl_cg_created=1 && echo 768M >"$rl_cg/memory.max"
@@ -82,7 +66,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
   bash -c 'echo $$ >"$1/cgroup.procs"; shift; exec "$@"' _ "$rl_cg" \
     setpriv --reuid "$rl_user" --regid "$(id -g "$rl_user")" --clear-groups \
     env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$rl_work/home" DXL_WORK_PARENT="$rl_work/home" DXL_ROOTLESS_CHILD=1 \
-    DXL_CLAUDE="$rl_work/bin/claude" DXL_CODEX="$rl_cx" DXL_MOCK="$rl_work/bin/mock.js" DXL_CLIENT="$rl_work/bin/client.py" \
+    DXL_CLAUDE="$rl_work/bin/claude" DXL_MOCK="$rl_work/bin/mock.js" DXL_CLIENT="$rl_work/bin/client.py" \
     PELICAN="$rl_work/bin/pelican" bash "$rl_work/bin/t.sh"
   exit $?
 fi
@@ -130,14 +114,14 @@ has_all() { local s="$1"; shift; local p; for p in "$@"; do grep -Eq -- "$p" <<<
 P()     { timeout 120 "$PELICAN" "$@"; }
 D()     { timeout 180 python3 -I "$CLIENT" "$SOCK" "$@"; }
 J()     { python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(eval(sys.argv[2], {"d": d}))' "$1" "$2" 2>/dev/null; }
-echo "# t_dx_limits: uid=$(id -u) work=$work claude=$CL codex=${CX:-none}"
+echo "# t_dx_limits: uid=$(id -u) work=$work claude=$CL"
 
 PORT=$((22000 + $$ % 20000))
 REQLOG="$reqlog" PORT=$PORT STREAM_SECS=1 setsid node "$MOCK" >"$work/mock.log" 2>&1 </dev/null &
 mock_pid=$!
 for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.1; done
-printf 'sk-ant-fake-%s-dxlimits\n' "$$" >"$work/etc/claude.key"; printf 'sk-fake-%s-dxlimits\n' "$$" >"$work/etc/openai.key"
-chmod 600 "$work/etc/claude.key" "$work/etc/openai.key"
+printf 'sk-ant-fake-%s-dxlimits\n' "$$" >"$work/etc/claude.key"
+chmod 600 "$work/etc/claude.key"
 cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
 [instance]
 memory_min = "32MiB"
@@ -152,13 +136,10 @@ $([[ $is_root -eq 1 ]] && echo "sandbox_user = \"$sb\"")
 [agents]
 claude = "$CL"
 claude_base_url = "http://127.0.0.1:$PORT"
-$([[ -n $CX ]] && echo "codex = \"$CX\"")
-$([[ -n $CX ]] && echo "codex_base_url = \"http://127.0.0.1:$PORT/v1\"")
 turn_timeout = "120s"
 
 [agents.creds]
 claude_api_key_file = "$work/etc/claude.key"
-openai_api_key_file = "$work/etc/openai.key"
 
 [agents.gateway]
 allow_http_loopback = true
@@ -172,6 +153,14 @@ if [[ $is_root -eq 1 ]]; then out="$(P image create host 2>&1)" || { echo "Bail 
 dargs=(daemon --foreground); [[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg")
 (umask 022; exec "$PELICAN" "${dargs[@]}") >"$logf" 2>&1 </dev/null &
 daemon_pid=$!
+# A setting is read at start: `config set` takes a restart.
+restart_daemon() {
+  kill "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
+  (umask 022; exec "$PELICAN" "${dargs[@]}") >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  for _ in $(seq 100); do timeout 20 "$PELICAN" status >/dev/null 2>&1 && return 0; sleep 0.1; done
+  notok "daemon restart"; diag "$(tail -20 "$logf")"
+}
 up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
 if [[ $up -eq 1 ]]; then ok "daemon up"; else notok "daemon up"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
 diag "rung: $(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
@@ -179,7 +168,7 @@ diag "rung: $(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
 # --- 1. negotiation: defaults, raised, clamped (python: the CLI asks nothing) --
 h="$(D hello '{}')"
 check "hello: features listed; no ask = v0.2 values (max_execs 16, max_prompt 126976, turn_timeout 120s alias)" \
-  test "$(J "$h" 'sorted(d["result"]["features"])==["durable","gc","limits","ports","proc","pty","sessions","uploads","wake"] and d["result"]["limits"]["max_execs"]==16 and d["result"]["limits"]["max_prompt"]==126976 and d["result"]["limits"]["turn_timeout_ms"]==120000')" = True || diag "$h"
+  test "$(J "$h" 'sorted(d["result"]["features"])==["durable","limits","ports","proc","pty","sessions","uploads","wake"] and d["result"]["limits"]["max_execs"]==16 and d["result"]["limits"]["max_prompt"]==126976 and d["result"]["limits"]["turn_timeout_ms"]==120000')" = True || diag "$h"
 h="$(D hello '{"max_execs":20}')"
 check "hello: an ask under the ceiling is granted (20 of 24)" test "$(J "$h" 'd["result"]["limits"]["max_execs"]')" = 20 || diag "$h"
 h="$(D hello '{"max_execs":1000,"turn_timeout_ms":99999999999}')"
@@ -195,8 +184,11 @@ check "20 concurrent execs run on a connection that asked for 20 (v0.2 cap was 1
 r="$(D execs p1 22 '{"max_execs":20}')"
 check "the 21st and 22nd are refused, naming the cap and the ceiling" has_all "$(J "$r" 'd["refused"]') $(J "$r" 'd["msg"]')" '^2 ' 'max 20' 'max_execs_per_connection = 24' || diag "$r"
 out="$(P config set limits.max_execs_per_connection=8 2>&1)"
+restart_daemon
 h="$(D hello '{"max_execs":1000}')"
-check "config set lowers the ceiling live: an ask of 1000 now gets 8" test "$(J "$h" 'd["result"]["limits"]["max_execs"]')" = 8 || diag "$out $h"
+check "config set lowers the ceiling after a restart: an ask of 1000 now gets 8" test "$(J "$h" 'd["result"]["limits"]["max_execs"]')" = 8 || diag "$out $h"
+# The restart left p1's program behind: start it afresh for the checks below.
+P destroy p1 >/dev/null 2>&1; P spawn p1 -- sleep infinity >/dev/null 2>&1
 
 # --- 2. prompts beyond 124 KiB (CLI: turn --prompt-file) -----------------------
 P spawn c1 --agent claude >/dev/null 2>&1
@@ -210,15 +202,6 @@ check "claude: its last line reached the model" grep -q "MARKER-END-$$" "$reqlog
 printf 'small prompt file %s\n' "$$" >"$work/small.txt"
 out="$(P turn c1 --prompt-file "$work/small.txt" 2>&1)"; rc=$?
 check "claude: turn --prompt-file with a small prompt goes inline and succeeds" test $rc -eq 0 || diag "rc=$rc ${out:0:400}"
-if [[ -n $CX ]]; then
-  P spawn x1 --agent codex >/dev/null 2>&1
-  { head -c $((512 * 1024)) /dev/zero | tr '\0' 'q'; printf '\nCODEX-END-%s\n' "$$"; } >"$work/prompt-cx.txt"
-  out="$(P turn x1 --prompt-file "$work/prompt-cx.txt" 2>&1)"; rc=$?
-  check "codex: turn --prompt-file with a 512 KiB prompt (codex exec -, stdin) succeeds" test $rc -eq 0 || diag "rc=$rc ${out:0:800}"
-  check "codex: its last line reached the model" grep -q "CODEX-END-$$" "$reqlog" || diag "$(tail -c 300 "$reqlog")"
-else
-  skip "codex not installed: codex stdin prompt"
-fi
 
 # --- 3. streamed upload, resume, quota ------------------------------------------
 ws="$PELICAN_DATA_DIR/instances/p1/workspace"

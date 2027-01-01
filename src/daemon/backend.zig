@@ -82,8 +82,7 @@ pub const InstanceRow = struct {
     /// counted at the credential gateway (agent.json).
     agent: []const u8 = "",
     /// jf2-author: agent instances only: "running" (a turn is live),
-    /// "finishing" (its result is out, its tree exits), "queued" (the
-    /// server's queue holds one) or "idle".
+    /// "finishing" (its result is out, its tree exits) or "idle".
     agent_turn: []const u8 = "",
     agent_requests: u64 = 0,
     agent_input_tokens: u64 = 0,
@@ -108,12 +107,8 @@ pub const InstanceRow = struct {
     anchor: bool = false,
     /// A peck (net.isPeck).
     peck: bool = false,
-    /// d5-fork: its checkpoints and their bytes.
-    checkpoints: u64 = 0,
-    checkpoint_bytes: u64 = 0,
-    /// dx-secrets: its unique id (instance: grants) and recorded project.
+    /// Its unique id.
     iid: []const u8 = "",
-    project: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -132,23 +127,15 @@ pub const SpawnSpec = struct {
     /// dx-net: `[networks.<name>]` for this instance; null = the default
     /// policy.
     network: ?[]const u8 = null,
-    /// dx-secrets: `[projects.<name>]` to join (only a listed owner may);
-    /// recorded in the launch record, matched by `project:` grants.
-    project: ?[]const u8 = null,
 };
 
 /// What `spawn --agent` records for an instance (card a2-turn).
 pub const AgentSpec = struct {
-    /// "claude" or "codex".
+    /// "claude".
     kind: []const u8,
     model: ?[]const u8 = null,
-    /// Claude `--allowedTools`; null = the adapter default.
+    /// Claude `--allowedTools`; null = claude's default list.
     tools: ?[]const []const u8 = null,
-    /// d5-mcp: `--mcp <name>=<spec>` strings (agents.native.parseMcpSpec).
-    mcp: ?[]const []const u8 = null,
-    /// d5-mcp: hooks file contents (JSON) and settings fragment (JSON object).
-    hooks: ?[]const u8 = null,
-    settings: ?[]const u8 = null,
 };
 
 /// One agent turn (`turn` request).
@@ -208,6 +195,8 @@ pub const ProcChunk = struct {
     done: bool = false,
     exit_code: ?i32 = null,
     signal: ?i32 = null,
+    /// Why it ended, when the daemon knows (an OOM kill).
+    message: ?[]const u8 = null,
     /// Identity of the process record read (bind an attach to it).
     serial: u64 = 0,
 };
@@ -221,39 +210,6 @@ pub const SessionRow = struct {
     turn: []const u8 = "idle",
 };
 
-/// c4-gc: a `gc` request: the instances to sweep (already scoped to what
-/// the caller may touch) and whether to only report.
-pub const GcRequest = struct {
-    instances: []const []const u8,
-    dry_run: bool = false,
-};
-
-pub const GcRemoved = struct { path: []const u8, bytes: u64, reason: []const u8 };
-
-pub const GcInstance = struct {
-    instance: []const u8,
-    files: u64 = 0,
-    bytes: u64 = 0,
-    /// Live-session transcripts kept / transcripts found.
-    live: u32 = 0,
-    seen: u32 = 0,
-    seen_bytes: u64 = 0,
-    /// Why the instance was not swept ("" = it was).
-    skipped: []const u8 = "",
-    /// The walk hit its entry limit (the byte cap was not enforced).
-    truncated: bool = false,
-    failed: u32 = 0,
-    /// The first removed (or, in a dry run, removable) files.
-    removed: []const GcRemoved = &.{},
-};
-
-pub const GcResult = struct {
-    dry_run: bool,
-    instances: []const GcInstance,
-    files: u64,
-    bytes: u64,
-};
-
 pub const SessionOpen = struct {
     session: []const u8,
     agent: []const u8,
@@ -261,35 +217,14 @@ pub const SessionOpen = struct {
     tools: ?[]const []const u8 = null,
 };
 
-/// Turn admission (card a2-admit): whether one more turn may start now.
-/// The server owns the queue and asks before starting each queued turn.
-pub const TurnSlots = struct {
-    /// K: turns allowed at once.
-    limit: u32,
-    /// Turns running now.
-    live: u32,
-    /// A turn (of the instance asked about) may start now.
-    open: bool,
-    /// Why not, or "open".
-    why: []const u8 = "open",
-    max_queued: u32 = 10_000,
-    /// 0 = never.
-    queue_timeout_ms: u64 = 0,
-    /// The refusal depends on this turn's kind (a memory check): another
-    /// instance's queued turn may still fit, so the server tries it.
-    kind_bound: bool = false,
-};
-
-/// Turn admission: a queued turn's instance check (Backend.turn_check).
+/// A turn's instance check before it starts (Backend.turn_check).
 pub const TurnCheck = struct {
     /// Why the turn cannot run (not an agent instance, hibernated, storage
     /// stopped, gone); null = it may.
     err: ?ErrorBody = null,
-    /// The instance's identity (created_ms): a queued turn runs only on
-    /// the instance it was queued for, never on a same-name replacement.
-    created_ms: i64 = 0,
-    /// governor.queue_timeout from the live config (null = unknown).
-    queue_timeout_ms: ?u64 = null,
+    /// `err` is for a peck made with something removed: nothing may wake it
+    /// for a turn.
+    removed: bool = false,
 };
 
 /// How a turn's process ended, as the server saw it.
@@ -425,22 +360,7 @@ pub const EmitResult = struct {
     scoped: bool = false,
 };
 
-pub const Lifecycle = enum { checkpoint, hibernate, @"resume", destroy };
-
-/// User checkpoints (card d5-fork): `checkpoint` (create, list, rm),
-/// `restore` and `fork`.
-pub const SnapshotOp = enum { create, list, rm, restore, fork };
-
-pub const SnapshotRequest = struct {
-    op: SnapshotOp,
-    /// The instance (fork: the source).
-    name: []const u8,
-    /// The checkpoint name; null = automatic (create) / current state (fork).
-    checkpoint: ?[]const u8 = null,
-    /// fork: the new instance.
-    new_name: ?[]const u8 = null,
-    caller: Caller,
-};
+pub const Lifecycle = enum { hibernate, @"resume", destroy };
 
 pub const Status = struct {
     mode: []const u8,
@@ -450,8 +370,7 @@ pub const Status = struct {
     active: u32,
     total: u32,
     data_dir: []const u8 = "",
-    /// The config file this daemon loads on reload (`config set` reloads
-    /// only when it wrote this file).
+    /// The config file this daemon loaded.
     config_path: []const u8 = "",
     /// Modules that are still stubs or failed to start ("cgroup: ...").
     degraded: []const []const u8 = &.{},
@@ -459,51 +378,14 @@ pub const Status = struct {
     /// an unusable uid range, or a failed startup launch probe. Machine
     /// readable for installers and monitors (status JSON `launch`).
     launch_refused: []const u8 = "",
-    /// Extra status lines: journal health, governor capacity, queue,
+    /// Extra status lines: journal health, governor capacity,
     /// rung warnings (Child.reduced).
     details: []const []const u8 = &.{},
-    /// Queued spawns: the server shows each only to who may touch it.
-    queued: []const Queued = &.{},
     /// Live instance count per owner uid is not exposed; `active` and
     /// `total` are host-wide counters.
-    /// Turn admission numbers (card a2-admit); null = no agent turns.
-    turns: ?Turns = null,
     /// c4-top: measured instance storage in total and host.storage.
     storage_used: u64 = 0,
     storage_limit: u64 = 0,
-    /// c4-gc: the last GC run and the running totals; null = not reported.
-    gc: ?Gc = null,
-    pub const Gc = struct {
-        /// Wall ms of the last run (0 = none yet), its totals and who ran it.
-        last_ms: i64 = 0,
-        last_files: u64 = 0,
-        last_bytes: u64 = 0,
-        last_dry_run: bool = false,
-        files_total: u64 = 0,
-        bytes_total: u64 = 0,
-    };
-    pub const Queued = struct { name: []const u8, reason: []const u8 };
-    pub const Turns = struct {
-        live: u32,
-        limit: u32,
-        k_mem: u32,
-        k_cpu: u32,
-        /// "config", "memory" or "cpu".
-        binding: []const u8,
-        m_live: u64,
-        c_turn_ms: u64,
-        t_turn_ms: u64,
-        /// Finished turns learned from.
-        learned: u64,
-        cpus: f64,
-        /// PSI some avg10 (%) of the Pelican cgroup; NaN = unknown.
-        cpu_psi: f32,
-        mem_psi: f32,
-        cpu_pressure_max: f32,
-        memory_pressure_max: f32,
-        gate: []const u8,
-        max_queued: u32,
-    };
 };
 
 /// An event the backend produced on its own (instance exit
@@ -557,9 +439,6 @@ pub const Backend = struct {
         /// existing instance (`<id>.*`) are refused (server-only).
         emit: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, topic: []const u8, source: []const u8, payload: ?std.json.Value) Outcome(EmitResult),
         status: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome(Status),
-        /// ok: a note for the operator ("" = none), e.g. settings that
-        /// only take effect after a restart.
-        reload: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome([]const u8),
         /// Governor tick; called about once a second.
         tick: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) void,
         /// Graceful stop: checkpoint and stop every instance.
@@ -575,19 +454,12 @@ pub const Backend = struct {
         has_program: ?*const fn (ptr: *anyopaque, name: []const u8) ?bool = null,
         /// Start one agent turn. Optional: null = unsupported.
         turn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, req: TurnRequest) Outcome(TurnHandle) = null,
-        /// Turn admission: may a turn on `name` start now? null = no
-        /// admission control (every turn starts at once).
-        turn_slots: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) TurnSlots = null,
-        /// Refusals known before queueing (not an agent instance,
-        /// hibernated, storage stopped), plus the instance identity; asked
-        /// again for every queued turn before it starts.
-        turn_check: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) TurnCheck = null,
+        /// Refusals known before a turn starts (not an agent instance,
+        /// hibernated, storage stopped).
+        turn_check: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, session: ?[]const u8) TurnCheck = null,
         /// Group commit: flush what is due and report how far events are
         /// durable. Optional: null = every emit answers at once.
         flush: ?*const fn (ptr: *anyopaque) FlushState = null,
-        /// User checkpoints, restore, fork (card d5-fork); the result
-        /// object goes back as is. null = `checkpoint` is the lifecycle op.
-        snapshot: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: SnapshotRequest) Outcome(std.json.Value) = null,
         /// A light check run between ticks (storage write watch); returns
         /// the ms until it wants to run again (clamped 10..1000 by the
         /// server). Optional: null = none.
@@ -630,10 +502,8 @@ pub const Backend = struct {
         proc_agent_live: ?*const fn (ptr: *anyopaque, instance: []const u8) bool = null,
         /// `peck.allow`: let `instance` reach one more domain.
         peck_allow: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, domain: []const u8) Outcome([]const []const u8) = null,
-        /// c4-gc: sweep agent session transcripts now (feature `gc`).
-        gc: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: GcRequest) Outcome(GcResult) = null,
         /// dx-limits: the live `[limits]` and the effective default turn
-        /// timeout (read per request, so a reload applies to new requests).
+        /// timeout (read per request).
         /// null = built-in defaults.
         limits: ?*const fn (ptr: *anyopaque) LiveLimits = null,
         /// dx-limits: finish a streamed upload's temp file in the workspace
@@ -699,11 +569,7 @@ pub const Backend = struct {
     }
     pub fn status(b: Backend, a: std.mem.Allocator) Outcome(Status) {
         return b.vt.status(b.ptr, a);
-    }
-    pub fn reload(b: Backend, a: std.mem.Allocator) Outcome([]const u8) {
-        return b.vt.reload(b.ptr, a);
-    }
-    pub fn tick(b: Backend, a: std.mem.Allocator) void {
+    }    pub fn tick(b: Backend, a: std.mem.Allocator) void {
         b.vt.tick(b.ptr, a);
     }
     pub fn shutdown(b: Backend, a: std.mem.Allocator) void {
@@ -713,13 +579,9 @@ pub const Backend = struct {
         const f = b.vt.owner orelse return null;
         return f(b.ptr, n);
     }
-    pub fn turnSlots(b: Backend, a: std.mem.Allocator, name: []const u8) ?TurnSlots {
-        const f = b.vt.turn_slots orelse return null;
-        return f(b.ptr, a, name);
-    }
-    pub fn turnCheck(b: Backend, a: std.mem.Allocator, name: []const u8) ?TurnCheck {
+    pub fn turnCheck(b: Backend, a: std.mem.Allocator, name: []const u8, session: ?[]const u8) ?TurnCheck {
         const f = b.vt.turn_check orelse return null;
-        return f(b.ptr, a, name);
+        return f(b.ptr, a, name, session);
     }
     pub fn turn(b: Backend, a: std.mem.Allocator, c: Caller, req: TurnRequest) Outcome(TurnHandle) {
         const f = b.vt.turn orelse return fail(TurnHandle, protocol.code.not_implemented, "turn: not supported by this backend");
