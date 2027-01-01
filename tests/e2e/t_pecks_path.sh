@@ -1024,6 +1024,20 @@ EOM
     for _ in $(seq 600); do [[ -f $hold/held ]] && return 0; kill -0 "$p1" 2>/dev/null || break; sleep 0.05; done
     diag "$(cat "$work/held.err")"; return 1
   }
+  # A `sleep` that marks a failed try for the lock: only lock() sleeps 0.1.
+  local lockbin="$work/lockbin"
+  mkdir -p "$lockbin"
+  cat >"$lockbin/sleep" <<EOM
+#!/bin/sh
+[ "\$1" != 0.1 ] || : >"$hold/trying"
+exec $(command -v sleep) "\$@"
+EOM
+  chmod 755 "$lockbin/sleep"
+  # Returns once the command has found the lock taken; fails if it ends first.
+  reaches_lock() {
+    for _ in $(seq 600); do [[ -f $hold/trying ]] && return 0; kill -0 "$1" 2>/dev/null || return 1; sleep 0.05; done
+    return 1
+  }
   # Time for the other command to finish, if nothing makes it wait.
   a_moment() { for _ in $(seq 30); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
 
@@ -1089,8 +1103,11 @@ EOM
   C run >/dev/null 2>&1 </dev/null
   id="$(id_of .)"
   held_run base && ok "a run is held before it records a settled copy" || notok "a run is held before it records a settled copy"
-  C rm >/dev/null 2>&1 </dev/null & p2=$!
-  if a_moment "$p2"; then d=no; else d=yes; : >"$hold/go"; wait "$p1"; fi
+  # `rm` and no other command gets the marking `sleep`: its first step is the
+  # lock, which the held run has.
+  rm -f "$hold/trying"
+  env PATH="$lockbin:$PATH" PELICAN_BIN="$shim" sh "$work/client.sh" rm >/dev/null 2>&1 </dev/null & p2=$!
+  if reaches_lock "$p2" && ! a_moment "$p2"; then d=yes; : >"$hold/go"; wait "$p1"; else d=no; fi
   wait "$p2"
   printf 'two\n' >a.txt
   : >"$standin/lose-all"
