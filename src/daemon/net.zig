@@ -836,13 +836,20 @@ fn restoreAdopted(m: *Modules, name: []const u8, netns_fd: i32) void {
 /// decision, and a read that worked stays cached until the instance is
 /// destroyed, so all of the launch's decisions come from that one read.
 /// A peck also has no network of its own beyond `peck allow`: what a launch
-/// would get now and what a running one already has must both say so.
+/// would get now and what a running one already has must both say so. Its
+/// marker must read too: a lookup that failed is not "not a peck".
 pub fn peckRefusal(m: *Modules, name: []const u8) ?[]const u8 {
     // A name with no instance is not read, so nothing is cached under it.
     if (m.st.get(name)) |_| {
         if (netName(m, name).ptr == unusable_network.ptr) return unread_record;
     } else |_| {}
-    if (!isPeck(m, name)) return null;
+    // A marker that could not be looked for is not an absent marker: one
+    // failed lookup must not let a peck launch without its peck checks.
+    switch (@import("turn.zig").lookMarker(m, name, peck_file)) {
+        .absent => return null,
+        .unknown => return unread_peck,
+        .present => {},
+    }
     if (policyOf(m, name).mode != .deny) return peck_open_network;
     if (m.rung == .limits_only or m.net_fallback.contains(name)) return peck_host_network;
     // A peck launched under another config keeps that network until it stops.
@@ -858,6 +865,7 @@ pub fn peckRefusal(m: *Modules, name: []const u8) ?[]const u8 {
 }
 
 pub const unread_record = "the saved network of this instance cannot be read, so nothing was started in it; try again";
+pub const unread_peck = "this instance's peck marker cannot be read, so nothing was started in it; try again";
 pub const peck_open_network = "this server gives its sandboxes a network, and a peck must have none: set the default network to \"deny\" (security.network, or [instance.network] mode) and restart pelican";
 pub const peck_host_network = "this peck shares the server's network; restart pelican, then run `pelican rm` and `pelican run`";
 pub const peck_old_network = "this peck still has the network of an older config; restart pelican and try again";
@@ -1486,6 +1494,42 @@ test "a launch takes its network from one read, and a record that cannot be read
     // A rolled-back spawn leaves no read behind for the next one of its name.
     try testing.expect(m.backend().spawn(a, .{ .name = "run", .argv = &.{"/bin/true"} }) == .fail);
     try testing.expect(!m.net.names.contains("run"));
+}
+
+// `hasMarker` answers false when the lookup itself fails, so one failed
+// lookup must not read as "not a peck": that would launch a peck without its
+// peck checks.
+test "pecks: a marker that cannot be looked for refuses the launch" {
+    const modules = @import("modules.zig");
+    const turn = @import("turn.zig");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+
+    for ([_][]const u8{ "peck-x", "plain" }) |n| {
+        try testing.expect(m.backend().spawn(a, .{ .name = n }) == .ok);
+        // Each record reads once here, and stays cached: below, only the
+        // marker is looked for.
+        try testing.expect(!std.mem.eql(u8, netName(m, n), unusable_network));
+    }
+    try testing.expect(turn.writeMarker(m, "peck-x", peck_file, "", true));
+    m.cfg.security.network = .deny;
+    m.rung = .full;
+    try m.peckGate("peck-x");
+
+    // The marker's parent is made unusable: a plain file sits where the
+    // instance's directory was, so lstat of `instances/<n>/peck` is ENOTDIR.
+    for ([_][]const u8{ "peck-x", "plain" }) |n| {
+        const dir = try std.fs.path.join(a, &.{ m.paths.data_dir, "instances", n });
+        try std.Io.Dir.cwd().deleteTree(testing.io, dir);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = dir, .data = "" });
+        try testing.expectError(error.PeckRefused, m.peckGate(n));
+        try testing.expectEqualStrings(unread_peck, m.launchDiag());
+    }
+    // An instance that is not there stays what it was: not a peck.
+    try testing.expect(peckRefusal(m, "nobody") == null);
 }
 
 test "pecks live: allow takes one DNS domain, lowercased" {
