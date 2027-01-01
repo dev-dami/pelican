@@ -53,7 +53,7 @@ Options:
                      if the record shows this script created that very
                      directory (else it is kept); the kept copy of this
                      script; and what the daemon leaves in its run dir
-                     (pelican.lock, .pid, .sock, drift.json, payloads/). It holds the
+                     (pelican.lock, .pid, .sock, notices.json, payloads/). It holds the
                      daemon's lock while it removes, and stops before
                      removing anything if a daemon holds it. (The
                      pelican-sandbox user goes with any --uninstall, again
@@ -1021,7 +1021,7 @@ release_lock() {
 
 # purge_runtime: what the daemon leaves behind, which no record lists:
 # CONFDIR/pelican.toml.lock, and in the run dir pelican.pid, pelican.sock,
-# drift.json and payloads/ (pelican.lock goes last, in release_lock). Each path passes the
+# notices.json and payloads/ (pelican.lock goes last, in release_lock). Each path passes the
 # trusted-path check first; the caller holds the daemon lock. Runs in the
 # main shell: a failed check stops the uninstall (die), a failed removal sets
 # FAILED and the caller keeps the data dir and record.
@@ -1037,7 +1037,7 @@ purge_runtime() {
 	# Checked again (chain, type, no mount point at or below) right before
 	# the removals.
 	run_dir_check
-	for _f in pelican.sock pelican.pid drift.json .tmp-drift.json; do
+	for _f in pelican.sock pelican.pid notices.json .tmp-notices.json; do
 		_p=$RUNDIR/$_f
 		if [ -L "$_p" ]; then
 			warn "not removing $_p: it is a symbolic link"

@@ -10,9 +10,7 @@
 #   So "512M" = "512MiB" = 536870912 bytes, but "512MB" = 512000000 bytes.
 # Rates: bps, Kbps, Mbps, Gbps.
 # Change values with `pelican config set key=value [key=value ...]`: it checks the
-# whole result, writes the file, and reloads the daemon (--no-reload to skip).
-# After editing by hand run `pelican config reload`. Both say which settings did not
-# take effect live and why (some need a daemon restart); `pelican status` shows them.
+# whole result and writes the file. Config changes need a daemon restart.
 
 [host]
 # The share of this machine Pelican may use. It never assumes it owns the host.
@@ -62,13 +60,6 @@ hibernate_on_await = true
 compression = "lz4"        # "lz4" or "none"
 lazy_restore = true
 suspend_enabled = false    # freeze idle instances in memory before hibernating
-
-[gc]
-enabled = true                       # periodic disk GC of agent session transcripts (pelican gc runs it now)
-transcript_keep_days = 30            # transcripts of no live session older than this are deleted
-transcript_max_bytes_per_instance = "256MiB"   # over this, the oldest non-live transcripts go first
-closed_session_keep_days = 7         # transcripts of a closed session are deleted after this many days
-interval = "1h"                      # how often the periodic run starts
 
 [security]
 network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
@@ -124,13 +115,6 @@ queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = nev
 # Park ladder for instances with a live program (dev server, interactive session).
 park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
 no_park = []               # instances never parked: names, or "prefix*"
-
-[metrics]
-# Prometheus text endpoint (GET /metrics): keep it on loopback. Read at daemon start.
-listen = ""                # "" = off; e.g. "127.0.0.1:9464"
-token_file = ""            # absolute path, 0600 file with a bearer token; "" = no auth
-per_instance = false       # instance/owner series; over HTTP only with token_file
-host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
 
 [limits]
 # Protocol limits are operator ceilings: a client asks per connection (hello.limits)
@@ -228,4 +212,3 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # relay_handshake_timeout_ms = 3000
 # relay_idle_timeout_s = 300
 # relay_dials_per_second = 20   # per instance namespace
-

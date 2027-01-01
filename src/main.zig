@@ -41,11 +41,6 @@ fn viaClient(comptime method: protocol.Method) CmdFn {
     }.run;
 }
 
-/// `config set` writes the file, then reloads a running daemon.
-fn configSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
-    return config.cmdSetWith(ctx, args, client.reloadAfterSet);
-}
-
 /// A public peck command: the embedded script runs with `verb` as `$1` and
 /// the rest of argv untouched.
 fn scriptVerb(comptime verb: []const u8) CmdFn {
@@ -79,9 +74,6 @@ pub const routes = [_]Route{
     .{ .name = "write", .run = viaClient(.write) },
     .{ .name = "emit", .run = viaClient(.emit) },
     .{ .name = "await", .run = viaClient(.await) },
-    .{ .name = "checkpoint", .run = viaClient(.checkpoint) },
-    .{ .name = "restore", .run = viaClient(.restore) },
-    .{ .name = "fork", .run = viaClient(.fork) },
     .{ .name = "hibernate", .run = viaClient(.hibernate) },
     .{ .name = "resume", .run = viaClient(.@"resume") },
     .{ .name = "destroy", .run = viaClient(.destroy) },
@@ -105,14 +97,10 @@ pub const routes = [_]Route{
     .{ .name = "session open", .run = viaClient(.session_open) },
     .{ .name = "session ls", .run = viaClient(.session_list) },
     .{ .name = "session close", .run = viaClient(.session_close) },
-    .{ .name = "gc", .run = viaClient(.gc) },
-    .{ .name = "top", .run = client.top.cmdTop },
     .{ .name = "term", .run = client.term.cmdTerm },
-    .{ .name = "metrics", .run = client.top.cmdMetrics },
     .{ .name = "config get", .run = config.cmdGet },
-    .{ .name = "config set", .run = configSet },
+    .{ .name = "config set", .run = config.cmdSet },
     .{ .name = "config init", .run = config.cmdInit },
-    .{ .name = "config reload", .run = viaClient(.config_reload) },
     .{ .name = "image", .run = images.cmd },
     .{ .name = "doctor", .run = platform.cmdDoctor },
     .{ .name = "version", .run = cli.cmdVersion },
@@ -207,10 +195,10 @@ pub fn main(init: std.process.Init) u8 {
 test "every documented command routes" {
     const want = [_][]const []const u8{
         &.{"daemon"},     &.{"spawn"},   &.{"exec"},          &.{"read"},
-        &.{"write"},      &.{"emit"},    &.{"await"},         &.{"checkpoint"},
+        &.{"write"},      &.{"emit"},    &.{"await"},        
         &.{"hibernate"},  &.{"resume"},  &.{"destroy"},       &.{"list"},
-        &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "reload" }, &.{ "config", "init" },
-        &.{"image"},      &.{"doctor"},  &.{"version"},       &.{"top"},
+        &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "init" },
+        &.{"image"},      &.{"doctor"},  &.{"version"},      
     };
     for (want) |argv| try std.testing.expect(match(argv) != null);
     try std.testing.expect(match(&.{"nope"}) == null);

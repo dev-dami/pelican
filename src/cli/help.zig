@@ -210,26 +210,6 @@ pub const commands = [_]Command{
     },
     .{ .name = "session ls", .group = .instances, .summary = "list an instance's agent sessions", .usage = "session ls <name> [--json]" },
     .{ .name = "session close", .group = .instances, .summary = "forget an agent session", .usage = "session close <name> <session>" },
-    .{ .name = "gc", .group = .instances, .summary = "delete old agent session transcripts", .usage = "gc [<name>] [--dry-run] [--json]", .body =
-    \\Frees disk held by agent CLI session transcripts (claude's
-    \\.claude/projects, codex's .codex/sessions) in the agent home. Removes,
-    \\per instance: transcripts of closed sessions older than
-    \\[gc] closed_session_keep_days, transcripts of no live session older
-    \\than transcript_keep_days, then the oldest non-live ones while the
-    \\total is above transcript_max_bytes_per_instance. A live session's
-    \\transcript (the one a resume needs) and the workspace are never
-    \\touched; an instance with a running turn is skipped. Files are
-    \\deleted whole, never compressed.
-    \\
-    \\Without <name> it covers every instance you own (an admin: all).
-    \\--dry-run prints what would go and deletes nothing. The daemon also
-    \\runs this every [gc] interval.
-    \\
-    \\Example:
-    \\  pelican gc --dry-run
-    \\  pelican gc helper
-    \\
-    },
     .{ .name = "read", .group = .instances, .summary = "print a file from an instance", .usage = "read <name> <path> [--offset N] [--length N]", .body =
     \\Writes the contents of <path>, relative to the instance workspace,
     \\to stdout.
@@ -285,42 +265,6 @@ pub const commands = [_]Command{
     \\  pelican await --until result helper
     \\
     },
-    .{ .name = "checkpoint", .group = .instances, .summary = "snapshot an instance's writable state", .usage = "checkpoint <name> [<checkpoint>] | checkpoint create <name> [<checkpoint>] | checkpoint list <name> [--json] | checkpoint rm <name> <checkpoint>", .body =
-    \\Copies the instance's writable state (overlay upper, workspace, agent
-    \\home with the CLI session) into a named checkpoint (default c1, c2,
-    \\...), reflinked where the filesystem allows. Only between turns; a
-    \\running program is frozen for the copy. The instance's live usage plus
-    \\its checkpoints must fit instance.storage_max, and everything must fit
-    \\host.storage. `destroy` removes an instance's checkpoints.
-    \\
-    \\  create <name> [<ck>]    the explicit create form (an instance named
-    \\                          list, rm or create needs it); with no
-    \\                          operation this is what runs
-    \\  list <name>             the instance's checkpoints
-    \\  rm <name> <checkpoint>  remove one
-    \\  --json                  JSON output
-    \\
-    \\Example:
-    \\  pelican checkpoint helper before-refactor
-    \\  pelican restore helper before-refactor
-    \\
-    },
-    .{ .name = "restore", .group = .instances, .summary = "roll an instance back to a checkpoint", .usage = "restore <name> <checkpoint>", .body =
-    \\Stops the instance (a running turn is killed), replaces its upper,
-    \\workspace and agent home with the checkpoint's, and resumes it if it
-    \\was running. An agent's next turn resumes the checkpointed session.
-    \\
-    },
-    .{ .name = "fork", .group = .instances, .summary = "new instance from a checkpoint or the current state", .usage = "fork <name> <new> [--from CHECKPOINT]", .body =
-    \\Creates instance <new> (yours) with a copy of <name>'s state: its
-    \\current state, or checkpoint CHECKPOINT. The new instance gets its own
-    \\uid, its own gateway token, and its own CLI session: its first turn
-    \\forks the copied session (claude --fork-session, codex exec fork).
-    \\Agent and workspace-only instances can be forked.
-    \\
-    \\  --from CHECKPOINT   fork that checkpoint instead of the current state
-    \\
-    },
     .{ .name = "hibernate", .group = .instances, .summary = "release an instance's compute", .usage = "hibernate <name>", .body =
     \\Checkpoints the instance and frees its memory. In v0.1 this is
     \\eviction: the processes stop and `resume` starts them from the
@@ -333,23 +277,6 @@ pub const commands = [_]Command{
     .{ .name = "status", .group = .instances, .summary = "show daemon or instance status", .usage = "status [<name>] [--json]", .body =
     \\Without <name>: daemon status, budget use and isolation rung.
     \\With <name>: state, image, memory and last activity of one instance.
-    \\
-    },
-    .{ .name = "top", .group = .daemon, .summary = "live view of the host and its instances", .usage = "top [--once] [--json] [--sort KEY] [--filter EXPR] [--interval 1s]", .body =
-    \\Refreshes every second over the daemon socket (raw ANSI, works over
-    \\plain ssh). Header: pool memory and headroom, swap, PSI, live turns /
-    \\K, queue depth and wait p50/p95, storage, gateway req/s and tokens.
-    \\Keys: q quit, s sort (S back), f filter, F clear filter, space refresh.
-    \\KEY: instance owner kind state mem cpu storage tokens last.
-    \\EXPR: state=turn, owner=1000, kind=codex (or just turn, 1000, codex).
-    \\Not a terminal, or --once: one plain snapshot; --json: the raw answer.
-    \\A non-admin sees only their own instances.
-    \\
-    },
-    .{ .name = "metrics", .group = .daemon, .summary = "print Prometheus metrics", .usage = "metrics [--per-instance] [--json]", .body =
-    \\The same text the optional [metrics] listen endpoint serves.
-    \\--per-instance adds instance/owner labelled series ([metrics]
-    \\per_instance turns them on for the endpoint too).
     \\
     },
     // Daemon.
@@ -386,27 +313,16 @@ pub const commands = [_]Command{
     \\Refuses to overwrite an existing file unless --force is given.
     \\
     },
-    .{ .name = "config set", .group = .config, .summary = "change settings and apply them", .usage = "config set [--config PATH] [--no-reload] <key>=<value>... | <key> <value>", .body =
+    .{ .name = "config set", .group = .config, .summary = "change settings", .usage = "config set [--config PATH] <key>=<value>... | <key> <value>", .body =
     \\Sets every key given, checks the whole resulting config (so related
-    \\keys can change together in any order), writes pelican.toml atomically
-    \\keeping comments, then reloads a running daemon (see config reload).
-    \\Nothing is written if the result is invalid. --no-reload only writes.
-    \\Exits non-zero when a setting did not take effect live.
+    \\keys can change together in any order) and writes pelican.toml
+    \\atomically, keeping comments. Nothing is written if the result is
+    \\invalid. The daemon reads the file when it starts: restart it to apply.
     \\Sizes take units: 512M, 1G, 6GiB.
     \\
     \\Examples:
     \\  pelican config set host.cpu=2.5 host.pids_max=20000
     \\  pelican config set host.memory=4GiB instance.memory_max=2GiB instance.memory_default=512MiB
-    \\
-    },
-    .{ .name = "config reload", .group = .config, .summary = "apply pelican.toml to the running daemon", .usage = "config reload", .body =
-    \\Loads pelican.toml into the running daemon (an invalid file is refused
-    \\and the old config kept). Host cpu, pids and swap limits are written at
-    \\once; host memory follows the governor. Prints "config reloaded" only
-    \\when every setting is live; otherwise it lists each one and why, and
-    \\exits 1 (a setting failed: a controller not enabled, a refused cap) or
-    \\3 (pending: a memory shrink, instances on the old launch policy, a
-    \\needed restart). `pelican status` and `doctor` show what is not live.
     \\
     },
     // Host.

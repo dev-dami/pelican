@@ -230,8 +230,8 @@ pub fn persistUsage(m: *Modules, now_ms: i64) void {
         if (l.gw == null) continue;
         if (now_ms - l.saved_ms < turn_mod.usage_save_ms) continue;
         l.saved_ms = now_ms;
-        // A key file replaced with no reload: turns read it each time.
-        if (!e.exited) revalidate(m, kv.key_ptr.*, e, false);
+        // A replaced key file: turns read it each time.
+        if (!e.exited) revalidate(m, kv.key_ptr.*, e);
         const snap = (l.gw orelse continue).snapshot();
         if (std.meta.eql(snap, l.saved)) continue;
         m.touch(kv.key_ptr.*);
@@ -479,27 +479,20 @@ fn startGateway(m: *Modules, instance: []const u8, lfd: i32, token: gateway.Toke
 
 // ---- a key or grant changed under a live Claude ---------------------------------
 
-/// After a config reload: no live Claude keeps a key or grant that is gone.
-pub fn reloaded(m: *Modules) void {
-    var it = m.env_procs.map.iterator();
-    while (it.next()) |kv| for (kv.value_ptr.*.list.items) |e| if (e.live != null and !e.exited) revalidate(m, kv.key_ptr.*, e, true);
-}
-
 /// The gateway holds copies of what it started with. When that has changed it
 /// is replaced under the running Claude (same token and port). Claude is ended
 /// when it cannot be: its conversation and files stay for the next start.
-/// `strict` (a reload): also when it may no longer be served at all. Without
-/// it a key file caught mid-edit changes nothing.
-fn revalidate(m: *Modules, instance: []const u8, e: *proc_mod.Entry, strict: bool) void {
+/// A key file caught mid-edit changes nothing.
+fn revalidate(m: *Modules, instance: []const u8, e: *proc_mod.Entry) void {
     const l = e.live.?;
     if (l.gw == null) return;
     var ar = std.heap.ArenaAllocator.init(m.gpa);
     defer ar.deinit();
     const a = ar.allocator();
-    if (!strict and !turn_mod.credsConfigured(m, .claude)) return;
-    var got = switch (resolveGrants(m, a, instance, strict)) {
+    if (!turn_mod.credsConfigured(m, .claude)) return;
+    var got = switch (resolveGrants(m, a, instance, false)) {
         .ok => |g| g,
-        .fail => |f| return if (strict) end(m, e, f.message),
+        .fail => return,
     };
     defer got.wipe();
     const h = got.hash(m);

@@ -204,24 +204,6 @@ pub fn tick(m: *Modules, a: std.mem.Allocator) void {
     };
 }
 
-/// [governor] reload: parking turned off or an instance opted out wakes
-/// every instance park holds now (their idle clocks restart), before the
-/// governor plans with the new settings.
-pub fn reloaded(m: *Modules, a: std.mem.Allocator) void {
-    const s = settings(m);
-    var names: std.ArrayList([]const u8) = .empty;
-    var it = m.park.recs.iterator();
-    while (it.next()) |e| {
-        if (e.value_ptr.stage == .live) continue;
-        if (s.enabled() and !optedOut(m.cfg.governor.no_park, e.key_ptr.*)) continue;
-        names.append(a, a.dupe(u8, e.key_ptr.*) catch continue) catch {};
-    }
-    for (names.items) |n| switch (wake(m, a, n, if (s.enabled()) "opted out" else "parking off")) {
-        .failed => |why| m.say("park: {s}: stays parked after reload: {s}; retried next tick", .{ n, why }),
-        else => {},
-    };
-}
-
 /// Records of instances whose group is gone (stopped, evicted).
 fn dropStale(m: *Modules, a: std.mem.Allocator) void {
     var stale: std.ArrayList([]const u8) = .empty;
@@ -714,15 +696,3 @@ test "unreadable freeze state is never thawed: marker kept, launch refused, not 
     }
 }
 
-test "reload: parking turned off wakes every parked instance first" {
-    var t = try T.init(true);
-    defer t.deinit();
-    const a = t.ar.allocator();
-    t.parked(.parked);
-    try t.set("cgroup.events", "populated 1\nfrozen 0\n");
-    t.m.cfg.governor.park_after_ms = 0;
-    reloaded(t.m, a);
-    try std.testing.expect(!t.m.park.holds("w"));
-    try std.testing.expect(justWoken(t.m, "w", loop_mod.wallMs()));
-    try std.testing.expectEqualStrings("0", t.get("cgroup.freeze"));
-}
