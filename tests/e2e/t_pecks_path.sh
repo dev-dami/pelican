@@ -199,6 +199,17 @@ if [ "\$1" = peck ] && { [ "\$2" = live ] || [ "\$2" = allow ]; }; then
   fi
   exit 0
 fi
+# A dropped upload (half the bundle arrives), and a lost answer (it all arrives).
+if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/cut-put" ]; then
+  rm -f "$standin/cut-put"
+  head -c 100 | "$PELICAN" "\$@"
+  exit 1
+fi
+if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/lose-answer" ]; then
+  rm -f "$standin/lose-answer"
+  "$PELICAN" "\$@"
+  exit 1
+fi
 exec "$PELICAN" "\$@"
 EOF
 chmod 755 "$shim"
@@ -402,7 +413,7 @@ journey() {
   out="$(C apply 2>"$work/apply.err")"; rc=$?
   [[ $rc -eq 0 && $out == "git switch pelican/$id" ]] && ok "$mode: apply creates the branch and says how to switch" || { notok "$mode: apply (got $rc: $out)"; diag "$(cat "$work/apply.err")"; }
   same "$mode: apply changed nothing of the user's tree, index, HEAD or stash" "$before" "$(snap)"
-  same "$mode: apply added only the branch and the fetched ref" "refs/heads/pelican/$id refs/pelican/$id" "$(new_refs "$refs0")"
+  same "$mode: apply added only the branch and the fetched ref" "refs/heads/pelican/$id refs/peck/$id" "$(new_refs "$refs0")"
   same "$mode: the branch holds Claude's work" "claude edit" "$("$git_bin" show "refs/heads/pelican/$id:clean.txt" 2>&1)"
   same "$mode: a 20 MB file Claude made came back intact (chunked get)" \
     "$(P 'sha256sum /workspace/made.bin | cut -d" " -f1')" "$("$git_bin" cat-file blob "refs/heads/pelican/$id:made.bin" | sha256sum | cut -d' ' -f1)"
@@ -415,6 +426,12 @@ journey() {
     && ok "$mode: a colliding apply exits 1 with the exact message" \
     || { notok "$mode: colliding apply (got $rc)"; diag "$(cat "$work/apply.out")"; }
   same "$mode: a colliding apply moved no branch" "$heads" "$("$git_bin" for-each-ref refs/heads)"
+  # The refused apply still fetched newer work. Plain `git merge` must take the
+  # branch that was applied, not the private ref.
+  "$git_bin" worktree add -q --detach "$work/merge-$mode" HEAD
+  out="$("$git_bin" -C "$work/merge-$mode" merge -q --no-edit "pelican/$id" 2>&1 && cat "$work/merge-$mode/claude.txt")"
+  same "$mode: git merge pelican/<id> takes only the applied work" "claude new" "$out"
+  "$git_bin" worktree remove -f "$work/merge-$mode"
 
   # 6. list, allow, rm.
   out="$(cd / && C list 2>&1)"; rc=$?
@@ -543,7 +560,201 @@ CFG
   same "get ran none of the planted programs inside the peck either" "looked" "$(P "cat $mark 2>/dev/null; echo looked")"
   same "get put Claude's own git config back" "same" "$(P 'cmp /workspace/.git/config /workspace/.git/config.planted && echo same' 2>&1)"
   same "the hostile repo left the user's tree alone" "$before" "$(snap)"
-  same "and added only the branch and the fetched ref" "refs/heads/pelican/$id refs/pelican/$id" "$(new_refs "$refs0")"
+  same "and added only the branch and the fetched ref" "refs/heads/pelican/$id refs/peck/$id" "$(new_refs "$refs0")"
+  C rm >/dev/null 2>&1
+  cd "$work" || exit 1
+}
+
+# ---------------------------------------------------------------- what is copied
+# The index, not HEAD, says what is tracked: a secret the user has just stopped
+# tracking must not travel.
+copies() {
+  mode=local
+  local id out sparse secret="SECRET-copy-$$-$RANDOM"
+  for sparse in false true; do
+    new_repo "$work/copy-$sparse"; printf 'old\n' >.env; printf 'committed\n' >marked.conf
+    printf 'x\n' >dropped.txt; printf 'x\n' >unstaged-away.txt; printf '*.log\n' >.gitignore
+    "$git_bin" add -A; "$git_bin" commit -qm one
+    [[ $sparse == false ]] || "$git_bin" config core.sparseCheckout true
+    [[ $sparse == false ]] || { mkdir -p .git/info; echo '/*' >.git/info/sparse-checkout; }
+    "$git_bin" rm -q --cached .env dropped.txt
+    printf '*.log\n.env\ndropped.txt\n' >.gitignore; printf 'TOKEN=%s-env\n' "$secret" >.env
+    printf 'TOKEN=%s-dropped\n' "$secret" >dropped.txt
+    printf 'forced\n' >forced.log; "$git_bin" add -f forced.log
+    printf 'added\n' >added.txt; "$git_bin" add added.txt
+    rm unstaged-away.txt
+    # Last: in a sparse checkout any later git command would drop the mark.
+    "$git_bin" update-index --skip-worktree marked.conf; printf 'TOKEN=%s-marked\n' "$secret" >marked.conf
+    claude_idle; run_ok "run with a changed index (sparse=$sparse)"
+    id="$(id_of .)"
+    out="$(P "cd /workspace && { git cat-file --batch --batch-all-objects; find . -type f -exec cat {} +; } | grep -ac '$secret'; true")"
+    same "sparse=$sparse: no secret from an untracked, dropped or skip-marked file is in the peck" 0 "$out"
+    out="$(P 'cd /workspace && cat marked.conf forced.log added.txt && ls -A | grep -v "^\.git$" | sort | tr "\n" " "' 2>&1)"
+    same "sparse=$sparse: staged additions, staged deletions and skip-marked files arrive as the index says" \
+      $'committed\nforced\nadded\n.gitignore added.txt forced.log marked.conf ' "$out"
+    C rm >/dev/null 2>&1
+  done
+  cd "$work" || exit 1
+}
+
+# ---------------------------------------------------------------- first copy
+first_copy() {
+  mode=local
+  local id rc1 rc2 out state
+  # Two first runs at once. Claude must see a whole copy both times.
+  new_repo "$work/twice"; head -c 60000000 /dev/urandom >big.bin; printf 'last\n' >zzz-last.txt
+  "$git_bin" add -A; "$git_bin" commit -qm one
+  claude_does 'cd /workspace && test -f zzz-last.txt && test "$(git status --porcelain | wc -l)" -eq 0 && echo whole || echo half'
+  C run >"$work/r1.out" 2>"$work/r1.err" </dev/null & local p1=$!
+  C run >"$work/r2.out" 2>"$work/r2.err" </dev/null & local p2=$!
+  wait "$p1"; rc1=$?; wait "$p2"; rc2=$?
+  [[ $rc1 -eq 0 && $rc2 -eq 0 ]] && ok "two first runs at once both succeed" || { notok "two first runs at once (got $rc1, $rc2)"; diag "$(cat "$work/r1.err" "$work/r2.err")"; }
+  same "both started Claude on a whole copy" "whole whole" "$(cat "$work/r1.out") $(cat "$work/r2.out")"
+  claude_idle; id="$(id_of .)"
+  C diff >/dev/null 2>"$work/diff.err" && ok "diff works after two first runs" || { notok "diff after two first runs"; diag "$(cat "$work/diff.err")"; }
+
+  # Two downloads at once, and one that is cut off.
+  timeout 120 "$PELICAN" peck get "$id" >"$work/g1" 2>"$work/g1.err" & p1=$!
+  timeout 120 "$PELICAN" peck get "$id" >"$work/g2" 2>"$work/g2.err" & p2=$!
+  wait "$p1"; rc1=$?; wait "$p2"; rc2=$?
+  [[ $rc1 -eq 0 && $rc2 -eq 0 ]] && "$git_bin" bundle verify -q "$work/g1" >/dev/null 2>&1 && "$git_bin" bundle verify -q "$work/g2" >/dev/null 2>&1 \
+    && ok "two downloads at once are both whole" || { notok "two downloads at once (got $rc1, $rc2)"; diag "$(cat "$work/g1.err" "$work/g2.err")"; }
+  timeout 120 "$PELICAN" peck get "$id" 2>/dev/null | head -c 1 >/dev/null
+  same "a cut download leaves nothing behind in the peck" "" "$(P 'cd /workspace/.git && ls -d peck-* /tmp/peck-get.* 2>/dev/null; true')"
+  C rm >/dev/null 2>&1
+
+  # The upload is cut: the next run copies again, no rm needed.
+  new_repo "$work/cut"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  : >"$standin/cut-put"
+  C run >/dev/null 2>"$work/cut.err" </dev/null; rc1=$?
+  [[ $rc1 -eq 1 ]] && ok "a cut upload fails the run" || notok "a cut upload (got $rc1)"
+  id="$(id_of .)"
+  out="$(timeout 60 "$PELICAN" peck get "$id" 2>&1 >/dev/null)"; rc1=$?
+  [[ $rc1 -eq 1 && $out == *"did not finish"* ]] && ok "get refuses a half-copied peck" || { notok "get of a half-copied peck (got $rc1)"; diag "$out"; }
+  run_ok "the next run retries the cut copy"
+  same "the retried copy is whole" one "$(P 'cat /workspace/a.txt' 2>&1)"
+  C diff >/dev/null 2>&1 && ok "diff works after a retried copy" || notok "diff after a retried copy"
+  C rm >/dev/null 2>&1
+
+  # Everything arrives but the answer is lost.
+  new_repo "$work/lost"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  : >"$standin/lose-answer"
+  C run >/dev/null 2>"$work/lost.err" </dev/null || true
+  id="$(id_of .)"
+  run_ok "run after a lost answer"
+  P 'echo two >/workspace/a.txt'
+  C diff >"$work/diff.out" 2>"$work/diff.err" && grep -q '^+two$' "$work/diff.out" \
+    && ok "diff works although the answer to the copy was lost" || { notok "diff after a lost answer"; diag "$(cat "$work/diff.err")"; }
+  C rm >/dev/null 2>&1
+  cd "$work" || exit 1
+}
+
+# ---------------------------------------------------------------- get
+# Everything Claude could see, to compare before and after a download.
+peck_view='cd /workspace && { cat .git/HEAD; sha256sum .git/index .git/config; GIT_OPTIONAL_LOCKS=0 git status --porcelain -uall; git for-each-ref; git stash list; git count-objects -v; ls -A .git | sort; find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 sha256sum; }'
+claude_git='set -e; cd /workspace; export GIT_AUTHOR_NAME=c GIT_AUTHOR_EMAIL=c@peck GIT_COMMITTER_NAME=c GIT_COMMITTER_EMAIL=c@peck'
+work_of_claude() {
+  mode=local
+  local id before log files rc
+  new_repo "$work/busy"; printf '*.log\n' >.gitignore; printf 'a\n' >a.txt; "$git_bin" add -A; "$git_bin" commit -qm one
+  printf 'dirty\n' >>a.txt
+  "$git_bin" config user.name 'Ada "$(id)" O'\''Neil'
+  claude_idle; run_ok "run for the busy peck"
+  id="$(id_of .)"
+  same "the peck commits as the user, whatever the name holds" 'Ada "$(id)" O'\''Neil <t@example.invalid>' \
+    "$(P 'cd /workspace && echo "$(git config user.name) <$(git config user.email)>"' 2>&1)"
+  # A side branch, a stash, a commit on pelican, then a rebase that stops on a
+  # conflict, with a force-added ignored file staged on top.
+  out="$(P "$claude_git"'
+    echo stashed >>a.txt; git stash push -qm kept-aside
+    git checkout -q -b side; echo s >side.txt; git add side.txt; git commit -qm on-side
+    git checkout -q pelican; echo p >c.txt; git add c.txt; git commit -qm on-pelican
+    git checkout -q -b topic HEAD~1; echo t >c.txt; git add c.txt; git commit -qm on-topic
+    git rebase pelican >/dev/null 2>&1 || true
+    echo forced >forced.log; git add -f forced.log; echo loose >loose.txt' 2>&1)" || diag "$out"
+  before="$(P "$peck_view")"
+  C apply >"$work/apply.out" 2>&1; rc=$?
+  [[ $rc -eq 0 ]] && ok "apply of a peck in the middle of a rebase" || { notok "apply mid-rebase (got $rc)"; diag "$(cat "$work/apply.out")"; }
+  same "get changed nothing Claude can see" "$before" "$(P "$peck_view")"
+  log="$("$git_bin" log --format=%s "refs/heads/pelican/$id" 2>&1)"
+  for s in on-side on-pelican on-topic kept-aside; do
+    [[ $log == *"$s"* ]] && ok "the branch holds Claude's $s commit" || notok "the branch lost Claude's $s commit"
+  done
+  files="$("$git_bin" ls-tree -r --name-only "refs/heads/pelican/$id" 2>&1 | tr '\n' ' ')"
+  same "the branch holds the staged, ignored and loose files" ".gitignore a.txt c.txt forced.log loose.txt " "$files"
+
+  # Claude rewrites the very commit that was sent: the work must still come back.
+  P "$claude_git"'
+    git rebase --abort; git checkout -qf pelican; git reset -q --hard HEAD~1
+    git branch -qD side topic; git stash clear; git commit -q --amend -m rewritten; echo after >d.txt' >/dev/null 2>&1
+  C diff >"$work/diff.out" 2>"$work/diff.err"; rc=$?
+  [[ $rc -eq 0 ]] && grep -q '^+after$' "$work/diff.out" && ok "diff after Claude rewrote the sent commit" || { notok "diff after a rewrite (got $rc)"; diag "$(cat "$work/diff.err")"; }
+
+  # Escape sequences: harmless on a terminal, byte for byte in a pipe.
+  P 'printf "x \033[31mred\033]0;title\007\n" >/workspace/a.txt'
+  C diff >"$work/diff.out" 2>&1
+  grep -q "$(printf '\033\\[31m')" "$work/diff.out" && ok "piped diff keeps the exact bytes" || notok "piped diff changed the bytes"
+  env PELICAN_BIN="$shim" PAGER=cat GIT_PAGER=cat script -qec "sh '$work/client.sh' diff" /dev/null </dev/null >"$work/tty.out" 2>&1
+  grep -q 'red' "$work/tty.out" && ! grep -q "$(printf '[\033\007]')" "$work/tty.out" && ok "diff on a terminal shows no control characters" \
+    || { notok "diff on a terminal"; diag "$(od -c "$work/tty.out" | grep -E '033|\\a' | head -3)"; }
+  # A nested repository cannot be returned: say so, do not drop its files.
+  P 'd=/workspace/$(printf "n\033[32mest"); git init -q "$d"; cd "$d"; echo n >f; git add f; git -c user.name=c -c user.email=c@c commit -qm n' >/dev/null 2>&1
+  C diff >/dev/null 2>"$work/nest.err"; rc=$?
+  [[ $rc -eq 1 && "$(cat "$work/nest.err")" == *"nested git repository"* ]] && ok "a nested repository in the peck is refused, not dropped" \
+    || { notok "nested repository in the peck (got $rc)"; diag "$(cat "$work/nest.err")"; }
+  ! grep -q "$(printf '\033')" "$work/nest.err" && ok "text from the peck is escaped in the message" || notok "a raw escape reached the terminal"
+  C rm >/dev/null 2>&1
+
+  # No identity of the user's own: a neutral one.
+  rm -rf "$work/anon"; mkdir "$work/anon"; cd "$work/anon" || exit 1
+  "$git_bin" init -q -b main .; echo a >a
+  run_ok "run with no git identity"
+  id="$(id_of .)"
+  same "with no identity the peck commits as Pelican" "Pelican <pelican@localhost>" "$(P 'cd /workspace && echo "$(git config user.name) <$(git config user.email)>"' 2>&1)"
+  C rm >/dev/null 2>&1
+  cd "$work" || exit 1
+}
+
+# ---------------------------------------------------------------- guards
+refused() { # label, verb, id: exit 1 and a plain message
+  local rc
+  timeout 60 "$PELICAN" peck "$2" "$3" </dev/null >/dev/null 2>"$work/ref.err"; rc=$?
+  [[ $rc -eq 1 ]] && ok "$1: peck $2 is refused" || { notok "$1: peck $2 (got $rc)"; diag "$(cat "$work/ref.err")"; }
+}
+guards() {
+  mode=local
+  local v id out set
+  # An instance that only has the name is not a peck.
+  "$PELICAN" spawn peck-legacy --image host >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
+  for v in open get rm; do refused "an unrelated peck-legacy" "$v" legacy; done
+  [[ "$("$PELICAN" peck list --json)" != *legacy* ]] && ok "peck list --json leaves it out" || notok "peck list --json shows it"
+  # Destroying it ourselves succeeds only if none of the above did.
+  "$PELICAN" destroy peck-legacy >"$work/spawn.out" 2>&1 && ok "the unrelated instance was still there" || { notok "the unrelated instance was destroyed"; diag "$(cat "$work/spawn.out")"; }
+
+  # Every peck has no network, whatever the server's default is.
+  new_repo "$work/net"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  claude_idle; run_ok "run on a server with no network for sandboxes"
+  id="$(id_of .)"
+  cp "$cfg" "$work/cfg.net"
+  for set in "security.network host" "security.network allow" "instance.network.mode host" "instance.network.mode isolated"; do
+    cp "$work/cfg.net" "$cfg"
+    # shellcheck disable=SC2086
+    out="$("$PELICAN" config set $set 2>&1 && "$PELICAN" config reload 2>&1)" || diag "$out"
+    refused "$set, new peck" open netcheck
+    [[ "$("$PELICAN" peck list --json)" != *netcheck* ]] && ok "$set: no peck was left behind" || { notok "$set: a peck was made"; "$PELICAN" destroy peck-netcheck >/dev/null 2>&1; }
+    refused "$set, existing peck" open "$id"
+    refused "$set, existing peck" get "$id"
+  done
+  cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
+  # A peck started while the server shared its network keeps it: refuse it.
+  "$PELICAN" config set security.network host >/dev/null 2>&1; "$PELICAN" config reload >/dev/null 2>&1
+  "$PELICAN" spawn peck-hosted --image host --agent claude >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
+  # A running program keeps the old namespace alive.
+  timeout 60 "$PELICAN" proc start peck-hosted keep -- sleep 600 >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
+  cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
+  refused "a peck still on the host network" open hosted
+  "$PELICAN" destroy peck-hosted >/dev/null 2>&1
+  run_ok "run works again with the network off"
   C rm >/dev/null 2>&1
   cd "$work" || exit 1
 }
@@ -552,6 +763,7 @@ CFG
 if [[ $up -ne 1 ]]; then
   notrun "journeys: no daemon (needs root and the full rung)"
 else
+  [[ ! -e $PELICAN_DATA_DIR/images/host ]] && ok "no host image before the first peck" || notok "a host image already exists"
   echo "# stage B: the journey on the server"
   journey local
   echo "# stage B2: the public commands (the binary's embedded script)"
@@ -570,7 +782,7 @@ else
 
   echo "# stage C: the journey from a laptop over real ssh"
   if ! have command -v sshd || ! have command -v ssh-keygen; then
-    notrun "sshd journey: no sshd on this host"
+    notok "sshd journey: no sshd or ssh-keygen on this host"
   elif ! start_sshd; then
     notok "a private sshd on 127.0.0.1 accepts the test key"
   else
@@ -592,6 +804,11 @@ else
   echo "# stage D: repo shapes and a hostile peck"
   shapes local
   hostile
+  echo "# stage E: what is copied, what comes back, and the guards"
+  copies
+  first_copy
+  work_of_claude
+  guards
   wakes
   [[ "$(cat "$logf")" != *"$KEY"* ]] && ok "the daemon log holds no key" || notok "the daemon log holds no key"
 fi

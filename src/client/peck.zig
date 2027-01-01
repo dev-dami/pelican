@@ -13,6 +13,7 @@ const exit = @import("../ctx.zig").exit;
 const protocol = @import("../protocol/root.zig");
 const client_mod = @import("root.zig");
 const images = @import("../images/root.zig");
+const config = @import("../config/root.zig");
 
 const Client = client_mod.Client;
 
@@ -26,10 +27,8 @@ pub const host_image = "host";
 pub const agent_kind = "claude";
 pub const max_id_len = 32;
 
-/// Bundle paths used by the in-peck git steps (workspace-relative for the
-/// write/read verbs).
-pub const put_bundle_rel = ".git/peck-in.bundle";
-pub const get_bundle_rel = ".git/peck-out.bundle";
+/// The largest bundle `get` will copy out of a peck.
+pub const max_bundle: u64 = 2 << 30;
 
 /// Public id: `[a-z0-9-]{1,32}`, no leading hyphen (the daemon rejects that
 /// internally, hence the `peck-` prefix on its own names).
@@ -55,8 +54,12 @@ pub fn publicId(name: []const u8) ?[]const u8 {
     return if (validId(id)) id else null;
 }
 
+/// The one shape a peck has. The name alone proves nothing: an unrelated
+/// instance may be called `peck-web`, and no verb may touch it.
 fn isPeck(row: std.json.Value) bool {
-    return publicId(protocol.getStr(row, "name") orelse "") != null;
+    return publicId(protocol.getStr(row, "name") orelse "") != null and
+        std.mem.eql(u8, protocol.getStr(row, "image") orelse "", host_image) and
+        std.mem.eql(u8, protocol.getStr(row, "agent") orelse "", agent_kind);
 }
 
 /// Rows of pecks only, from a `list` result. Plumbing JSON never shows
@@ -158,7 +161,11 @@ fn connect(ctx: *Ctx) anyerror!Client {
 /// One request whose error means the verb failed: the daemon's code and
 /// message go to stderr, never to stdout.
 fn callOk(ctx: *Ctx, c: *Client, method: protocol.Method, params: ?std.json.Value) anyerror!std.json.Value {
-    const resp = c.call(ctx.arena, method, params) catch |e| switch (e) {
+    return callIn(ctx, ctx.arena, c, method, params);
+}
+
+fn callIn(ctx: *Ctx, a: std.mem.Allocator, c: *Client, method: protocol.Method, params: ?std.json.Value) anyerror!std.json.Value {
+    const resp = c.call(a, method, params) catch |e| switch (e) {
         error.ConnectionClosed => return die(ctx, "lost connection to the daemon (it stopped or restarted)", .{}),
         else => return die(ctx, "{s}: {s}", .{ verbName(method), @errorName(e) }),
     };
@@ -197,13 +204,25 @@ fn rowNamed(result: std.json.Value, name: []const u8) ?std.json.Value {
 const Status = struct {
     data_dir: []const u8,
     rung: []const u8,
+    config_path: []const u8,
+    details: []const std.json.Value,
+
+    fn says(st: Status, prefix_text: []const u8, part: []const u8) bool {
+        for (st.details) |d| {
+            if (d == .string and std.mem.startsWith(u8, d.string, prefix_text) and std.mem.indexOf(u8, d.string, part) != null) return true;
+        }
+        return false;
+    }
 };
 
 fn daemonStatus(ctx: *Ctx, c: *Client) anyerror!Status {
     const r = try callOk(ctx, c, .status, null);
+    const details = protocol.getField(r, "details");
     return .{
         .data_dir = protocol.getStr(r, "data_dir") orelse "",
         .rung = protocol.getStr(r, "rung") orelse "",
+        .config_path = protocol.getStr(r, "config_path") orelse "",
+        .details = if (details != null and details.? == .array) details.?.array.items else &.{},
     };
 }
 
@@ -211,6 +230,66 @@ fn daemonStatus(ctx: *Ctx, c: *Client) anyerror!Status {
 fn requireFull(ctx: *Ctx, st: Status) Failure!void {
     if (std.mem.eql(u8, st.rung, "full")) return;
     return die(ctx, "this daemon runs at rung '{s}'; a peck needs full isolation (see `pelican doctor`)", .{if (st.rung.len == 0) "?" else st.rung});
+}
+
+/// A peck has no network (`peck allow` adds single domains to that). The
+/// server's default policy is what a peck gets, so it has to be "deny":
+/// `[instance.network]` when set, else what the daemon says `[security]
+/// network` is.
+fn requireDeny(ctx: *Ctx, st: Status) anyerror!void {
+    var diag: config.Diag = .{};
+    const cfg: config.Config = if (st.config_path.len == 0) .{} else config.loadFile(ctx.arena, ctx.io, st.config_path, &diag) catch
+        return die(ctx, "cannot read {s}, so the peck's network cannot be checked", .{st.config_path});
+    if (cfg.net.default.set) {
+        if (cfg.net.default.mode == .deny) return;
+    } else if (st.says("network: deny", "")) return;
+    return die(ctx, "this server gives its sandboxes a network, and a peck must have none: set the default network to \"deny\" (security.network, or [instance.network] mode) and restart pelican", .{});
+}
+
+/// What is in the peck's /workspace: nothing worth keeping (new, or a first
+/// copy that did not finish), or work.
+const Workspace = enum { empty, work };
+
+/// Check the network the peck really has, before anything else runs in it: a
+/// peck started under another config keeps its old one until it restarts.
+fn inspect(ctx: *Ctx, c: *Client, name: []const u8, st: Status) anyerror!Workspace {
+    const r = try execShell(ctx, c, name, inspect_script);
+    var lines = std.mem.splitScalar(u8, r.output, '\n');
+    const netns = lines.next() orelse "";
+    const proxy = lines.next() orelse "";
+    const state = lines.next() orelse "";
+    if (r.code != 0 or !std.mem.startsWith(u8, netns, "net:[")) return die(ctx, "cannot check the network of the peck", .{});
+    var buf: [64]u8 = undefined;
+    const n = linux.readlink("/proc/self/ns/net", &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS or std.mem.eql(u8, netns, buf[0..n]))
+        return die(ctx, "this peck shares the server's network; restart pelican, then run `pelican rm` and `pelican run`", .{});
+    // `peck allow` also sets the proxy variables, so they only count against a
+    // peck while the daemon says a network setting has not reached every sandbox.
+    if (std.mem.eql(u8, proxy, "proxy") and (st.says("pending: ", "network") or st.says("not live: ", "network")))
+        return die(ctx, "this peck still has the network of an older config; restart pelican and try again", .{});
+    return if (std.mem.eql(u8, state, "empty")) .empty else .work;
+}
+
+/// Text that came out of a peck, with control characters spelled out so it
+/// cannot drive a terminal.
+fn writePlain(w: *std.Io.Writer, text: []const u8) !void {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const ch = text[i];
+        if (ch == 0xc2 and i + 1 < text.len and text[i + 1] >= 0x80 and text[i + 1] <= 0x9f) {
+            i += 1;
+            try w.print("\\x{x:0>2}", .{text[i]});
+        } else if ((ch < 0x20 and ch != '\n' and ch != '\t') or ch == 0x7f) {
+            try w.print("\\x{x:0>2}", .{ch});
+        } else try w.writeByte(ch);
+    }
+}
+
+fn printPeck(ctx: *Ctx, output: []const u8) !void {
+    const text = std.mem.trimEnd(u8, output, "\r\n");
+    if (text.len == 0) return;
+    try writePlain(ctx.err, text);
+    try ctx.err.writeByte('\n');
 }
 
 /// Make sure the `host` image exists, creating it only when it is absent.
@@ -294,7 +373,7 @@ fn idArg(ctx: *Ctx, rest: []const []const u8) anyerror![]const u8 {
 }
 
 /// Create the peck if it is missing, wake it if asleep. `open` is the only
-/// verb that creates, and only a successful create reports `new: true`.
+/// verb that creates. `new` means the repo still has to be copied in.
 pub fn openPeck(ctx: *Ctx, id: []const u8) anyerror!u8 {
     const a = ctx.arena;
     const name = try daemonName(a, id);
@@ -302,12 +381,8 @@ pub fn openPeck(ctx: *Ctx, id: []const u8) anyerror!u8 {
     defer c.close();
     const st = try daemonStatus(ctx, &c);
     try requireFull(ctx, st);
-    if (rowNamed(try callOk(ctx, &c, .list, null), name)) |row| {
-        try checkPeckRow(ctx, row, name);
-        const state = try wake(ctx, &c, name, protocol.getStr(row, "state") orelse "?");
-        try writeOpened(ctx.out, id, false, state);
-        return exit.ok;
-    }
+    try requireDeny(ctx, st);
+    if (rowNamed(try callOk(ctx, &c, .list, null), name)) |row| return reopen(ctx, &c, st, id, name, row);
     try ensureHostImage(ctx, st);
     var p = protocol.Obj.init(a);
     try p.str(a, "name", name);
@@ -318,39 +393,48 @@ pub fn openPeck(ctx: *Ctx, id: []const u8) anyerror!u8 {
         else => return die(ctx, "spawn: {s}", .{@errorName(e)}),
     };
     if (spawned.@"error") |err| {
-        // Someone else created it between the list and here: reopen, and do
-        // not report a create.
+        // Someone else created it between the list and here.
         if (std.mem.eql(u8, err.code, protocol.code.exists)) {
             const again = rowNamed(try callOk(ctx, &c, .list, null), name) orelse return dieText(ctx, not_found_msg);
-            try checkPeckRow(ctx, again, name);
-            const state = try wake(ctx, &c, name, protocol.getStr(again, "state") orelse "?");
-            try writeOpened(ctx.out, id, false, state);
-            return exit.ok;
+            return reopen(ctx, &c, st, id, name, again);
         }
         return die(ctx, "spawn: {s} ({s})", .{ err.message, err.code });
     }
+    _ = inspect(ctx, &c, name, st) catch |e| {
+        // It holds nothing yet: do not leave a peck we would refuse to use.
+        var d = protocol.Obj.init(a);
+        try d.str(a, "name", name);
+        _ = c.call(a, .destroy, d.value()) catch null;
+        return e;
+    };
     const state = protocol.getStr(spawned.result, "state") orelse "created";
     try writeOpened(ctx.out, id, true, state);
     return exit.ok;
 }
 
-/// A row that is not this peck's shape (another image, another agent) is
-/// never operated on.
-fn checkPeckRow(ctx: *Ctx, row: std.json.Value, name: []const u8) Failure!void {
-    const image = protocol.getStr(row, "image") orelse "";
-    const agent = protocol.getStr(row, "agent") orelse "";
-    if (image.len > 0 and !std.mem.eql(u8, image, host_image))
-        return die(ctx, "'{s}' exists with image '{s}', not '{s}'; it is not a peck", .{ name, image, host_image });
-    if (protocol.getField(row, "agent") != null and !std.mem.eql(u8, agent, agent_kind))
-        return die(ctx, "'{s}' exists with agent '{s}', not '{s}'; it is not a peck", .{ name, agent, agent_kind });
+fn reopen(ctx: *Ctx, c: *Client, st: Status, id: []const u8, name: []const u8, row: std.json.Value) anyerror!u8 {
+    try checkPeckRow(ctx, row, name);
+    const state = try wake(ctx, c, name, protocol.getStr(row, "state") orelse "?");
+    const look = try inspect(ctx, c, name, st);
+    try writeOpened(ctx.out, id, look == .empty, state);
+    return exit.ok;
 }
 
-/// The peck's row, checked and woken, or "peck not found". `get` and `put`
-/// never create.
-fn existing(ctx: *Ctx, c: *Client, name: []const u8) anyerror![]const u8 {
+/// A row that only has a peck's name is never operated on.
+fn checkPeckRow(ctx: *Ctx, row: std.json.Value, name: []const u8) Failure!void {
+    if (!isPeck(row)) return die(ctx, "'{s}' exists but is not a peck; it was left alone", .{name});
+}
+
+/// The peck's row, checked and woken, with a checked network, or "peck not
+/// found". `get` and `put` never create.
+fn existing(ctx: *Ctx, c: *Client, name: []const u8) anyerror!void {
+    const st = try daemonStatus(ctx, c);
+    try requireFull(ctx, st);
+    try requireDeny(ctx, st);
     const row = rowNamed(try callOk(ctx, c, .list, null), name) orelse return dieText(ctx, not_found_msg);
     try checkPeckRow(ctx, row, name);
-    return wake(ctx, c, name, protocol.getStr(row, "state") orelse "?");
+    _ = try wake(ctx, c, name, protocol.getStr(row, "state") orelse "?");
+    _ = try inspect(ctx, c, name, st);
 }
 
 const ExecOut = struct {
@@ -410,33 +494,41 @@ pub fn readChunk() usize {
     return protocol.max_data / 2;
 }
 
+/// Random hex naming one request's staging file, so that two requests never
+/// share one.
+fn nonce(ctx: *Ctx) Failure![16]u8 {
+    var raw: [8]u8 = undefined;
+    if (linux.getrandom(&raw, raw.len, 0) != raw.len) return die(ctx, "cannot read random bytes", .{});
+    return std.fmt.bytesToHex(raw, .lower);
+}
+
 /// `put <id>`: a git bundle on stdin becomes the peck's /workspace, checked
-/// out on branch `pelican`. Refuses a peck that already has work.
+/// out on branch `pelican`. Refuses a peck that already has work; a copy that
+/// did not finish is done again.
 pub fn put(ctx: *Ctx, id: []const u8) anyerror!u8 {
     const a = ctx.arena;
     const name = try daemonName(a, id);
     var c = try connect(ctx);
     defer c.close();
-    const st = try daemonStatus(ctx, &c);
-    try requireFull(ctx, st);
-    _ = try existing(ctx, &c, name);
-    // 1. /workspace must be empty, dotfiles included; claim .git with one
-    //    mkdir so two puts cannot both win.
+    try existing(ctx, &c, name);
+    // 1. Mark the copy as started, before a byte lands.
     const claim = try execShell(ctx, &c, name, claim_script);
     switch (claim.code) {
         0 => {},
         4 => return dieText(ctx, has_work_msg),
         else => {
-            const why = if (claim.output.len > 0) claim.output else "the workspace could not be claimed";
-            return die(ctx, "put: {s}", .{std.mem.trimEnd(u8, why, "\r\n")});
+            try printPeck(ctx, claim.output);
+            return die(ctx, "put: the workspace could not be claimed", .{});
         },
     }
     // 2. Stage the bundle under .git, one bounded chunk at a time.
-    try stage(ctx, &c, name);
+    const tag = try nonce(ctx);
+    try stage(ctx, &c, name, try std.fmt.allocPrint(a, ".git/peck-in-{s}.bundle", .{tag}));
     // 3. Git runs inside only: fetch the one advertised ref, check it out.
-    const r = try execShell(ctx, &c, name, put_script);
+    const r = try execShell(ctx, &c, name, try std.fmt.allocPrint(a, "N={s}\n{s}", .{ tag, put_script }));
+    if (r.code == 4) return dieText(ctx, has_work_msg);
     if (r.code != 0) {
-        try ctx.err.print("{s}\n", .{std.mem.trimEnd(u8, r.output, "\r\n")});
+        try printPeck(ctx, r.output);
         return dieText(ctx, "pelican: put: git in the peck refused this bundle");
     }
     return exit.ok;
@@ -444,7 +536,7 @@ pub fn put(ctx: *Ctx, id: []const u8) anyerror!u8 {
 
 /// Chunked `.write` with append: bounded memory, and a written count that
 /// has to match what we sent.
-fn stage(ctx: *Ctx, c: *Client, name: []const u8) anyerror!void {
+fn stage(ctx: *Ctx, c: *Client, name: []const u8, path: []const u8) anyerror!void {
     const a = ctx.arena;
     const chunk = writeChunk(c);
     const buf = try a.alloc(u8, chunk);
@@ -453,18 +545,18 @@ fn stage(ctx: *Ctx, c: *Client, name: []const u8) anyerror!void {
     while (true) {
         const n = readStdin(buf) catch |e| return die(ctx, "put: reading stdin: {s}", .{@errorName(e)});
         if (n == 0) break;
-        try writePiece(ctx, c, name, buf[0..n], !first);
+        try writePiece(ctx, c, name, path, buf[0..n], !first);
         first = false;
         total += n;
     }
     if (total == 0) return die(ctx, "put: no git bundle on stdin", .{});
 }
 
-fn writePiece(ctx: *Ctx, c: *Client, name: []const u8, data: []const u8, append: bool) anyerror!void {
+fn writePiece(ctx: *Ctx, c: *Client, name: []const u8, path: []const u8, data: []const u8, append: bool) anyerror!void {
     const a = ctx.arena;
     var p = protocol.Obj.init(a);
     try p.str(a, "name", name);
-    try p.str(a, "path", put_bundle_rel);
+    try p.str(a, "path", path);
     try p.int(a, "raw_len", @as(u64, data.len));
     try p.boolean(a, "append", append);
     const id = c.send(a, .write, p.value()) catch |e| switch (e) {
@@ -496,60 +588,57 @@ fn readStdin(buf: []u8) !usize {
     return got;
 }
 
-/// `get <id>`: commit Claude's leftover work inside the peck and write a
-/// bundle of branch `pelican` to stdout. Wakes the peck; never creates it.
+/// `get <id>`: write a bundle of branch `pelican` holding all of Claude's work
+/// to stdout, changing nothing Claude can see. Wakes the peck; never creates it.
 pub fn get(ctx: *Ctx, id: []const u8) anyerror!u8 {
     const a = ctx.arena;
     const name = try daemonName(a, id);
     var c = try connect(ctx);
     defer c.close();
-    const st = try daemonStatus(ctx, &c);
-    try requireFull(ctx, st);
-    _ = try existing(ctx, &c, name);
-    const r = try execShell(ctx, &c, name, get_script);
+    try existing(ctx, &c, name);
+    const tag = try nonce(ctx);
+    const path = try std.fmt.allocPrint(a, ".git/peck-out-{s}.bundle", .{tag});
+    // Removed however this ends: a failed step, a lost daemon or a reader that
+    // went away.
+    defer _ = execShell(ctx, &c, name, std.fmt.allocPrint(a, "rm -f /workspace/{s}", .{path}) catch "true") catch {};
+    const r = try execShell(ctx, &c, name, try std.fmt.allocPrint(a, "N={s}\n{s}", .{ tag, get_script }));
     if (r.code != 0) {
-        try ctx.err.print("{s}\n", .{std.mem.trimEnd(u8, r.output, "\r\n")});
+        try printPeck(ctx, r.output);
         return dieText(ctx, "pelican: get: git in the peck could not prepare a bundle");
     }
-    _ = try readOut(ctx, &c, name);
-    const clean = try execShell(ctx, &c, name, cleanup_script);
-    if (clean.code != 0) try ctx.err.writeAll("pelican: get: the bundle left inside the peck was not removed\n");
+    try readOut(ctx, &c, name, path);
     return exit.ok;
 }
 
-/// Copy the staged bundle out by offset, base64 at a time, checking that it
-/// makes progress and matches the size the daemon reports.
-fn readOut(ctx: *Ctx, c: *Client, name: []const u8) anyerror!u64 {
-    const a = ctx.arena;
-    const chunk = readChunk();
+/// Copy the staged bundle out by offset, base64 at a time. Memory is bounded
+/// by one chunk, and exactly the advertised size comes out.
+fn readOut(ctx: *Ctx, c: *Client, name: []const u8, path: []const u8) anyerror!void {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
     var offset: u64 = 0;
-    var got: u64 = 0;
-    var want: ?u64 = null;
-    while (true) {
+    var size: u64 = 0;
+    while (offset == 0 or offset < size) {
+        _ = scratch.reset(.retain_capacity);
+        const a = scratch.allocator();
         var p = protocol.Obj.init(a);
         try p.str(a, "name", name);
-        try p.str(a, "path", get_bundle_rel);
+        try p.str(a, "path", path);
         try p.int(a, "offset", offset);
-        try p.int(a, "length", @as(u64, chunk));
-        const r = try callOk(ctx, c, .read, p.value());
-        const size = protocol.getU64(r, "size") orelse 0;
-        if (want == null) {
-            want = size;
+        try p.int(a, "length", @as(u64, readChunk()));
+        const r = try callIn(ctx, a, c, .read, p.value());
+        const now = protocol.getU64(r, "size") orelse 0;
+        if (offset == 0) {
+            size = now;
             if (size == 0) return die(ctx, "get: the peck produced an empty bundle", .{});
-        } else if (want.? != size) return die(ctx, "get: the bundle changed while it was being read", .{});
+            if (size > max_bundle) return die(ctx, "get: the peck's work is {d} bytes, over the limit of {d}", .{ size, max_bundle });
+        } else if (now != size) return die(ctx, "get: the bundle changed while it was being read", .{});
         const data = try protocol.decodeBase64(a, protocol.getStr(r, "data") orelse "");
-        if (data.len == 0) {
-            if (protocol.getBool(r, "eof") orelse true) break;
-            return die(ctx, "get: the peck stopped answering at byte {d} of {d}", .{ offset, size });
-        }
+        if (data.len == 0 or data.len > size - offset)
+            return die(ctx, "get: the peck stopped at byte {d} of {d}", .{ offset, size });
         try ctx.out.writeAll(data);
         offset += data.len;
-        got += data.len;
-        if (offset >= size) break;
     }
-    if (got == 0) return die(ctx, "get: the peck produced an empty bundle", .{});
     try ctx.out.flush();
-    return got;
 }
 
 /// `rm <id>`: destroy the peck. Empty stdout on success.
@@ -558,7 +647,8 @@ pub fn remove(ctx: *Ctx, id: []const u8) anyerror!u8 {
     const name = try daemonName(a, id);
     var c = try connect(ctx);
     defer c.close();
-    if (rowNamed(try callOk(ctx, &c, .list, null), name) == null) return dieText(ctx, not_found_msg);
+    const row = rowNamed(try callOk(ctx, &c, .list, null), name) orelse return dieText(ctx, not_found_msg);
+    try checkPeckRow(ctx, row, name);
     var p = protocol.Obj.init(a);
     try p.str(a, "name", name);
     _ = try callOk(ctx, &c, .destroy, p.value());
@@ -646,126 +736,128 @@ pub fn termCode(term: std.process.Child.Term) u8 {
 
 // ---- in-peck git steps ----
 //
-// Every step is fixed text: the peck supplies files, never commands. Git
-// runs with system and global config off, a config we write ourselves, a
-// fixed identity, an empty hooks dir and an empty template, so nothing in
-// the workspace (config, hooks, fsmonitor, filters, signing, helpers) can
-// run a program.
+// Every step is fixed text: the peck supplies files, never commands. Git runs
+// with system and global config off and hooks disabled. `put` writes into a
+// workspace nobody has worked in; `get` works on a private copy of the git
+// metadata, so the peck's own config never runs and nothing of Claude's moves.
 
-const git_env =
-    \\export GIT_CONFIG_NOSYSTEM=1
-    \\export GIT_CONFIG_GLOBAL=/dev/null
-    \\export GIT_TERMINAL_PROMPT=0
-    \\export GIT_ASKPASS=/bin/false
-    \\export GIT_DIR=/workspace/.git
-    \\export GIT_WORK_TREE=/workspace
-    \\export GIT_AUTHOR_NAME=pelican
-    \\export GIT_AUTHOR_EMAIL=pelican@peck
-    \\export GIT_COMMITTER_NAME=pelican
-    \\export GIT_COMMITTER_EMAIL=pelican@peck
-    \\export HOME=/workspace/.git/peck-home
-    \\mkdir -p /workspace/.git/peck-home
+/// Three lines: the network namespace, whether a proxy is set, and whether the
+/// workspace holds work.
+const inspect_script =
+    \\set -u
+    \\readlink /proc/self/ns/net || exit 1
+    \\if [ -n "${HTTP_PROXY:-}" ]; then echo proxy; else echo direct; fi
+    \\if [ -e /workspace/.git/peck-partial ] || [ -z "$(find /workspace -mindepth 1 ! -path /workspace/.git 2>/dev/null | head -n 1)" ]; then
+    \\  echo empty
+    \\else
+    \\  echo work
+    \\fi
     \\
 ;
 
-/// `/workspace` empty (dotfiles included), then `.git` claimed by one mkdir:
-/// exit 4 means the peck already has work, anything else non-zero is a real
-/// failure.
+/// `.git/peck-partial` is there from the first byte of a copy to its last step,
+/// and only then. Exit 4 means the peck already has work.
 const claim_script =
     \\set -u
-    \\if [ -e /workspace ] && [ ! -d /workspace ]; then echo "put: /workspace is not a directory"; exit 5; fi
     \\mkdir -p /workspace || exit 5
-    \\for f in /workspace/* /workspace/.[!.]* /workspace/..?*; do
-    \\  if [ -e "$f" ] || [ -h "$f" ]; then echo "put: workspace is not empty: $f"; exit 4; fi
-    \\done
-    \\mkdir /workspace/.git || exit 4
+    \\exec 9</workspace && flock 9 || exit 5
+    \\if [ ! -e /workspace/.git/peck-partial ]; then
+    \\  [ -z "$(find /workspace -mindepth 1 ! -path /workspace/.git | head -n 1)" ] || exit 4
+    \\  mkdir -p /workspace/.git && : > /workspace/.git/peck-partial || exit 5
+    \\fi
     \\exit 0
     \\
 ;
 
-const put_script = git_env ++
-    \\set -eu
-    \\B=/workspace/.git/peck-in.bundle
-    \\N=/workspace/.git/peck-nohooks
-    \\F=/workspace/.git/peck-config
-    \\mkdir -p "$N"
-    \\: > "$N/empty-attributes"
-    \\{
-    \\  echo '[core]'
-    \\  echo '  repositoryformatversion = 0'
-    \\  echo '  bare = false'
-    \\  echo '  hooksPath = /workspace/.git/peck-nohooks'
-    \\  echo '  fsmonitor = false'
-    \\  echo '  untrackedCache = false'
-    \\  echo '  splitIndex = false'
-    \\  echo '  attributesFile = /workspace/.git/peck-nohooks/empty-attributes'
-    \\  echo '[gc]'
-    \\  echo '  auto = 0'
-    \\} > "$F"
-    \\git init -q --template= /workspace
-    \\cp "$F" /workspace/.git/config
-    \\rm -f "$F"
-    \\# Only refs/heads/pelican may come over: no other ref is accepted.
-    \\git bundle list-heads "$B" > "$N/heads" || { echo "put: not a git bundle"; exit 6; }
-    \\if [ ! -s "$N/heads" ]; then echo "put: the bundle advertises no ref"; exit 6; fi
-    \\while read -r sha ref; do
-    \\  case "$ref" in
-    \\    refs/heads/pelican) ;;
-    \\    *) echo "put: the bundle advertises $ref, not refs/heads/pelican"; exit 7 ;;
-    \\  esac
-    \\done < "$N/heads"
-    \\git fetch -q --no-tags --no-write-fetch-head "$B" 'refs/heads/pelican:refs/heads/pelican'
-    \\git checkout -q -f -B pelican refs/heads/pelican
-    \\rm -f "$B" "$N/heads"
-    \\exit 0
-    \\
-;
-
-const get_script = git_env ++
+const put_script =
     \\set -eu
     \\G=/workspace/.git
-    \\N="$G/peck-nohooks"
-    \\B="$G/peck-out.bundle"
-    \\# Fresh each time: the peck may have filled it with hooks.
-    \\rm -rf "$N"
-    \\mkdir -p "$N"
-    \\: > "$N/empty-attributes"
-    \\rm -f "$B"
-    \\if [ -f "$G/config" ]; then cp "$G/config" "$G/peck-config.bak"; fi
-    \\# Claude's own config goes back however this ends.
-    \\trap 'if [ -f "$G/peck-config.bak" ]; then mv "$G/peck-config.bak" "$G/config"; fi' EXIT
-    \\{
-    \\  echo '[core]'
-    \\  echo '  repositoryformatversion = 0'
-    \\  echo '  bare = false'
-    \\  echo '  hooksPath = /workspace/.git/peck-nohooks'
-    \\  echo '  fsmonitor = false'
-    \\  echo '  untrackedCache = false'
-    \\  echo '  splitIndex = false'
-    \\  echo '  attributesFile = /workspace/.git/peck-nohooks/empty-attributes'
-    \\  echo '[gc]'
-    \\  echo '  auto = 0'
-    \\} > "$G/config"
-    \\git rev-parse --git-dir >/dev/null 2>&1 || { echo "get: no git repository in the peck"; exit 8; }
-    \\# Claude's leftover work: tracked, deleted and untracked, never ignored.
-    \\# An empty snapshot is skipped, so no empty commit is made.
-    \\git add -A -- . >/dev/null 2>&1 || { echo "get: could not snapshot the workspace"; exit 9; }
-    \\if ! git diff --cached --quiet -- ; then
-    \\  git commit -q -m 'pelican: snapshot of work in the peck' || { echo "get: could not commit the snapshot"; exit 10; }
-    \\fi
-    \\# Not `branch -f`: git refuses that for the checked-out branch.
-    \\git update-ref refs/heads/pelican HEAD >/dev/null 2>&1 || { echo "get: could not point pelican at the work"; exit 11; }
-    \\git bundle create "$B" refs/heads/pelican >/dev/null 2>&1 || { echo "get: could not write the bundle"; exit 12; }
-    \\chmod 0644 "$B"
+    \\B="$G/peck-in-$N.bundle"
+    \\cd /workspace
+    \\# One at a time; the second finds the first one's work and stops.
+    \\exec 9</workspace
+    \\flock 9
+    \\[ -e "$G/peck-partial" ] || { rm -f "$B"; exit 4; }
+    \\# Whatever an unfinished copy left goes.
+    \\find /workspace -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+    \\find "$G" -mindepth 1 -maxdepth 1 ! -name peck-partial ! -name 'peck-in-*' -exec rm -rf {} +
+    \\export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+    \\g() {
+    \\  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 \
+    \\    -c protocol.allow=never -c protocol.file.allow=always \
+    \\    -c transfer.fsckObjects=true -c fetch.fsckObjects=true "$@"
+    \\}
+    \\g init -q --template= .
+    \\# Only refs/heads/pelican may come over: no other ref is accepted.
+    \\heads=$(g bundle list-heads "$B") || { echo "put: not a git bundle"; exit 6; }
+    \\[ "${heads#* }" = refs/heads/pelican ] || { echo "put: the bundle must advertise refs/heads/pelican and nothing else"; exit 7; }
+    \\g fetch -q --no-tags --no-write-fetch-head "$B" refs/heads/pelican:refs/heads/pelican
+    \\g checkout -q -f -B pelican refs/heads/pelican
+    \\# What was sent stays reachable, whatever is rewritten later.
+    \\g update-ref refs/peck/base HEAD
+    \\# The copied commit carries the user's identity; Claude commits as them.
+    \\who=$(g log -1 --format=%an)
+    \\mail=$(g log -1 --format=%ae)
+    \\g config -- user.name "$who"
+    \\g config -- user.email "$mail"
+    \\rm -f "$G"/peck-in-*.bundle "$G/peck-partial"
     \\exit 0
     \\
 ;
 
-const cleanup_script =
-    \\set -u
-    \\rm -f /workspace/.git/peck-out.bundle
-    \\rm -rf /workspace/.git/peck-nohooks /workspace/.git/peck-home
-    \\rm -f /workspace/.git/peck-config.bak
+/// HEAD, the refs, the index and the exclude list are copied into a throwaway
+/// repository that borrows the objects. The tip is the work tree as it stands,
+/// with HEAD and every other branch, stash and the sent commit behind it.
+const get_script =
+    \\set -eu
+    \\L=/workspace/.git
+    \\[ ! -e "$L/peck-partial" ] || { echo "get: the first copy to this peck did not finish; run \`pelican run\` again"; exit 13; }
+    \\[ -f "$L/HEAD" ] && [ -d "$L/objects" ] || { echo "get: no git repository in the peck"; exit 8; }
+    \\find "$L" -maxdepth 1 -name 'peck-out-*' -mmin +60 -exec rm -f {} +
+    \\P=$(mktemp -d /tmp/peck-get.XXXXXX)
+    \\trap 'rm -rf "$P"' EXIT
+    \\export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0
+    \\export GIT_AUTHOR_NAME=Pelican GIT_AUTHOR_EMAIL=pelican@localhost
+    \\export GIT_COMMITTER_NAME=Pelican GIT_COMMITTER_EMAIL=pelican@localhost
+    \\R="$P/repo"
+    \\git init -q --bare --template= "$R"
+    \\cp "$L/HEAD" "$R/HEAD"
+    \\[ ! -f "$L/packed-refs" ] || cp "$L/packed-refs" "$R/packed-refs"
+    \\[ ! -d "$L/refs" ] || cp -R "$L/refs/." "$R/refs/"
+    \\echo "$L/objects" > "$R/objects/info/alternates"
+    \\# -p keeps the index's time, which git needs to notice same-second edits.
+    \\[ ! -f "$L/index" ] || cp -p "$L/index" "$P/index"
+    \\for f in "$L"/sharedindex.*; do [ ! -f "$f" ] || cp -p "$f" "$R/"; done
+    \\[ ! -f "$L/info/exclude" ] || { mkdir -p "$R/info"; cp "$L/info/exclude" "$R/info/exclude"; }
+    \\export GIT_DIR="$R" GIT_WORK_TREE=/workspace GIT_INDEX_FILE="$P/index"
+    \\cd /workspace
+    \\g() { git -c core.bare=false -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 "$@"; }
+    \\head=$(g rev-parse -q --verify 'HEAD^{commit}') || head=
+    \\[ -f "$P/index" ] || [ -z "$head" ] || g read-tree "$head"
+    \\g add -A -- . >"$P/log" 2>&1 || { cat "$P/log"; echo "get: could not snapshot the workspace"; exit 9; }
+    \\nested=$(g ls-files --stage | grep '^160000 ' | cut -f2-) || nested=
+    \\[ -z "$nested" ] || { echo "get: the peck holds a nested git repository, whose files cannot be returned: $nested"; echo "Ask Claude to remove its .git, then try again."; exit 14; }
+    \\tree=$(g write-tree)
+    \\tips=$(g for-each-ref --format='%(objectname)' refs/heads refs/stash refs/peck)
+    \\parents=
+    \\[ -z "$head" ] || parents="-p $head"
+    \\if [ -n "$head$tips" ]; then
+    \\  for t in $(g merge-base --independent $head $tips); do
+    \\    [ "$t" = "$head" ] || parents="$parents -p $t"
+    \\  done
+    \\fi
+    \\# No empty commit when HEAD already says it all.
+    \\if [ -z "$head" ] || [ "$parents" != "-p $head" ] || [ "$tree" != "$(g rev-parse "$head^{tree}")" ]; then
+    \\  # Dated like its parent: the same work is the same commit every time, so
+    \\  # applying it again finds the branch already there.
+    \\  when=0
+    \\  [ -z "$head" ] || when=$(g log -1 --format=%ct "$head")
+    \\  export GIT_AUTHOR_DATE="@$when +0000" GIT_COMMITTER_DATE="@$when +0000"
+    \\  head=$(g commit-tree "$tree" $parents -m 'pelican: snapshot of work in the peck')
+    \\fi
+    \\g update-ref --no-deref refs/heads/pelican "$head"
+    \\g bundle create "$L/peck-out-$N.bundle" refs/heads/pelican >/dev/null 2>&1 || { echo "get: could not write the bundle"; exit 12; }
+    \\chmod 0644 "$L/peck-out-$N.bundle"
     \\exit 0
     \\
 ;
@@ -812,7 +904,7 @@ test "peck: list --json shows pecks only, and [] when there are none" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"state\":\"active\"},{\"name\":\"build\",\"state\":\"idle\"},{\"name\":\"peck-api\",\"state\":\"evicted\"}]", .{});
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"image\":\"host\",\"agent\":\"claude\",\"state\":\"active\"},{\"name\":\"build\",\"image\":\"host\",\"agent\":\"claude\",\"state\":\"idle\"},{\"name\":\"peck-legacy\",\"image\":\"host\",\"state\":\"idle\"},{\"name\":\"peck-other\",\"image\":\"agent\",\"agent\":\"claude\",\"state\":\"idle\"},{\"name\":\"peck-api\",\"image\":\"host\",\"agent\":\"claude\",\"state\":\"evicted\"}]", .{});
     const rows = try peckRows(a, v.array.items);
     try testing.expectEqual(@as(usize, 2), rows.len);
     var buf: [512]u8 = undefined;
@@ -843,22 +935,30 @@ test "peck: the human table keeps its columns and shows public ids" {
 test "peck: a bundle may advertise nothing but refs/heads/pelican" {
     try testing.expect(std.mem.indexOf(u8, put_script, "refs/heads/pelican:refs/heads/pelican") != null);
     try testing.expect(std.mem.indexOf(u8, put_script, "bundle list-heads") != null);
-    try testing.expect(std.mem.indexOf(u8, put_script, "git init -q --template=") != null);
-    try testing.expect(std.mem.indexOf(u8, claim_script, "mkdir /workspace/.git") != null);
-    // The emptiness check sees dotfiles too.
-    try testing.expect(std.mem.indexOf(u8, claim_script, "/workspace/.[!.]*") != null);
+    try testing.expect(std.mem.indexOf(u8, put_script, "g init -q --template=") != null);
+    // Only the file transport, and every object checked.
+    for ([_][]const u8{ "protocol.allow=never", "protocol.file.allow=always", "transfer.fsckObjects=true", "fetch.fsckObjects=true" }) |set|
+        try testing.expect(std.mem.indexOf(u8, put_script, set) != null);
 }
 
-test "peck: git in the peck runs with our config, never the workspace's" {
+test "peck: git in the peck never reads system, global or hook settings" {
     for ([_][]const u8{ put_script, get_script }) |s| {
         try testing.expect(std.mem.indexOf(u8, s, "GIT_CONFIG_NOSYSTEM=1") != null);
         try testing.expect(std.mem.indexOf(u8, s, "GIT_CONFIG_GLOBAL=/dev/null") != null);
-        try testing.expect(std.mem.indexOf(u8, s, "hooksPath = /workspace/.git/peck-nohooks") != null);
-        try testing.expect(std.mem.indexOf(u8, s, "fsmonitor = false") != null);
-        try testing.expect(std.mem.indexOf(u8, s, "pelican@peck") != null);
+        try testing.expect(std.mem.indexOf(u8, s, "core.hooksPath=/dev/null") != null);
+        try testing.expect(std.mem.indexOf(u8, s, "core.fsmonitor=false") != null);
     }
-    // get writes its own config and puts Claude's back afterwards.
-    try testing.expect(std.mem.indexOf(u8, get_script, "mv \"$G/peck-config.bak\" \"$G/config\"") != null);
+    // get works on a copy: it never writes the live config or index.
+    try testing.expect(std.mem.indexOf(u8, get_script, "GIT_DIR=\"$R\"") != null);
+    try testing.expect(std.mem.indexOf(u8, get_script, "GIT_INDEX_FILE=\"$P/index\"") != null);
+    try testing.expect(std.mem.indexOf(u8, get_script, "$L/config") == null);
+}
+
+test "peck: text from a peck cannot drive a terminal" {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writePlain(&w, "a\x1b[31m\tb\r\x07\x7f\xc2\x9b\xc3\xa9\n");
+    try testing.expectEqualStrings("a\\x1b[31m\tb\\x0d\\x07\\x7f\\x9b\xc3\xa9\n", w.buffered());
 }
 
 test "peck: chunks stay inside the daemon's raw body and line limits" {
