@@ -29,6 +29,7 @@ const be = @import("backend.zig");
 const fsx = @import("fsx.zig");
 const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
+const net_mod = @import("net.zig");
 const park_mod = @import("park.zig");
 const proc_mod = @import("proc.zig");
 const session_mod = @import("session.zig");
@@ -59,6 +60,11 @@ pub const Live = struct {
     gw: ?*gateway.Gateway,
     saved: Snapshot = .{},
     saved_ms: i64 = 0,
+    /// What the gateway was started with: the placeholder token, the login
+    /// kind Claude's environment names, and `Grants.hash`.
+    token: gateway.Token = undefined,
+    token_env: []const u8 = "",
+    grants_h: u64 = 0,
 
     /// Takes over `gw` on success only.
     pub fn create(gpa: std.mem.Allocator, instance: []const u8, created_ms: i64, session: []const u8, am: turn_mod.Meta, inst_day: u64, inst_day_base: u64, gw: *gateway.Gateway) error{OutOfMemory}!*Live {
@@ -85,6 +91,23 @@ pub const Live = struct {
         const g = l.gw orelse return;
         l.gw = null;
         l.record(m, g.stopWithUsage());
+    }
+
+    /// Count from what is saved now: for a replacement gateway, which starts
+    /// at zero.
+    fn rebase(l: *Live, m: *Modules) void {
+        var ar = std.heap.ArenaAllocator.init(m.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        l.inst_day = turn_mod.utcDay();
+        l.inst_day_base = session_mod.instDayTokens(m, a, l.instance, l.inst_day);
+        l.saved = .{};
+        const am = session_mod.read(m, a, l.instance, l.session) orelse return;
+        l.base.usage_requests = am.usage_requests;
+        l.base.usage_input_tokens = am.usage_input_tokens;
+        l.base.usage_output_tokens = am.usage_output_tokens;
+        l.base.usage_day = am.usage_day;
+        l.base.usage_day_tokens = am.usage_day_tokens;
     }
 
     /// Free. `finalize` has run; a gateway still held is stopped uncounted.
@@ -176,10 +199,12 @@ pub fn persistUsage(m: *Modules, now_ms: i64) void {
     var it = m.env_procs.map.iterator();
     while (it.next()) |kv| for (kv.value_ptr.*.list.items) |e| {
         const l = e.live orelse continue;
-        const g = l.gw orelse continue;
+        if (l.gw == null) continue;
         if (now_ms - l.saved_ms < turn_mod.usage_save_ms) continue;
         l.saved_ms = now_ms;
-        const snap = g.snapshot();
+        // A key file replaced with no reload: turns read it each time.
+        if (!e.exited) revalidate(m, kv.key_ptr.*, e, false);
+        const snap = (l.gw orelse continue).snapshot();
         if (std.meta.eql(snap, l.saved)) continue;
         m.touch(kv.key_ptr.*);
         l.record(m, snap);
@@ -192,22 +217,6 @@ pub fn persistUsage(m: *Modules, now_ms: i64) void {
 pub fn wake(m: *Modules, a: std.mem.Allocator, instance: []const u8) ?[]const u8 {
     if (!isLive(m, instance) or m.groupFor(instance) == null) return null;
     return park_mod.ensureLaunchable(m, a, instance, "peck live");
-}
-
-/// `peck.allow`'s argument: one DNS name (no wildcard, port, scheme or IP).
-pub fn validDomain(d: []const u8) bool {
-    if (d.len == 0 or d.len > 253) return false;
-    var it = std.mem.splitScalar(u8, d, '.');
-    var labels: usize = 0;
-    var last: []const u8 = "";
-    while (it.next()) |l| {
-        if (l.len == 0 or l.len > 63 or l[0] == '-' or l[l.len - 1] == '-') return false;
-        for (l) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-')) return false;
-        labels += 1;
-        last = l;
-    }
-    // A numeric last label would be an address.
-    return labels >= 2 and std.ascii.isAlphabetic(last[0]);
 }
 
 // ---- start ---------------------------------------------------------------------
@@ -231,9 +240,159 @@ fn refuse(a: std.mem.Allocator, c: []const u8, comptime fmt: []const u8, args: a
     return be.fail(R, c, std.fmt.allocPrint(a, fmt, args) catch "live Claude refused");
 }
 
+/// The credential and grants a live Claude's gateway serves now. The strings
+/// are the arena's; `wipe` them once the gateway has its copies.
+const Grants = struct {
+    routes: []const gateway.ProviderRoute,
+    sx: egress.secrets.Turn,
+    key: []const u8,
+    /// The variable that carries the placeholder: it names the login kind.
+    token_env: []const u8,
+
+    fn wipe(g: *Grants) void {
+        g.sx.wipe();
+        std.crypto.secureZero(u8, @constCast(g.key));
+    }
+
+    /// Changes when a running gateway's copy is out of date.
+    fn hash(g: *const Grants, m: *Modules) u64 {
+        var h = std.hash.Wyhash.init(0);
+        for (g.routes) |r| {
+            std.hash.autoHashStrat(&h, .{ r.name, r.kind, r.route.upstream, r.route.key, r.route.style, r.route.extra_headers, r.calls, r.extra_calls, r.errors, r.meter, r.cap_field, r.cap_insert, r.models, r.hosts, r.builtin }, .Deep);
+            for (r.scopes) |x| std.hash.autoHash(&h, @intFromPtr(x));
+        }
+        const ag = m.cfg.agents;
+        std.hash.autoHashStrat(&h, .{ ag.@"gateway.extra_paths", ag.@"gateway.max_request_body", ag.max_tokens_per_day }, .Deep);
+        return h.final();
+    }
+};
+
+/// `log`: say why a key file is unusable (not on the periodic check).
+fn resolveGrants(m: *Modules, a: std.mem.Allocator, instance: []const u8, log: bool) union(enum) { ok: Grants, fail: protocol.ErrorBody } {
+    const no = struct {
+        fn no(al: std.mem.Allocator, c: []const u8, comptime fmt: []const u8, args: anytype) protocol.ErrorBody {
+            return .{ .code = c, .message = std.fmt.allocPrint(al, fmt, args) catch "live Claude refused" };
+        }
+    }.no;
+    if (!turn_mod.credsConfigured(m, .claude)) return .{ .fail = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage(.claude) } };
+    var cw: turn_mod.CredsWhy = .{};
+    const creds = turn_mod.readCreds(m, a, .claude, &cw) catch |e| {
+        // Path and errno are for the operator's log, not the caller.
+        if (log) m.say("peck live {s}: {s} = \"{s}\": key file not usable ({s})", .{ instance, cw.key, cw.path, @errorName(e) });
+        return .{ .fail = .{ .code = protocol.code.permission_denied, .message = turn_mod.credsFailMessage(.claude) } };
+    };
+    const real_key, const style: gateway.AuthStyle, const token_env = switch (creds) {
+        .api_key => |k| .{ k, .x_api_key, "ANTHROPIC_AUTH_TOKEN" },
+        .oauth_token => |k| .{ k, .bearer, "CLAUDE_CODE_OAUTH_TOKEN" },
+        .none, .codex_auth_json => return .{ .fail = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage(.claude) } },
+    };
+    // The arena copy, wiped however this ends (the gateway keeps its own).
+    var keep = false;
+    defer if (!keep) std.crypto.secureZero(u8, @constCast(real_key));
+    const oom: protocol.ErrorBody = .{ .code = protocol.code.internal, .message = "out of memory" };
+    const url = turn_mod.upstreamUrl(m, .claude);
+    const up = gateway.parseUpstream(url, m.cfg.agents.@"gateway.allow_http_loopback") catch |e|
+        return .{ .fail = no(a, protocol.code.bad_params, "agents.gateway.anthropic_upstream: '{s}' is not usable ({s})", .{ url, @errorName(e) }) };
+    if (up.tls) gateway.loadCa(m.gpa, m.io) catch |e|
+        return .{ .fail = no(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)}) };
+
+    const idn = m.idents.get(instance);
+    const who: egress.secrets.Who = .{ .owner = m.owners.get(instance), .instance = instance, .iid = if (idn) |d| d.iid else "", .project = if (idn) |d| d.project else "", .agent = proc_name };
+    const led = egress.secrets.ledgerAt(m.gpa, m.data_fd);
+    var sx = egress.secrets.forTurn(a, &m.cfg, led, who) catch return .{ .fail = oom };
+    defer if (!keep) sx.wipe();
+    const bg = egress.secrets.builtinGrant(&m.cfg, "anthropic", who);
+    if (!bg.ok) return .{ .fail = no(a, protocol.code.permission_denied, "provider 'anthropic' is not granted to instance '{s}' ([providers.anthropic] grant)", .{instance}) };
+    var builtin_route = gateway.Gateway.builtinRoute(.anthropic, .{ .upstream = up, .key = real_key, .style = style });
+    builtin_route.models = bg.models;
+    builtin_route.route.upstream.allow_private = bg.allow_private;
+    builtin_route.scopes = egress.secrets.scopes(a, led, &m.cfg, "anthropic", who) catch return .{ .fail = oom };
+    var routes: std.ArrayList(gateway.ProviderRoute) = .empty;
+    routes.append(a, builtin_route) catch return .{ .fail = oom };
+    routes.appendSlice(a, sx.routes.items) catch return .{ .fail = oom };
+    for (sx.routes.items) |r| if (r.route.upstream.tls) {
+        gateway.loadCa(m.gpa, m.io) catch |e|
+            return .{ .fail = no(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)}) };
+        break;
+    };
+    keep = true;
+    return .{ .ok = .{ .routes = routes.items, .sx = sx, .key = real_key, .token_env = token_env } };
+}
+
+/// Takes `lfd`, also when it fails.
+fn startGateway(m: *Modules, instance: []const u8, lfd: i32, token: gateway.Token, routes: []const gateway.ProviderRoute, day: u64, day_base: u64) !*gateway.Gateway {
+    return gateway.Gateway.startOn(m.gpa, lfd, .{
+        .token = token,
+        .providers = routes,
+        .ledger = egress.secrets.ledgerAt(m.gpa, m.data_fd),
+        .global_max = m.cfg.security.egress_max_connections,
+        .extra_paths = m.cfg.agents.@"gateway.extra_paths",
+        .max_request_body = m.cfg.agents.@"gateway.max_request_body",
+        .max_tokens_per_day = m.cfg.agents.max_tokens_per_day,
+        .instance = instance,
+        .day_base = day_base,
+        .day = day,
+        .header_timeout_ms = 5000,
+        .preauth_max = 16,
+        .io = m.io,
+    });
+}
+
+// ---- a key or grant changed under a live Claude ---------------------------------
+
+/// After a config reload: no live Claude keeps a key or grant that is gone.
+pub fn reloaded(m: *Modules) void {
+    var it = m.env_procs.map.iterator();
+    while (it.next()) |kv| for (kv.value_ptr.*.list.items) |e| if (e.live != null and !e.exited) revalidate(m, kv.key_ptr.*, e, true);
+}
+
+/// The gateway holds copies of what it started with. When that has changed it
+/// is replaced under the running Claude (same token and port). Claude is ended
+/// when it cannot be: its conversation and files stay for the next start.
+/// `strict` (a reload): also when it may no longer be served at all. Without
+/// it a key file caught mid-edit changes nothing.
+fn revalidate(m: *Modules, instance: []const u8, e: *proc_mod.Entry, strict: bool) void {
+    const l = e.live.?;
+    if (l.gw == null) return;
+    var ar = std.heap.ArenaAllocator.init(m.gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    if (!strict and !turn_mod.credsConfigured(m, .claude)) return;
+    var got = switch (resolveGrants(m, a, instance, strict)) {
+        .ok => |g| g,
+        .fail => |f| return if (strict) end(m, e, f.message),
+    };
+    defer got.wipe();
+    const h = got.hash(m);
+    if (h == l.grants_h) return;
+    if (!std.mem.eql(u8, got.token_env, l.token_env)) return end(m, e, "the server now logs in to Claude another way");
+    const holder = m.procs.get(instance) orelse return end(m, e, "its credential gateway cannot be replaced");
+    const g = l.gw.?;
+    l.gw = null;
+    l.record(m, g.stopWithUsage());
+    l.rebase(m);
+    const lfd = m.listenInChildNs(instance, holder.child.pid, holder.net_id, gateway.default_port) catch
+        return end(m, e, "its credential gateway cannot be replaced");
+    l.gw = startGateway(m, instance, lfd, l.token, got.routes, l.inst_day, l.inst_day_base) catch
+        return end(m, e, "its credential gateway cannot be replaced");
+    l.grants_h = h;
+    m.say("peck live {s}: the key or grants changed; Claude now uses the new ones", .{instance});
+}
+
+fn end(m: *Modules, e: *proc_mod.Entry, why: []const u8) void {
+    const l = e.live.?;
+    var buf: [512]u8 = undefined;
+    e.ring.write(m.gpa, std.fmt.bufPrint(&buf, "\r\npelican: Claude was ended: {s}\r\n", .{why}) catch "\r\npelican: Claude was ended\r\n");
+    m.say("peck live {s}: claude ended: {s}", .{ l.instance, why });
+    if (l.gw) |g| g.revoke();
+    kill(e);
+    l.finalize(m);
+}
+
 /// `proc.start` with `agent: true`.
 pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc_mod.ProcSpec) be.Outcome(R) {
     if (shapeRefusal(spec)) |why| return be.fail(R, protocol.code.bad_params, why);
+    if (net_mod.peckRefusal(m, instance)) |why| return be.fail(R, protocol.code.invalid_state, why);
     if (proc_mod.find(m, instance, proc_name)) |e| {
         proc_mod.pumpEntry(m, e);
         if (!e.exited or e.restart_at != 0) {
@@ -266,49 +425,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
         error.WrapperNotResolved => be.fail(R, protocol.code.unsupported, "claude: found a wrapper script, not the native binary; set [agents] claude = \"/path/to/native/claude\""),
         else => refuse(a, protocol.code.not_found, "claude binary not found ({s}) on the daemon's PATH or at [agents] claude; see pelican doctor", .{@errorName(e)}),
     };
-    if (!turn_mod.credsConfigured(m, .claude)) return be.fail(R, protocol.code.bad_params, turn_mod.noCredsMessage(.claude));
-    var cw: turn_mod.CredsWhy = .{};
-    const creds = turn_mod.readCreds(m, a, .claude, &cw) catch |e| {
-        // Path and errno are for the operator's log, not the caller.
-        m.say("peck live {s}: {s} = \"{s}\": key file not usable ({s})", .{ instance, cw.key, cw.path, @errorName(e) });
-        return be.fail(R, protocol.code.permission_denied, turn_mod.credsFailMessage(.claude));
+    var got = switch (resolveGrants(m, a, instance, true)) {
+        .ok => |g| g,
+        .fail => |f| return .{ .fail = f },
     };
-    // The arena copy, wiped however this ends (the gateway keeps its own).
-    defer switch (creds) {
-        .none => {},
-        inline else => |v| std.crypto.secureZero(u8, @constCast(v)),
-    };
-    const real_key, const style: gateway.AuthStyle, const token_env = switch (creds) {
-        .api_key => |k| .{ k, .x_api_key, "ANTHROPIC_AUTH_TOKEN" },
-        .oauth_token => |k| .{ k, .bearer, "CLAUDE_CODE_OAUTH_TOKEN" },
-        .none, .codex_auth_json => return be.fail(R, protocol.code.bad_params, turn_mod.noCredsMessage(.claude)),
-    };
-    const url = turn_mod.upstreamUrl(m, .claude);
-    const up = gateway.parseUpstream(url, m.cfg.agents.@"gateway.allow_http_loopback") catch |e|
-        return refuse(a, protocol.code.bad_params, "agents.gateway.anthropic_upstream: '{s}' is not usable ({s})", .{ url, @errorName(e) });
-    if (up.tls) gateway.loadCa(m.gpa, m.io) catch |e|
-        return refuse(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)});
-
-    const idn = m.idents.get(instance);
-    const who: egress.secrets.Who = .{ .owner = m.owners.get(instance), .instance = instance, .iid = if (idn) |d| d.iid else "", .project = if (idn) |d| d.project else "", .agent = proc_name };
-    const led = egress.secrets.ledgerAt(m.gpa, m.data_fd);
-    var sx = egress.secrets.forTurn(a, &m.cfg, led, who) catch return be.fail(R, protocol.code.internal, "out of memory");
-    defer sx.wipe();
-    for (sx.skipped.items) |why| m.say("peck live {s}: {s}", .{ instance, why });
-    const bg = egress.secrets.builtinGrant(&m.cfg, "anthropic", who);
-    if (!bg.ok) return refuse(a, protocol.code.permission_denied, "provider 'anthropic' is not granted to instance '{s}' ([providers.anthropic] grant)", .{instance});
-    var builtin_route = gateway.Gateway.builtinRoute(.anthropic, .{ .upstream = up, .key = real_key, .style = style });
-    builtin_route.models = bg.models;
-    builtin_route.route.upstream.allow_private = bg.allow_private;
-    builtin_route.scopes = egress.secrets.scopes(a, led, &m.cfg, "anthropic", who) catch return be.fail(R, protocol.code.internal, "out of memory");
-    var routes: std.ArrayList(gateway.ProviderRoute) = .empty;
-    routes.append(a, builtin_route) catch return be.fail(R, protocol.code.internal, "out of memory");
-    routes.appendSlice(a, sx.routes.items) catch return be.fail(R, protocol.code.internal, "out of memory");
-    for (sx.routes.items) |r| if (r.route.upstream.tls) {
-        gateway.loadCa(m.gpa, m.io) catch |e|
-            return refuse(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)});
-        break;
-    };
+    defer got.wipe();
+    for (got.sx.skipped.items) |why| m.say("peck live {s}: {s}", .{ instance, why });
+    const token_env = got.token_env;
 
     // ---- the namespaces it joins ----
     const holder = m.ensureHolder(a, instance) catch |e| return modules.launchFail(R, a, "peck live", e, m.launchDiag());
@@ -346,7 +469,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
     const argv = buildArgv(a, bin, home, am.model, nat.mcp.len > 0, hasTranscript(a, home_fd, cwd), spec.argv) catch return be.fail(R, protocol.code.internal, "out of memory");
 
     const base_url = std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ gateway.default_port, gateway.anthropic_prefix }) catch return be.fail(R, protocol.code.internal, "out of memory");
-    const git_env = egress.secrets.gitEnv(a, std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{gateway.default_port}) catch return be.fail(R, protocol.code.internal, "out of memory"), &token, sx.gits.items) catch
+    const git_env = egress.secrets.gitEnv(a, std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{gateway.default_port}) catch return be.fail(R, protocol.code.internal, "out of memory"), &token, got.sx.gits.items) catch
         return be.fail(R, protocol.code.internal, "out of memory");
     const tmpdir: ?[]const u8 = if (rung == .full) null else std.fmt.allocPrint(a, "{s}/tmp", .{inst_dir}) catch return be.fail(R, protocol.code.internal, "out of memory");
     const env = buildEnv(a, instance, home, base_url, token_env, &token, git_env, tmpdir) catch return be.fail(R, protocol.code.internal, "out of memory");
@@ -358,25 +481,15 @@ pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc
         return modules.launchFail(R, a, "peck live (gateway listener)", e, m.launchDiag());
     const inst_day = turn_mod.utcDay();
     const inst_day_base = session_mod.instDayTokens(m, a, instance, inst_day);
-    const gw = gateway.Gateway.startOn(m.gpa, lfd, .{
-        .token = token,
-        .providers = routes.items,
-        .ledger = led,
-        .global_max = m.cfg.security.egress_max_connections,
-        .extra_paths = m.cfg.agents.@"gateway.extra_paths",
-        .max_request_body = m.cfg.agents.@"gateway.max_request_body",
-        .max_tokens_per_day = m.cfg.agents.max_tokens_per_day,
-        .instance = instance,
-        .day_base = inst_day_base,
-        .day = inst_day,
-        .header_timeout_ms = 5000,
-        .preauth_max = 16,
-        .io = m.io,
-    }) catch return be.fail(R, protocol.code.internal, "credential gateway: cannot start (out of memory or threads)");
+    const gw = startGateway(m, instance, lfd, token, got.routes, inst_day, inst_day_base) catch
+        return be.fail(R, protocol.code.internal, "credential gateway: cannot start (out of memory or threads)");
     const live = Live.create(m.gpa, instance, created_ms, sess, am, inst_day, inst_day_base, gw) catch {
         gw.stop();
         return be.fail(R, protocol.code.internal, "out of memory");
     };
+    live.token = token;
+    live.token_env = token_env;
+    live.grants_h = got.hash(m);
     var ps = spec;
     ps.argv = argv;
     ps.env = env;
@@ -730,12 +843,6 @@ test "pecks interactive: empty argv is allowed only for an agent start; malforme
     try p.int(a, "domain", 1);
     try testing.expect(try protocol.checkParams(a, .peck_allow, p.value()) != null);
     try testing.expectEqual(protocol.Method.peck_allow, protocol.Method.fromWire("peck.allow").?);
-}
-
-test "pecks interactive: one DNS domain for peck.allow" {
-    for ([_][]const u8{ "example.com", "a.b.example.co.uk", "xn--bcher-kva.example", "Registry.NPMJS.org" }) |d| try testing.expect(validDomain(d));
-    for ([_][]const u8{ "", "localhost", "example.com.", ".example.com", "*.example.com", "example.com:443", "https://example.com", "a b.com", "-a.com", "a-.com", "1.2.3.4", "0x7f.1", "::1", "a..com", "a_b.com", ("a" ** 64) ++ ".com" }) |d|
-        try testing.expect(!validDomain(d));
 }
 
 test "pecks interactive: ordinary processes are unchanged, also one named claude" {

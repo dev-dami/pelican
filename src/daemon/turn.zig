@@ -22,6 +22,7 @@ const config = @import("../config/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const isolation = @import("../isolation/root.zig");
 const iso_backend = isolation.backend;
+const net_mod = @import("net.zig");
 const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const fsx = @import("fsx.zig");
@@ -1098,6 +1099,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     if (req.prompt.len > m.cfg.limits.max_prompt_upload)
         return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (limits.max_prompt_upload)", .{ req.prompt.len, m.cfg.limits.max_prompt_upload });
     var meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
+    // Refused here too: before the turn takes any listener.
+    if (net_mod.peckRefusal(m, name)) |why| return be.fail(H, protocol.code.invalid_state, why);
     // dx-env: the session this turn runs in (default: `default`, or the
     // instance's only session).
     if (req.session) |s| if (!session_mod.validName(s))
@@ -1473,7 +1476,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         }
         var diag: isolation.Diag = .{};
         const rl = std.mem.concat(a, isolation.Rlimit, &.{ m.fsizeRlimitFor(a, name) orelse &.{}, &no_core }) catch return be.fail(H, protocol.code.internal, "out of memory");
-        break :blk iso_backend.join(a, hc, .{ .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .stdin = stdin, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = rl, .cgroup_fd = if (leaf_fd >= 0) leaf_fd else null }) catch |e| {
+        break :blk m.joinHolder(a, name, hc, .{ .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .stdin = stdin, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = rl, .cgroup_fd = if (leaf_fd >= 0) leaf_fd else null }) catch |e| {
             if (diag.len > 0) m.setLaunchDiag("{s}", .{diag.message()});
             return modules.launchFail(H, a, "turn (join)", e, m.launchDiag());
         };

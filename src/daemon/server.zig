@@ -1590,17 +1590,6 @@ pub const Server = struct {
             .hello, .ping, .status, .list, .metrics, .await, .read => {},
             else => self.metricsDirty(),
         }
-        // The one network check of a peck, for `open`, `put`, `get`, `live`
-        // and `allow` alike: each of them runs something in it or widens it.
-        // Someone else's instance falls through to the ownership refusal.
-        const peck_key: ?[]const u8 = switch (req.method) {
-            .exec, .turn => "name",
-            .proc_start, .peck_allow => "instance",
-            else => null,
-        };
-        if (peck_key) |key| if (protocol.getStr(p, key)) |name| if (self.backend.vt.peck_refusal) |f| if (self.mayTouch(c, name)) {
-            if (f(self.backend.ptr, a, name)) |why| return self.sendError(c, req.id, protocol.code.invalid_state, why);
-        };
         switch (req.method) {
             .hello => {
                 const want = protocol.getU64(p, "version") orelse protocol.version;
@@ -2046,7 +2035,6 @@ pub const Server = struct {
                 const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
                 if (!self.requireOwner(c, req.id, name)) return;
                 const domain = protocol.getStr(p, "domain") orelse "";
-                if (!interactive.validDomain(domain)) return self.sendError(c, req.id, protocol.code.bad_params, "expected one DNS domain");
                 switch (f(self.backend.ptr, a, name, domain)) {
                     .fail => |e| self.sendFail(c, req.id, e),
                     .ok => self.sendResult(c, req.id, Obj.init(a).value()),
@@ -4268,6 +4256,7 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     if (r.procs > 0) try o.int(a, "procs", r.procs);
     if (r.sessions > 0) try o.int(a, "sessions", r.sessions);
     if (r.anchor) try o.boolean(a, "anchor", true);
+    if (r.peck) try o.boolean(a, "peck", true);
     if (r.agent.len > 0) {
         try o.str(a, "agent", r.agent);
         if (r.agent_turn.len > 0) try o.str(a, "turn", r.agent_turn);

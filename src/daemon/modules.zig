@@ -1498,6 +1498,12 @@ pub const Modules = struct {
         const meta = try self.st.get(id);
         if (!(cgroup.isPopulated(g) catch false)) return error.Empty;
         if (linux.geteuid() == 0) try self.verifyAdoptable(id, g);
+        // Before any listener goes back into it. Refused: the caller stops
+        // its processes; its files stay.
+        if (net_mod.peckRefusal(self, id)) |why| {
+            self.say("restart: {s}: not re-adopted: {s}", .{ id, why });
+            return error.PeckRefused;
+        }
         var ns_fd: i32 = -1;
         defer if (ns_fd >= 0) fsx.closeFd(ns_fd);
         const px = try self.adoptNetworkNs(id, g, &ns_fd);
@@ -1793,6 +1799,7 @@ pub const Modules = struct {
 
     fn row(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         var r = self.rowBase(a, meta);
+        r.peck = net_mod.isPeck(self, r.name);
         if (self.idents.get(r.name)) |d| {
             r.iid = a.dupe(u8, d.iid) catch "";
             r.project = a.dupe(u8, d.project) catch "";
@@ -2535,6 +2542,7 @@ pub const Modules = struct {
     }
 
     pub fn launchWith(self: *Modules, a: std.mem.Allocator, name: []const u8, image_in: []const u8, cg_fd: ?i32, ls: LaunchSpec, stdin: isolation.Stdio, x: LaunchExtra) !isolation.Child {
+        try self.peckGate(name);
         const rung = self.rung orelse return error.RungUnknown;
         if (rung == .limits_only and !self.allowHostExec()) return error.HostExecOff;
         const dir = try std.fs.path.join(a, &.{ self.st.abs_dir, "instances", name });
@@ -2813,10 +2821,26 @@ pub const Modules = struct {
 
     // ---- environment (dx-env) ----
 
+    /// The one network check of a peck. Everything that starts a process goes
+    /// through here: a new namespace (`launchWith`), the holder
+    /// (`ensureHolder`, before any listener goes into it) and a join of it
+    /// (`joinHolder`). So no request, queued turn, restart or resume can skip it.
+    pub fn peckGate(self: *Modules, name: []const u8) error{PeckRefused}!void {
+        const why = net_mod.peckRefusal(self, name) orelse return;
+        self.setLaunchDiag("{s}", .{why});
+        return error.PeckRefused;
+    }
+
+    pub fn joinHolder(self: *Modules, a: std.mem.Allocator, name: []const u8, holder: isolation.Child, spec: isolation.Exec) !isolation.Child {
+        try self.peckGate(name);
+        return iso_backend.join(a, holder, spec);
+    }
+
     /// The process every later process of `name` joins (setns through its
     /// pidfd): the running program, else the namespace anchor, started on
     /// demand. Errors name why (not running, hibernated, launch failure).
     pub fn ensureHolder(self: *Modules, a: std.mem.Allocator, name: []const u8) !isolation.Child {
+        try self.peckGate(name);
         if (self.procs.get(name)) |p| return p.child;
         if (self.adopted.contains(name)) {
             if (!self.hasProgram(name))
@@ -3070,7 +3094,6 @@ pub const Modules = struct {
         v.session_close = sessionCloseVt;
         v.proc_agent_live = procAgentLiveVt;
         v.peck_allow = peckAllowVt;
-        v.peck_refusal = peckRefusalVt;
         v.gc = gcVt;
         v.limits = limitsVt;
         v.upload_fs = uploadFsVt;
@@ -3145,10 +3168,6 @@ pub const Modules = struct {
 
     fn procAgentLiveVt(p: *anyopaque, instance_name: []const u8) bool {
         return interactive.isLive(me(p), instance_name);
-    }
-
-    fn peckRefusalVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8) ?[]const u8 {
-        return net_mod.peckRefusal(me(p), a, instance_name);
     }
 
     fn peckAllowVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, domain: []const u8) be.Outcome(void) {
@@ -3296,6 +3315,9 @@ pub const Modules = struct {
         // A live Claude: no turn is started or left queued behind it.
         if (interactive.isLive(me(p), name))
             out.err = .{ .code = protocol.code.busy, .message = interactive.busy_msg };
+        // A refused peck takes no turn and keeps none queued.
+        if (net_mod.peckRefusal(me(p), name)) |why|
+            out.err = .{ .code = protocol.code.invalid_state, .message = why };
         return out;
     }
 
@@ -3448,6 +3470,10 @@ pub const Modules = struct {
         var nborn: usize = 0;
         born[nborn] = .{ .name = spawn_incomplete_file, .data = "" };
         nborn += 1;
+        if (net_mod.spawnsPeck(spec.name, meta.imageSlice(), if (agent_meta) |am| am.kind else null)) {
+            born[nborn] = .{ .name = net_mod.peck_file, .data = "" };
+            nborn += 1;
+        }
         if (net_name.len > 0) {
             born[nborn] = .{ .name = net_mod.record_file, .data = net_name };
             nborn += 1;
@@ -3557,7 +3583,7 @@ pub const Modules = struct {
         }
         // dx-env: an agent instance (or one with named processes) runs the
         // exec in its namespace anchor, started on demand.
-        if (!self.hasProgram(name) and (turn_mod.readMeta(self, a, name) != null or proc_mod.liveCount(self, name) > 0)) {
+        if (!self.hasProgram(name) and (net_mod.isPeck(self, name) or turn_mod.readMeta(self, a, name) != null or proc_mod.liveCount(self, name) > 0)) {
             if (meta.state == .evicted)
                 return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
             _ = self.ensureHolder(a, name) catch |e| return launchFail(H, a, "exec (anchor)", e, self.launchDiag());
@@ -3581,7 +3607,8 @@ pub const Modules = struct {
         var cg_keep = false;
         defer if (!cg_keep) fsx.closeFd(cg_fd);
         // Enter scratch lives in the request arena, not the instance's.
-        const child = iso_backend.join(a, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = fsizeRlimit(a, self.fsizeLimit(name)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
+        const child = self.joinHolder(a, name, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = fsizeRlimit(a, self.fsizeLimit(name)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
+            if (e == error.PeckRefused) return launchFail(H, a, "exec", e, self.launchDiag());
             if (diag.len > 0) return be.fail(H, protocol.code.internal, std.fmt.allocPrint(a, "exec: {s} ({s})", .{ diag.message(), @errorName(e) }) catch "exec failed");
             return be.fromError(H, a, "isolation", "exec (enter)", e);
         };
@@ -4144,6 +4171,7 @@ pub const Modules = struct {
         // once and a shrink is staged (pending) until the charge fits.
         self.applyLive(a) catch return oom;
         const sfail = self.storageReload(a);
+        interactive.reloaded(self);
         {
             self.holdEvents();
             defer self.releaseEvents();
@@ -5250,6 +5278,7 @@ pub fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: a
     if (detail.len > 0 and e != error.RungUnknown and e != error.HostExecOff and e != error.NoContainment and e != error.NoSpace) {
         var o = be.fromError(T, a, "isolation", what, e);
         o.fail.message = a.dupe(u8, detail) catch detail;
+        if (e == error.PeckRefused) o.fail.code = protocol.code.invalid_state;
         if (e == error.NoSandboxUser) o.fail.code = protocol.code.unsupported;
         if (e == error.UidRangeFull) o.fail.code = protocol.code.limit_reached;
         if (e == error.NetworkUnsupported or e == error.IsolationBackendUnavailable or e == error.IsolationNoCgroup) o.fail.code = protocol.code.unsupported;
