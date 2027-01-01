@@ -510,9 +510,10 @@ note_older_copy() {
 	[ -s "$pending_file" ] || [ -s "$trees_file" ] || return 0
 	(work_tree) >/dev/null 2>&1 || return 0
 	IFS= read -r tree <"$tmp/tree" || return 0
-	# An unsettled copy may be the one the peck has. Looked at first: a copy
-	# that is settled meanwhile is in the trees before it leaves this file.
-	! grep -q " $tree\$" "$pending_file" 2>/dev/null || return 0
+	# Unless the recorded copy is the peck's, an unsettled one may be. Looked at
+	# first: a copy settled meanwhile is in the trees before it leaves this file.
+	{ [ -n "$peck_base" ] && is_base "$peck_base"; } ||
+		! grep -q " $tree\$" "$pending_file" 2>/dev/null || return 0
 	! grep -qxF "$tree" "$trees_file" 2>/dev/null || return 0
 	say 'this peck still has the older copy of your files. For a fresh one: `pelican apply`, merge what you want, `pelican rm`, `pelican run`.'
 }
@@ -523,13 +524,19 @@ note_tree() {
 		die "cannot write $trees_file"
 }
 
-# The peck has the copy sent as commit $1 with tree $2, so every unanswered
-# attempt noted before it lost. Those noted after it, in $tmp/pending.later, are
-# from runs that started later and stay. The lock is held.
+# The peck has the copy sent as commit $1 with tree $2. $tmp/pending.left holds
+# every other noted copy. They stay, and so does the base this one replaces:
+# answers come in any order, and after an `rm` whose answer was lost one of them
+# may be what a new peck of this name holds. Only `rm` forgets. The lock is held.
 note_copy() {
 	sent=
 	[ ! -e "$base_file" ] || IFS= read -r sent <"$base_file" || sent=
 	if [ "$sent" != "$1" ]; then
+		if [ -n "$sent" ]; then
+			old_tree=
+			[ ! -e "$trees_file" ] || IFS= read -r old_tree <"$trees_file" || old_tree=
+			printf '%s %s\n' "$sent" "$old_tree" >>"$tmp/pending.left" || die 'cannot write a temporary file'
+		fi
 		save_line "$base_file" "$1" || die "cannot write $base_file"
 		# An older script noted no tree beside the commit.
 		[ -z "$2" ] || save_line "$trees_file" "$2" || die "cannot write $trees_file"
@@ -537,8 +544,13 @@ note_copy() {
 		# The same copy: trees brought back from it since stay.
 		[ -z "$2" ] || note_tree "$2"
 	fi
-	if [ -s "$tmp/pending.later" ]; then
-		save_text "$pending_file" "$tmp/pending.later" || die "cannot write $pending_file"
+	save_pending
+}
+
+# $tmp/pending.left becomes the pending file. The lock is held.
+save_pending() {
+	if [ -s "$tmp/pending.left" ]; then
+		save_text "$pending_file" "$tmp/pending.left" || die "cannot write $pending_file"
 	else
 		rm -f -- "$pending_file" || die "cannot remove $pending_file"
 	fi
@@ -550,13 +562,12 @@ settle_locked() {
 	[ -n "$1" ] && [ -e "$pending_file" ] || return 0
 	found=
 	sent_tree=
-	: >"$tmp/pending.later" || die 'cannot write a temporary file'
-	while IFS=' ' read -r sent tree; do
+	: >"$tmp/pending.left" || die 'cannot write a temporary file'
+	while IFS=' ' read -r sent tree_sent; do
 		if [ "$sent" = "$1" ]; then
-			found=true sent_tree=$tree
-			: >"$tmp/pending.later"
-		elif [ -n "$found" ]; then
-			printf '%s %s\n' "$sent" "$tree" >>"$tmp/pending.later" || die 'cannot write a temporary file'
+			found=true sent_tree=$tree_sent
+		else
+			printf '%s %s\n' "$sent" "$tree_sent" >>"$tmp/pending.left" || die 'cannot write a temporary file'
 		fi
 	done <"$pending_file"
 	[ -z "$found" ] || note_copy "$1" "$sent_tree"
@@ -578,11 +589,7 @@ drop_refused() {
 		found=0
 		grep -v "^$1 " "$pending_file" >"$tmp/pending.left" || found=$?
 		[ "$found" -le 1 ] || die "cannot read $pending_file"
-		if [ -s "$tmp/pending.left" ]; then
-			save_text "$pending_file" "$tmp/pending.left" || die "cannot write $pending_file"
-		else
-			rm -f -- "$pending_file" || die "cannot remove $pending_file"
-		fi
+		save_pending
 	fi
 	unlock
 }
@@ -614,31 +621,19 @@ forget_records() {
 	unlock
 }
 
-# What forget_records keeps once the peck is gone on the server. A pending file
-# that still begins with the lines seen keeps only the lines added after them:
-# those are another peck's copy on its way. The lock is held.
+# What forget_records keeps once the peck is gone on the server: every copy noted
+# since, as that is another peck's. The lock is held.
 forget_locked() {
 	added=
-	kept=
-	saw=$(wc -c <"$tmp/saw.pending") || die 'cannot read a temporary file'
-	if [ "$saw" -gt 0 ] && [ -e "$pending_file" ]; then
-		if head -c "$saw" "$pending_file" >"$tmp/pending.head" 2>/dev/null &&
-			cmp -s "$tmp/pending.head" "$tmp/saw.pending"; then
-			kept=yes
-			tail -c "+$((saw + 1))" "$pending_file" >"$tmp/pending.added" ||
-				die "cannot read $pending_file"
-		fi
-	fi
-	if [ -n "$kept" ]; then
-		if [ -s "$tmp/pending.added" ]; then
+	if [ -e "$pending_file" ]; then
+		: >"$tmp/pending.left" || die 'cannot write a temporary file'
+		while IFS=' ' read -r sent tree_sent; do
+			[ -n "$sent" ] || continue
+			cat -- "$tmp/saw.base" "$tmp/saw.pending" | grep -q "^$sent" && continue
 			added=yes
-			save_text "$pending_file" "$tmp/pending.added" || die "cannot write $pending_file"
-		else
-			rm -f -- "$pending_file" || die "cannot remove $pending_file"
-		fi
-	elif [ -e "$pending_file" ]; then
-		# Nothing was pending before, or a run wrote it anew: leave it.
-		added=yes
+			printf '%s %s\n' "$sent" "$tree_sent" >>"$tmp/pending.left" || die 'cannot write a temporary file'
+		done <"$pending_file"
+		save_pending
 	fi
 
 	: >"$tmp/now.base" || die 'cannot write a temporary file'

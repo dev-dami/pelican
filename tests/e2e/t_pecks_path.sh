@@ -993,7 +993,11 @@ receipts() {
   out="$(C run 2>"$work/during.err" </dev/null)"; claude_idle
   same "the next run never starts Claude on half a copy" whole "$out"
   same "every file is there" 4000 "$(P 'ls /workspace/many | wc -l' 2>&1)"
-  settled "after a cut checkout"
+  # The cut copy was never answered, so its note stays beside the record until `rm`.
+  tree="$(P 'git -C /workspace rev-parse "refs/peck/base^{tree}"' 2>&1)"
+  same "after a cut checkout: the record is the copy the peck holds" "$(sent_commit)|$tree" "$(recorded base)|$(recorded trees)"
+  [[ $(wc -l <"$(rec pending)") -eq 1 && "$(recorded pending)" != "$(sent_commit) "* ]] && ok "after a cut checkout: only the unanswered copy is still noted" \
+    || { notok "after a cut checkout: what is still noted"; diag "$(recorded pending)"; }
   C rm >/dev/null 2>&1
   cd "$work" || exit 1
 }
@@ -1293,7 +1297,49 @@ forgetting() {
   C rm >/dev/null 2>&1
   cd "$work" || exit 1
 
-  # d. A plain rm forgets everything, settled or not.
+  # d. A copy held since before the `rm` fills the peck made after it. The answer
+  # to the copy the removed peck had must not cost the new peck its record,
+  # whichever of the two answers comes first.
+  local pc first
+  for first in old new; do
+    new_repo "$work/forget-order-$first"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+    claude_idle; id="$(id_of .)"
+    rm -f "$standin/held" "$standin/go"; : >"$standin/hold-put"
+    C run >/dev/null 2>"$work/early.err" </dev/null & pa=$!
+    for _ in $(seq 600); do [[ -f $standin/held ]] && break; sleep 0.05; done
+    [[ -f $standin/held ]] && ok "$first answer first: a copy is held before it is sent" || notok "$first answer first: a copy is held before it is sent"
+    printf 'two\n' >a.txt
+    held_copy old && ok "$first answer first: another copy fills the peck" || notok "$first answer first: another copy fills the peck"
+    pb=$p1
+    : >"$standin/lose-rm"
+    C rm >/dev/null 2>"$work/rm.err" </dev/null
+    "$PELICAN" peck open "$id" >/dev/null 2>"$work/open.err" </dev/null || diag "$(cat "$work/open.err")"
+    # The stand-in holds this answer as well when the old one is to come first.
+    if [[ $first == old ]]; then rm -f "$standin/answer-held-new" "$standin/go-new"; echo new >"$standin/hold-answer"; fi
+    : >"$standin/go"
+    if [[ $first == old ]]; then
+      for _ in $(seq 600); do [[ -f $standin/answer-held-new ]] && break; sleep 0.05; done
+      : >"$standin/go-old"; wait "$pb"; rc=$?
+      : >"$standin/go-new"; wait "$pa"; pc=$?
+    else
+      wait "$pa"; pc=$?
+      : >"$standin/go-old"; wait "$pb"; rc=$?
+    fi
+    same "$first answer first: both runs end well" "0 0" "$pc $rc"
+    P 'echo new work >/workspace/n.txt'
+    C diff >"$work/diff.out" 2>"$work/diff.err"; rc=$?
+    [[ $rc -eq 0 ]] && grep -q '^+new work$' "$work/diff.out" && ok "$first answer first: diff brings back the new peck's work" \
+      || { notok "$first answer first: diff (got $rc)"; diag "$(cat "$work/diff.err")"; }
+    same "$first answer first: the record is the copy the new peck holds" "$(sent_commit)" "$(recorded base)"
+    out="$(C apply 2>&1)"; rc=$?
+    [[ $rc -eq 0 && "$("$git_bin" show "refs/heads/pelican/$id:n.txt" 2>&1)" == "new work" ]] \
+      && ok "$first answer first: apply brings back the new peck's work" || { notok "$first answer first: apply (got $rc)"; diag "$out"; }
+    C rm >/dev/null 2>&1
+    gone_records "$first answer first: rm then forgets every copy"
+    cd "$work" || exit 1
+  done
+
+  # e. A plain rm forgets everything, settled or not.
   new_repo "$work/forget-c"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
   claude_idle; run_ok "run for the peck a plain rm removes"
   id="$(id_of .)"
