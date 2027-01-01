@@ -31,8 +31,7 @@ pub const MpscQueue = queue.MpscQueue;
 pub const Event = struct {
     /// Dotted topic, e.g. "github.pull_request.opened".
     topic: []const u8,
-    /// Origin: "http", "socket", "cli", "schedule", "extension", or
-    /// "instance:<id>". Empty only for events built outside the bus.
+    /// Origin: "http", "socket", "cli", "schedule", or "instance:<id>". Empty only for events built outside the bus.
     source: []const u8 = "",
     /// Assigned by the journal when durable; 0 = in-memory only.
     seq: u64 = 0,

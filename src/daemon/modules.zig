@@ -16,7 +16,6 @@ const hostexec = @import("hostexec.zig");
 const instance = @import("../instance/root.zig");
 const store = @import("../store/root.zig");
 const events = @import("../events/root.zig");
-const actions = @import("../actions/root.zig");
 const governor = @import("../governor/root.zig");
 const isolation = @import("../isolation/root.zig");
 const iso_backend = isolation.backend;
@@ -177,19 +176,10 @@ const Pending = struct {
     cpu_weight: u32,
     arrived_ms: i64,
     reason: []const u8 = "",
-    /// Action payload for the program's stdin (owned fd), or -1.
-    stdin_fd: i32 = -1,
 };
 
 /// A daemon event waiting for dispatch (Modules.held_events).
-/// `deliver_only`: not journaled and fires no actions (pelican.action.failed),
-/// but queued like any event so it never overtakes the event behind it.
-const HeldEvent = struct { topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32, chain: u32 = 0, deliver_only: bool = false };
-
-/// Events this many action hops away from a request or tick fire no
-/// further actions (journaled and delivered still): a rule loop such as
-/// rejected -> spawn -> rejected ends here.
-pub const max_action_chain: u32 = 8;
+const HeldEvent = struct { topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32 };
 
 /// An internally produced event (instance exit, governor notice).
 /// `owner`: who may await it besides admins (the owner of the instance it
@@ -247,10 +237,8 @@ pub const Modules = struct {
     park: park_mod.Park = .{},
     /// Storage write watch: where the next pass starts (storage.watchPass).
     watch_cursor: usize = 0,
-    dispatcher: ?actions.Dispatcher = null,
-    payload_dir: ?actions.PayloadDir = null,
     procs: std.StringHashMapUnmanaged(Proc) = .empty,
-    /// Background action execs (pidfds) reaped on tick.
+    /// Killed processes not reaped yet (pidfds), reaped on tick.
     bg: std.ArrayList(i32) = .empty,
     /// What each instance runs (argv/env/cwd); persisted in the store's
     /// session blob so a resume after a daemon restart relaunches it.
@@ -292,10 +280,6 @@ pub const Modules = struct {
     /// Re-adopted instances: the launch policy they were launched with (their
     /// `launch-policy` record; keys shared with `adopted`).
     adopt_h: std.StringHashMapUnmanaged(reload_mod.LaunchHashes) = .empty,
-    /// Instances an `hibernate_after = true` action spawned: when their
-    /// program exits they are hibernated (workspace kept) right after
-    /// `<id>.completed`/`<id>.failed` is published. Keys in instAlloc.
-    hib_after: std.StringHashMapUnmanaged(void) = .empty,
     /// Restart: agent instances whose leftover turn was killed in their
     /// cgroup (recorded as failed turns). Keys in instAlloc.
     agent_orphans: std.StringHashMapUnmanaged(void) = .empty,
@@ -329,15 +313,10 @@ pub const Modules = struct {
     out: std.ArrayList(Event) = .empty,
     /// Events published while an operation that plans (spawn, resume,
     /// tick) is in flight, or while held events are being dispatched: they
-    /// are dispatched in order once it returns, never re-entrantly, so an
-    /// action fired by `pelican.instance.rejected` cannot re-enter
-    /// plan/apply while the rejected request is still pending.
+    /// are dispatched in order once it returns, never re-entrantly.
     held_events: std.ArrayList(HeldEvent) = .empty,
     hold_depth: u32 = 0,
     flushing: bool = false,
-    /// Action chain depth of the event being dispatched (0 = published by
-    /// a request or a tick, n = fired by an action of a depth n-1 event).
-    chain: u32 = 0,
     out_arena: std.heap.ArenaAllocator,
     /// The journal's reason for its last refusal (disk full, read-only).
     jdiag: store.fsutil.Diag = .{},
@@ -389,8 +368,6 @@ pub const Modules = struct {
     fail_kill: bool = false,
     /// Test hook: persisting the launch spec fails.
     fail_persist: bool = false,
-    /// Test hook: opening an action payload fails.
-    fail_payload: bool = false,
     /// Test hook: pidfd_open of a recorded leftover fails with EMFILE.
     fail_pidfd_open: bool = false,
     /// Test hook: committing the no-cgroup pid record fails.
@@ -556,21 +533,6 @@ pub const Modules = struct {
         // 5. governor (stateful: OOM counters, cooldowns, queue aging).
         m.sched = sched_mod.State.init(gpa);
         m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), m.sched.configure(&m.cfg) catch governor.policy.fair_share);
-        // 6. actions + payload dir (one fresh open per child).
-        const pdir = std.fs.path.join(pa, &.{ paths.run_dir, "payloads" }) catch return error.OutOfMemory;
-        if (actions.PayloadDir.open(pdir)) |d| {
-            m.payload_dir = d;
-        } else |e| try m.degrade(try std.fmt.allocPrint(pa, "actions: payload dir {s}: {s}; payloads not delivered", .{ pdir, @errorName(e) }));
-        switch (m.compileRulesFor(pa, m.cfg)) {
-            .ok => |d| m.dispatcher = d,
-            .err => |msg| {
-                m.say("config: {s}", .{msg});
-                m.gov.deinit();
-                m.sched.deinit();
-                if (m.payload_dir) |*d| d.close();
-                return error.InvalidConfig;
-            },
-        }
         // Root: light drops to the sandbox user and full maps the
         // instance root onto it; never host root.
         if (m.rung != null and m.rung != .limits_only and linux.geteuid() == 0) {
@@ -586,8 +548,6 @@ pub const Modules = struct {
     pub fn deinit(self: *Modules) void {
         net_mod.deinit(self);
         self.reasons.deinit();
-        if (self.dispatcher) |*d| d.deinit(self.gpa);
-        if (self.payload_dir) |*d| d.close();
         var it = self.procs.valueIterator();
         while (it.next()) |p| {
             iso_backend.destroy(p.child);
@@ -631,7 +591,6 @@ pub const Modules = struct {
         turn_mod.deinitRegistry(self);
         self.env_procs.deinit(self.gpa);
         self.park.deinit(self.gpa);
-        self.hib_after.deinit(self.gpa);
         self.anchor_idle_since.deinit(self.gpa);
         self.agent_orphans.deinit(self.gpa);
         turn_mod.deinitPending(self);
@@ -645,7 +604,6 @@ pub const Modules = struct {
             self.gpa.destroy(ar.*);
         }
         self.inst_mem.deinit(self.gpa);
-        for (self.pending.items) |q| fsx.closeFd(q.stdin_fd);
         self.pending.deinit(self.gpa);
         self.deferred_admits.deinit(self.gpa);
         self.gpa.free(self.reduced_note);
@@ -710,22 +668,6 @@ pub const Modules = struct {
         s.suspend_enabled = c.hibernation.suspend_enabled;
         s.park_enabled = c.governor.park_after_ms > 0;
         return s;
-    }
-
-    /// Compile action rules with diagnostics, so a bad rule is reported
-    /// (and on reload the old dispatcher is kept) instead of silently
-    /// disabling every action.
-    fn compileRulesFor(self: *Modules, a: std.mem.Allocator, cfg: config.Config) union(enum) { ok: actions.Dispatcher, err: []const u8 } {
-        var unsafe: std.ArrayList([]const u8) = .empty;
-        if (@hasField(config.Action, "allow_unsafe_operands")) {
-            for (cfg.actions) |r| if (r.allow_unsafe_operands) unsafe.append(a, r.name) catch {};
-        }
-        var diag: actions.Diag = .{};
-        var d = actions.Dispatcher.compileWith(self.gpa, cfg.actions, .{ .allow_unsafe_operands = unsafe.items }, &diag) catch |e|
-            return .{ .err = std.fmt.allocPrint(a, "[actions.{s}]: {s} ({s})", .{ diag.action, diag.reason, @errorName(e) }) catch "invalid action rule" };
-        if (self.payload_dir) |*pd| d.payload_dir = pd;
-        for (d.warnings) |w| self.say("action {s}: warning: {s}", .{ w.action, w.reason });
-        return .{ .ok = d };
     }
 
     fn setupCgroup(self: *Modules, keep: []const []const u8) error{ OutOfMemory, CgroupNotOwned, LeftoversRemain }!void {
@@ -1638,7 +1580,6 @@ pub const Modules = struct {
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
         self.adopt_h.deinit(self.gpa);
-        self.hib_after.deinit(self.gpa);
         self.anchor_idle_since.deinit(self.gpa);
         self.agent_orphans.deinit(self.gpa);
         turn_mod.deinitPending(self);
@@ -1798,7 +1739,7 @@ pub const Modules = struct {
     /// Drop every record of a destroyed instance and free its memory. Its
     /// process and cgroup must already be gone.
     fn forget(self: *Modules, name: []const u8) void {
-        if (self.pendingIndex(name)) |i| fsx.closeFd(self.pending.orderedRemove(i).stdin_fd);
+        if (self.pendingIndex(name)) |i| _ = self.pending.orderedRemove(i);
         _ = self.specs.remove(name);
         _ = self.owners.remove(name);
         _ = self.idents.remove(name);
@@ -1808,7 +1749,6 @@ pub const Modules = struct {
         _ = self.cg_info.remove(name);
         _ = self.limit_fails.remove(name);
         _ = self.dropAdopted(name);
-        _ = self.hib_after.remove(name);
         _ = self.anchor_idle_since.remove(name);
         _ = self.last_oom.remove(name);
         _ = self.activity.remove(name);
@@ -2411,7 +2351,7 @@ pub const Modules = struct {
             if (self.dropGroup(name)) {
                 _ = self.st.destroy(name, .{ .processes_stopped = true }) catch {};
                 self.forget(name);
-            } else fsx.closeFd(self.pending.orderedRemove(idx).stdin_fd);
+            } else _ = self.pending.orderedRemove(idx);
         }
         for (plan.queue) |q| if (self.pendingIndex(q.id)) |i| {
             self.pending.items[i].reason = @tagName(q.reason);
@@ -2458,8 +2398,7 @@ pub const Modules = struct {
     fn startAdmit(self: *Modules, a: std.mem.Allocator, ad: governor.Admit) void {
         const idx = self.pendingIndex(ad.id) orelse return;
         const p = self.pending.orderedRemove(idx);
-        defer fsx.closeFd(p.stdin_fd);
-        if (self.startInstance(a, p.name, ad, p.stdin_fd)) |_| {
+        if (self.startInstance(a, p.name, ad)) |_| {
             self.notify(p.name, "admitted", "");
         } else |e| self.launchFailed(p.name, e);
     }
@@ -2587,9 +2526,9 @@ pub const Modules = struct {
         self.publish(topic, "pelican", o.value(), id);
     }
 
-    /// Journal + action dispatch + queue for the server's awaiters. The
+    /// Journal + queue for the server's awaiters. The
     /// event is about instance `subject`: only its owner (and admins) may
-    /// await it, and actions it fires act with the owner's rights.
+    /// await it.
     pub fn publish(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, subject: []const u8) void {
         // Owner read now: the subject may be forgotten before dispatch (a
         // rejected request), and its events stay its owner's.
@@ -2600,22 +2539,20 @@ pub const Modules = struct {
     /// holds. If it cannot be queued (out of memory) it is dispatched at
     /// once when that is safe (no plan in flight, not dispatching), else
     /// dropped with a loud log line.
-    fn hold(self: *Modules, ev_in: HeldEvent) void {
-        var ev = ev_in;
-        ev.chain = if (self.flushing) self.chain + 1 else 0;
+    fn hold(self: *Modules, ev: HeldEvent) void {
         const oa = self.out_arena.allocator();
         queued: {
             const topic = oa.dupe(u8, ev.topic) catch break :queued;
             const source = oa.dupe(u8, ev.source) catch break :queued;
             if (self.fail_hold) break :queued;
-            self.held_events.append(self.gpa, .{ .topic = topic, .source = source, .owner = ev.owner, .payload = ev.payload, .chain = ev.chain, .deliver_only = ev.deliver_only }) catch break :queued;
+            self.held_events.append(self.gpa, .{ .topic = topic, .source = source, .owner = ev.owner, .payload = ev.payload }) catch break :queued;
             self.flushEvents();
             return;
         }
         if (self.hold_depth == 0 and !self.flushing) {
             self.say("events: out of memory queueing {s}; dispatched at once", .{ev.topic});
-            self.dispatchHeld(ev);
-        } else self.say("events: OUT OF MEMORY: event {s} could not be queued and was DROPPED (no awaiter or action sees it)", .{ev.topic});
+            self.dispatchEvent(ev.topic, ev.source, ev.payload, ev.owner);
+        } else self.say("events: OUT OF MEMORY: event {s} could not be queued and was DROPPED (no awaiter sees it)", .{ev.topic});
     }
 
     fn holdEvents(self: *Modules) void {
@@ -2627,35 +2564,26 @@ pub const Modules = struct {
         self.flushEvents();
     }
 
-    /// Dispatch held events in order. Events their actions publish are
+    /// Dispatch held events in order. Events published meanwhile are
     /// appended and dispatched by this same loop (iteration, not recursion).
     fn flushEvents(self: *Modules) void {
         if (self.hold_depth > 0 or self.flushing) return;
         self.flushing = true;
         defer {
             self.flushing = false;
-            self.chain = 0;
             self.held_events.clearRetainingCapacity();
         }
         var i: usize = 0;
         while (i < self.held_events.items.len) : (i += 1) {
             const ev = self.held_events.items[i];
-            self.chain = ev.chain;
-            self.dispatchHeld(ev);
+            self.dispatchEvent(ev.topic, ev.source, ev.payload, ev.owner);
         }
-    }
-
-    fn dispatchHeld(self: *Modules, ev: HeldEvent) void {
-        if (!ev.deliver_only) return self.dispatchEvent(ev.topic, ev.source, ev.payload, ev.owner);
-        self.out.append(self.gpa, .{ .topic = ev.topic, .source = ev.source, .payload = ev.payload, .owner = ev.owner }) catch
-            self.say("events: OUT OF MEMORY: {s} not delivered", .{ev.topic});
     }
 
     fn dispatchEvent(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32) void {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
-        const actor: ?u32 = if (owner) |o| (if (isAdmin(o)) null else o) else null;
-        const r = self.emitCore(ar.allocator(), topic, source, payload, actor);
+        const r = self.journal(ar.allocator(), "event", topic, source, payload);
         const oa = self.out_arena.allocator();
         self.out.append(self.gpa, .{
             .topic = oa.dupe(u8, topic) catch return,
@@ -2676,8 +2604,7 @@ pub const Modules = struct {
     }
 
     /// Launch the instance's program inside its cgroup with the given limits.
-    /// `stdin_fd` >= 0: the program's stdin (an action payload; not taken).
-    fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8, ad: ?governor.Admit, stdin_fd: i32) !void {
+    fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8, ad: ?governor.Admit) !void {
         self.launch_diag_len = 0;
         // Queued launches too: a stopped instance never starts.
         if (self.storageRefusal(a, name, "launch")) |msg| {
@@ -3498,7 +3425,7 @@ pub const Modules = struct {
         return checkpoint_mod.serve(self, a, req);
     }
 
-    /// A turn's `<inst>.agent.result`, journaled (and its actions fired)
+    /// A turn's `<inst>.agent.result`, journaled
     /// when the server sends it; its seq clears the turn marker once durable.
     fn journalEventVt(p: *anyopaque, topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32) u64 {
         const self = me(p);
@@ -3506,8 +3433,7 @@ pub const Modules = struct {
         defer self.releaseEvents();
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
-        const actor: ?u32 = if (owner) |o| (if (isAdmin(o)) null else o) else null;
-        const r = self.emitCore(ar.allocator(), topic, source, payload, actor);
+        const r = self.journal(ar.allocator(), "event", topic, source, payload);
         if (r.err != null or r.seq == 0) return 0;
         if (std.mem.endsWith(u8, topic, ".agent.result")) {
             turn_mod.saveLastResult(self, protocol.topicHead(topic), payload, loop_mod.wallMs());
@@ -4236,7 +4162,7 @@ pub const Modules = struct {
                 if (!self.stopProc(name))
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: its process could not be stopped; the instance is kept; retry destroy", .{name}) catch "destroy: process not stopped");
                 _ = self.dropAdopted(name);
-                if (self.pendingIndex(name)) |i| fsx.closeFd(self.pending.orderedRemove(i).stdin_fd);
+                if (self.pendingIndex(name)) |i| _ = self.pending.orderedRemove(i);
                 // Stopped only once the cgroup is verifiably gone.
                 if (!self.dropGroup(name))
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: the instance cgroup could not be emptied and removed; processes may remain. The instance is kept; retry destroy", .{name}) catch "destroy: cgroup not removed; retry");
@@ -4252,7 +4178,7 @@ pub const Modules = struct {
         }
     }
 
-    const EmitCore = struct { seq: u64 = 0, durable: bool = false, pending: bool = false, actions: u32 = 0, err: ?anyerror = null };
+    const EmitCore = struct { seq: u64 = 0, durable: bool = false, pending: bool = false, err: ?anyerror = null };
 
     fn journal(self: *Modules, a: std.mem.Allocator, kind: []const u8, topic: []const u8, source: []const u8, payload: ?std.json.Value) EmitCore {
         var rec = protocol.Obj.init(a);
@@ -4285,102 +4211,6 @@ pub const Modules = struct {
         const self = me(p);
         self.st.j.tick() catch {};
         return .{ .durable_seq = self.st.j.durable_seq, .blocked = self.st.j.healthState() != .ok };
-    }
-
-    /// `actor`: whose rights the actions it fires run with; null = the
-    /// daemon (an admin). A non-admin may only act on instances it owns.
-    fn emitCore(self: *Modules, a: std.mem.Allocator, topic: []const u8, source: []const u8, payload: ?std.json.Value, actor: ?u32) EmitCore {
-        var res = self.journal(a, "event", topic, source, payload);
-        if (self.chain >= max_action_chain) {
-            if (self.dispatcher != null) self.say("actions: {s} is {d} action hops from its request; no further actions fire (rule loop?)", .{ topic, self.chain });
-            return res;
-        }
-        if (self.dispatcher) |*d| {
-            const text = if (payload) |pl| std.json.Stringify.valueAlloc(a, pl, .{}) catch "" else "";
-            var fails: std.ArrayList(actions.Failure) = .empty;
-            const plans = d.matchReport(a, .{ .topic = topic, .source = source, .seq = res.seq, .payload = text }, &fails) catch &.{};
-            for (fails.items) |f| {
-                self.say("action {s}: skipped: {s}", .{ f.action, @errorName(f.err) });
-                // Visible to admins like any action failure (no instance
-                // owner known here): a payload that could not be created
-                // is not only a log line.
-                self.publishActionFailed(f.action, "", topic, @errorName(f.err), null);
-            }
-            for (plans) |plan| {
-                if (actor) |uid| if (self.owners.get(plan.instance) != uid) {
-                    self.say("action {s}: refused: publisher uid {d} of {s} may not act on instance {s}", .{ plan.action.name, uid, topic, plan.instance });
-                    continue;
-                };
-                if (self.runAction(a, plan, topic)) res.actions += 1;
-            }
-            if (plans.len > 0 and plans[0].payload_file.len > 0) if (self.payload_dir) |*pd| pd.remove(plans[0].payload_file);
-        }
-        return res;
-    }
-
-    /// One matched action: exec in the instance if it runs, else spawn it
-    /// with the action's command. The payload arrives on stdin through a
-    /// fresh open of the payload file per child (no shared offset).
-    /// True when the action's program was started (or its spawn admitted).
-    fn runAction(self: *Modules, a: std.mem.Allocator, plan: actions.Plan, topic: []const u8) bool {
-        self.say("action {s}: {s} -> instance {s}", .{ plan.action.name, topic, plan.instance });
-        var stdin_fd: i32 = -1;
-        if (plan.payload_file.len > 0) {
-            // A payload that cannot be opened fails the action: the program
-            // never runs on an empty stdin instead of its event.
-            const pd = if (self.payload_dir) |*d| d else {
-                self.actionFailed(plan, topic, "payload dir unavailable");
-                return false;
-            };
-            stdin_fd = (if (self.fail_payload) error.OpenFailed else pd.openRead(plan.payload_file)) catch |e| {
-                self.actionFailed(plan, topic, @errorName(e));
-                return false;
-            };
-        }
-        defer fsx.closeFd(stdin_fd);
-        const stdin: isolation.Stdio = if (stdin_fd >= 0) .{ .fd = stdin_fd } else .devnull;
-        if (self.storageRefusal(a, plan.instance, "action")) |msg| {
-            self.actionFailed(plan, topic, msg);
-            return false;
-        }
-        // Never a child into a frozen group: a parked target is woken first.
-        if (self.procs.contains(plan.instance)) if (park_mod.ensureLaunchable(self, a, plan.instance, "action")) |msg| {
-            self.actionFailed(plan, topic, msg);
-            return false;
-        };
-        if (self.procs.get(plan.instance)) |proc| {
-            // Its own exec leaf, like an exec (killable as one tree).
-            const cg_fd = self.execGroup(plan.instance) catch -1;
-            defer fsx.closeFd(cg_fd);
-            const child = iso_backend.join(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull, .rlimits = fsizeRlimit(a, self.fsizeLimit(plan.instance)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
-                self.say("action {s}: exec in {s}: {s}", .{ plan.action.name, plan.instance, @errorName(e) });
-                return false;
-            };
-            if (self.groupFor(plan.instance) == null and !hasPidNs(child)) {
-                self.killTransient(child, plan.instance);
-                self.say("action {s}: {s}", .{ plan.action.name, no_containment_msg });
-                return false;
-            }
-            self.bg.append(self.gpa, dupFd(child.pidfd)) catch {};
-            iso_backend.destroy(child);
-            return true;
-        }
-        if (self.st.get(plan.instance)) |meta| {
-            // Visible, not only a log line: the target's owner (and admins)
-            // see pelican.action.failed with the reason and its state.
-            const state = if (self.pendingIndex(plan.instance) != null) "queued" else @tagName(meta.state);
-            self.say("action {s}: instance {s} exists but is not running (state {s}); resume it to run actions", .{ plan.action.name, plan.instance, state });
-            self.publishActionFailedState(plan.action.name, plan.instance, topic, "target_not_running", state, self.owners.get(plan.instance));
-            return false;
-        } else |_| {}
-        const r = spawn(self, a, .{ .name = plan.instance, .memory_max = plan.memory_max, .cpu_weight = plan.action.cpu_weight, .argv = plan.command, .stdin_fd = stdin_fd });
-        if (r == .fail) {
-            self.say("action {s}: spawn {s}: {s}", .{ plan.action.name, plan.instance, r.fail.message });
-            return false;
-        }
-        if (plan.hibernate_after) self.markHibernateAfter(plan.instance);
-        // Queued by the governor: it has not started (yet).
-        return !std.mem.eql(u8, r.ok.state, "queued");
     }
 
     /// The instance's last end was an OOM kill (`signal` 0 = unknown).
@@ -4428,37 +4258,6 @@ pub const Modules = struct {
         return std.fmt.allocPrint(a, "out of memory: killed by the kernel OOM killer{s} at its memory_max {d} MiB", .{ sig, e.memory_max >> 20 }) catch "out of memory";
     }
 
-    /// Remember that `name`'s program, when it exits, hibernates it.
-    fn markHibernateAfter(self: *Modules, name: []const u8) void {
-        if (self.hib_after.contains(name)) return;
-        const ia = self.instAlloc(name) catch return;
-        self.hib_after.put(self.gpa, ia.dupe(u8, name) catch return, {}) catch {};
-    }
-
-    /// An action that could not run: logged and published as
-    /// `pelican.action.failed` for the target's owner.
-    fn actionFailed(self: *Modules, plan: actions.Plan, topic: []const u8, why: []const u8) void {
-        self.say("action {s}: {s} -> instance {s}: payload not delivered ({s}); action not run", .{ plan.action.name, topic, plan.instance, why });
-        self.publishActionFailed(plan.action.name, plan.instance, topic, why, self.owners.get(plan.instance));
-    }
-
-    fn publishActionFailed(self: *Modules, action: []const u8, inst: []const u8, topic: []const u8, why: []const u8, owner: ?u32) void {
-        self.publishActionFailedState(action, inst, topic, why, "", owner);
-    }
-
-    /// `state` (if not "") is the target instance's state.
-    fn publishActionFailedState(self: *Modules, action: []const u8, inst: []const u8, topic: []const u8, why: []const u8, state: []const u8, owner: ?u32) void {
-        const oa = self.out_arena.allocator();
-        var o = protocol.Obj.init(oa);
-        o.str(oa, "action", oa.dupe(u8, action) catch return) catch return;
-        if (inst.len > 0) o.str(oa, "instance", oa.dupe(u8, inst) catch return) catch return;
-        o.str(oa, "topic", oa.dupe(u8, topic) catch return) catch return;
-        o.str(oa, "reason", why) catch return;
-        if (state.len > 0) o.str(oa, "state", state) catch return;
-        // Queued, so it reaches awaiters after the event that fired it.
-        self.hold(.{ .topic = "pelican.action.failed", .source = "pelican", .payload = o.value(), .owner = owner, .deliver_only = true });
-    }
-
     fn emit(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, topic: []const u8, source: []const u8, payload: ?std.json.Value) be.Outcome(be.EmitResult) {
         const self = me(p);
         // `<id>.*` of an existing instance is the daemon's space. Its owner
@@ -4476,11 +4275,11 @@ pub const Modules = struct {
             // scoped so nothing treats it as the instance's own event.
             const r = self.journal(a, "scoped_event", topic, source, payload);
             if (r.err) |e| return emitFailed(a, e);
-            return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .pending = r.pending, .actions = 0, .scoped = true } };
+            return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .pending = r.pending, .scoped = true } };
         }
-        const r = self.emitCore(a, topic, source, payload, if (isAdmin(caller.uid)) null else caller.uid);
+        const r = self.journal(a, "event", topic, source, payload);
         if (r.err) |e| return emitFailed(a, e);
-        return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .pending = r.pending, .actions = r.actions } };
+        return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .pending = r.pending } };
     }
 
     fn emitFailed(a: std.mem.Allocator, e: anyerror) be.Outcome(be.EmitResult) {
@@ -5694,12 +5493,6 @@ pub const Modules = struct {
             const topic = std.fmt.allocPrint(a, "{s}.{s}", .{ x.name, if (x.clean) "completed" else "failed" }) catch continue;
             self.say("instance {s} exited ({s} {d}{s}) -> {s}", .{ x.name, if (x.exited) "code" else "signal", x.code, if (oom) ", OOM-killed" else "", topic });
             self.publish(topic, "pelican", o.value(), x.name);
-            // hibernate_after: the exit event is out first, then the
-            // instance is hibernated with its workspace kept.
-            if (self.hib_after.remove(x.name)) {
-                const h = self.hibernate(a, x.name);
-                if (h == .fail) self.say("instance {s}: hibernate_after: {s}", .{ x.name, h.fail.message }) else self.say("instance {s}: hibernated after its action program exited (hibernate_after)", .{x.name});
-            }
         }
         var i: usize = 0;
         while (i < self.bg.items.len) {
