@@ -1118,13 +1118,12 @@ test "the scheduler keeps its resource controls and takes no policy selector" {
     defer f.deinit();
     const d = try f.ok("");
     try t.expectEqual(@as(u64, 10_000), d.scheduler.cooldown_ms);
-    // The policy selector, the external proposer and the reservations are gone:
-    // they are unknown keys now, so nothing silently picks another backend.
-    for ([_][]const u8{ "[scheduler]\npolicy = \"priority\"\n", "[scheduler.external]\nsocket = \"/run/s.sock\"\n", "[scheduler.reserved.a]\nmemory = \"1GiB\"\n" }) |text| {
-        _ = try f.ok(text);
-        try t.expect(f.d.warnings.len > 0);
-        try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "unknown") != null);
-    }
+    // A policy or reservation the daemon no longer applies is refused
+    // (removed.zig). The proposer's socket selected nothing by itself.
+    for ([_][]const u8{ "[scheduler]\npolicy = \"priority\"\n", "[scheduler.reserved.a]\nmemory = \"1GiB\"\n" }) |text|
+        try t.expectError(error.InvalidConfig, f.ok(text));
+    _ = try f.ok("[scheduler.external]\nsocket = \"/run/s.sock\"\n");
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "unknown") != null);
 }
 
 test "c4-gc: [gc] defaults, parse, validation, round trip" {

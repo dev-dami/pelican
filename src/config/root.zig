@@ -18,6 +18,7 @@ pub const net = @import("net.zig");
 pub const edit = @import("edit.zig");
 const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
+const removed = @import("removed.zig");
 const egress_gateway = @import("../egress/gateway.zig");
 const egress_secrets = @import("../egress/secrets.zig");
 const agents_adapter = @import("../agents/adapter.zig");
@@ -859,6 +860,11 @@ fn mcpField(s: *AgentMcp, field: []const u8, v: toml.Value, want: *[]const u8) F
 fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     var cfg: Config = .{};
     var warnings: std.ArrayList([]const u8) = .empty;
+
+    if (removed.inDoc(doc)) |r| {
+        diag.* = .{ .line = r.line, .col = r.col, .msg = try std.fmt.allocPrint(arena, "{s}: {s}", .{ r.path, r.advice }) };
+        return error.InvalidConfig;
+    }
 
     // Harness adapters: one per [agents.<name>] table or agents.<name>.<key>
     // (not the creds/gateway/mcp subtables).

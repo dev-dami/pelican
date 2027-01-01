@@ -6326,6 +6326,28 @@ test "jf2-quota: drift compares the launch-time value with the current one (deny
     for (try m.computeDrift(a)) |it| try std.testing.expect(!std.mem.eql(u8, it.key, "security.network"));
 }
 
+test "a removed setting stops the daemon starting and fails a reload, keeping the running config" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const s: Settings = .{ .probe_rung = false, .use_cgroup = false };
+    const bad = "[security]\nnetwork = \"host\"\n[instance]\nprofile = \"restricted\"\n";
+    if (testModules(a, bad, s)) |m| {
+        dropTestModules(m);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    const m = try testModules(a, "[instance]\npids_max = 64\n", s);
+    defer dropTestModules(m);
+    const path = try std.fs.path.join(a, &.{ m.paths.config_dir, config.file_name });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = bad });
+    const r = m.backend().reload(a);
+    try std.testing.expect(r == .fail);
+    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "instance.profile") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "old config kept") != null);
+    try std.testing.expectEqual(@as(u32, 64), m.cfg.instance.pids_max);
+    try std.testing.expect(m.cfg.security.network == .deny);
+}
+
 test "jf-judge B1: a big invalid config fails a reload with its line, after the parse arena is gone" {
     const gpa = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(gpa);
