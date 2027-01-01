@@ -30,6 +30,8 @@ kill_uid() {
 }
 
 # mark_pids <extended-regex>: PIDs whose argv matches, for the run's own mark.
+# The argv is joined with single spaces and no trailing one, the same string
+# `pgrep -f` used to match, so a pattern anchored with $ works.
 mark_pids() {
   local pat="$1" f pid
   for f in /proc/[0-9]*/cmdline; do
@@ -37,7 +39,7 @@ mark_pids() {
     pid="${f#/proc/}"
     pid="${pid%/cmdline}"
     [[ $pid == "$$" ]] && continue
-    tr '\0' ' ' <"$f" 2>/dev/null | grep -Eq -- "$pat" && printf '%s\n' "$pid"
+    tr '\0' ' ' <"$f" 2>/dev/null | sed 's/ *$//' | grep -Eq -- "$pat" && printf '%s\n' "$pid"
   done
   return 0
 }
