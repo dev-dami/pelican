@@ -298,7 +298,7 @@ pub const Gate = struct {
             if (!std.mem.eql(u8, head.target, login_path) or req.ws_key != null) return refuse(a, .not_found, is_head);
             if (is_get) {
                 if (!followed) return refuse(a, .forbidden, is_head);
-                return loginPage(a);
+                return loginPage(a, !typed and !same_origin);
             }
             if (!std.mem.eql(u8, head.method, "POST")) return refuse(a, .method, is_head);
             if (req.origin == null or !same_origin) return refuse(a, .forbidden, is_head);
@@ -394,8 +394,8 @@ fn redeem(route: *Route, a: std.mem.Allocator, presented: []const u8, cookie_hel
     const mine = liveEntry(&route.sessions, cookie_held, now_ms);
     const login = liveEntry(&route.logins, presented, now_ms) orelse {
         // Used or expired, but signed in already: the page may go on.
-        // Nothing is granted.
-        if (mine != null) return respond(a, "200 OK", "default-src 'none'; ", "", "text/plain", "", false);
+        // Nothing is granted, and the page is told so.
+        if (mine != null) return respond(a, "200 OK", "default-src 'none'; ", "", "text/plain", "spent", false);
         return refuse(a, .bad_link, false);
     };
     const session = mine orelse soonest(&route.sessions);
@@ -638,6 +638,12 @@ fn printable(s: []const u8) bool {
     return true;
 }
 
+/// A cookie's value may hold UTF-8, but no control byte.
+fn cookieValue(s: []const u8) bool {
+    for (s) |c| if (c < 0x20 or c == 0x7f) return false;
+    return true;
+}
+
 /// The dev server's own `name=value` in one pair a browser sent, or null for
 /// every other cookie, the session's included.
 fn appCookie(pair: []const u8, public: bool) ?[]const u8 {
@@ -645,7 +651,7 @@ fn appCookie(pair: []const u8, public: bool) ?[]const u8 {
     if (!std.mem.startsWith(u8, pair, prefix)) return null;
     const own = pair[prefix.len..];
     const eq = std.mem.indexOfScalar(u8, own, '=') orelse return null;
-    return if (isToken(own[0..eq]) and printable(own[eq + 1 ..])) own else null;
+    return if (isToken(own[0..eq]) and cookieValue(own[eq + 1 ..])) own else null;
 }
 
 /// Whether the request that begins with `head` asked for a local preview,
@@ -671,7 +677,7 @@ pub fn rewriteSetCookie(value: []const u8, public: bool, out: *[max_set_cookie]u
     const name = std.mem.trim(u8, pair[0..eq], " \t");
     const data = std.mem.trim(u8, pair[eq + 1 ..], " \t");
     const prefix = if (public) app_prefix_public else app_prefix_local;
-    if (!isToken(name) or !printable(data) or prefix.len + name.len + data.len > max_cookie_pair) return null;
+    if (!isToken(name) or !cookieValue(data) or prefix.len + name.len + data.len > max_cookie_pair) return null;
 
     var path: ?[]const u8 = null;
     var max_age: ?[]const u8 = null;
@@ -766,8 +772,9 @@ fn respond(a: std.mem.Allocator, status: []const u8, csp: []const u8, extra: []c
 /// The token is in the URL fragment, which the browser never sends: the page
 /// removes it from the address bar and posts it. The fetch keeps its default
 /// "cors" mode on purpose: in "same-origin" mode, no-referrer would make the
-/// browser send `Origin: null`.
-fn loginPage(a: std.mem.Allocator) error{OutOfMemory}!Admit {
+/// browser send `Origin: null`. `away`: another site led here. Any site can
+/// do that with a made-up token, so a spent link then waits for a click.
+fn loginPage(a: std.mem.Allocator, away: bool) error{OutOfMemory}!Admit {
     const nonce = relay.newToken();
     var csp_buf: [192]u8 = undefined;
     const csp = std.fmt.bufPrint(&csp_buf, "default-src 'none'; script-src 'nonce-{s}'; connect-src 'self'; base-uri 'none'; form-action 'none'; ", .{&nonce}) catch unreachable;
@@ -781,14 +788,17 @@ fn loginPage(a: std.mem.Allocator) error{OutOfMemory}!Admit {
         \\(() => {{
         \\  const token = location.hash.slice(1);
         \\  history.replaceState(null, '', location.pathname);
-        \\  const fail = () => {{ document.getElementById('s').textContent = 'This preview link did not work. Ask for a new one.'; }};
+        \\  const away = {};
+        \\  const say = text => {{ const s = document.getElementById('s'); s.textContent = text; return s; }};
+        \\  const fail = () => say('This preview link did not work. Ask for a new one.');
+        \\  const offer = () => {{ const l = document.createElement('a'); l.href = '/'; l.textContent = 'Open the preview'; say('This preview link was used or has expired. You are still signed in. ').append(l); }};
         \\  if (!/^[0-9a-f]{{64}}$/.test(token)) return fail();
         \\  fetch('/.pelican/login', {{method:'POST', credentials:'same-origin', body:token}})
-        \\    .then(r => {{ if (r.ok) location.replace('/'); else fail(); }}, fail);
+        \\    .then(async r => {{ if (!r.ok) fail(); else if (away && await r.text() === 'spent') offer(); else location.replace('/'); }}, fail);
         \\}})();
         \\</script>
         \\
-    , .{&nonce});
+    , .{ &nonce, away });
     defer a.free(body);
     return respond(a, "200 OK", csp, "", "text/html; charset=utf-8", body, false);
 }
@@ -1311,6 +1321,7 @@ test "preview auth: a spent link in a signed-in browser goes on, and grants noth
     for ([_][]const u8{ b.token, expired }) |token| {
         const r = (try t.send(t.loginWith(b, token), 2000 + login_ms)).reply;
         try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+        try testing.expect(std.mem.endsWith(u8, r, "\r\n\r\nspent"));
         try testing.expectEqual(null, cookieOf(r));
     }
     try testing.expectEqual(0, try t.status(t.get(b, "/"), 2000 + login_ms));
@@ -1369,6 +1380,40 @@ test "preview auth: only the dev server's own cookies reach it, never the sessio
     try testing.expectEqual(400, try t.status(t.with(b, "GET /", same ++ "Authorization: a\r\nAuthorization: b\r\n"), 2000));
 }
 
+test "preview auth: only a login page reached from another site waits for a click" {
+    var t = T.init();
+    defer t.deinit();
+    const b = try t.signIn(web, 1000);
+    const nav = "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "cross-site", "const away = true;" },
+        .{ "same-site", "const away = true;" },
+        // A terminal or chat app, a pasted address, the preview's own page.
+        .{ "none", "const away = false;" },
+        .{ "same-origin", "const away = false;" },
+    }) |c| {
+        const page = (try t.send(t.fmt("GET /.pelican/login HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: {s}\r\n{s}\r\n", .{ b.host, c[0], nav }), 2000)).reply;
+        try testing.expect(std.mem.indexOf(u8, page, c[1]) != null);
+        try testing.expect(std.mem.indexOf(u8, page, "away && await r.text() === 'spent'") != null);
+    }
+    // A link that still works signs in without saying it was spent.
+    const u = try t.url(web, 2000);
+    const r = (try t.send(t.loginWith(b, u[u.len - 64 ..]), 2000)).reply;
+    try testing.expect(std.mem.endsWith(u8, r, "\r\n\r\n"));
+}
+
+test "preview auth: UTF-8 in an app cookie's value goes both ways, control bytes do not" {
+    var t = T.init();
+    defer t.deinit();
+    const b = try t.signIn(web, 1000);
+    var buf: [max_set_cookie]u8 = undefined;
+    try testing.expectEqualStrings("__Host-pk-name=Jos\xc3\xa9 \x80\xff; Path=/; Secure", rewriteSetCookie("name=Jos\xc3\xa9 \x80\xff", true, &buf).?);
+    const head = (try t.send(t.fmt("GET / HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nCookie: {s}; __Host-pk-name=Jos\xc3\xa9; __Host-pk-n\xc3\xa9=1\r\n\r\n", .{ b.host, b.cookie }), 2000)).forward.head;
+    try testing.expect(std.mem.indexOf(u8, head, "\r\nCookie: name=Jos\xc3\xa9\r\n") != null);
+    for ([_][]const u8{ "a=\x00", "a=\x1f", "a=\x7f", "a=x\ty", "n\xc3\xa9=1" }) |bad|
+        try testing.expectEqual(null, rewriteSetCookie(bad, true, &buf));
+}
+
 test "preview auth: a dev server's Set-Cookie is moved out of the session's way" {
     var buf: [max_set_cookie]u8 = undefined;
     const public = [_][2][]const u8{
@@ -1392,7 +1437,7 @@ test "preview auth: a dev server's Set-Cookie is moved out of the session's way"
     for ([_][]const u8{
         "",                       "=",      "=__Host-pelican=x", "__Host-pelican",
         " =x",                    "a b=1",  "a\tb=1",            "a\x00=1",
-        "a=1\r\nSet-Cookie: b=2", "a=\x01", "a=\t1\t2",          "a=caf\xc3\xa9",
+        "a=1\r\nSet-Cookie: b=2", "a=\x01", "a=\t1\t2",          "a=\x7f",
         "a(=1",                   "a,b=1",  "\"a\"=1",           "a=" ++ "v" ** 4096,
         "n" ** 4096 ++ "=1",
     }) |bad| for ([_]bool{ true, false }) |is_public|

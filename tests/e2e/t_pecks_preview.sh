@@ -151,7 +151,8 @@ class H(socketserver.StreamRequestHandler):
             w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n"
                     b"Set-Cookie: sid=app-session; Path=/; HttpOnly; Domain=localhost\r\n"
                     b"Set-Cookie: __Host-pelican=evil; Secure; Path=/\r\n"
-                    b"Set-Cookie: pelican-local=evil\r\n\r\n")
+                    b"Set-Cookie: pelican-local=evil\r\n"
+                    b"Set-Cookie: who=Jos\xc3\xa9\r\n\r\n")
             return
         if path == "/auth":
             body = "".join("%s=%s\n" % (k, hs.get(k, "-")) for k in ("cookie", "authorization"))
@@ -159,7 +160,8 @@ class H(socketserver.StreamRequestHandler):
             body = "".join("%s=%s\n" % (k, hs.get(k, "-")) for k in ("host", "origin", "cookie"))
         else:
             body = "peck %s port %d\n" % (name, self.server.server_address[1])
-        w.write(("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body)).encode())
+        body = body.encode()
+        w.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
 class S(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -279,14 +281,16 @@ def many_links(site, name, *args):
 
 def app_login(site, name):
     st, head, _ = site.send("GET", "/applogin", site.same())
-    got = re.findall(r"(?im)^set-cookie: ([^\r\n]*)", head)
+    # Replies are read as latin-1 and requests sent as UTF-8.
+    got = re.findall(r"(?im)^set-cookie: ([^\r\n]*)", head.encode("latin-1").decode())
     prefix = "__Host-pk-" if site.scheme == "https" else "pk-"
     check(name + ": the app's cookies are set under the reserved prefix, without a Domain",
-          st == 200 and len(got) == 3 and all(c.startswith(prefix) and "domain=" not in c.lower() for c in got))
+          st == 200 and len(got) == 4 and all(c.startswith(prefix) and "domain=" not in c.lower() for c in got))
     jar = "; ".join([site.cookie, "theme=dark"] + [c.split(";")[0] for c in got])
     st, _, seen = site.send("GET", "/auth", site.same(cookie=jar) + [("Authorization", "Bearer app-token")])
-    check(name + ": the app gets its own cookies and Authorization back, never the session's",
-          st == 200 and seen == "cookie=sid=app-session; __Host-pelican=evil; pelican-local=evil\nauthorization=Bearer app-token\n")
+    check(name + ": the app gets its own cookies, UTF-8 too, and Authorization back, never the session's",
+          st == 200 and seen.encode("latin-1").decode() ==
+          "cookie=sid=app-session; __Host-pelican=evil; pelican-local=evil; who=Jos\u00e9\nauthorization=Bearer app-token\n")
 
 def websocket(site):
     s = site.open("GET", "/ws", site.same() + [("Connection", "Upgrade"), ("Upgrade", "websocket"),
@@ -370,6 +374,12 @@ def public():
 
     app_login(a, "peck A")
     many_links(a, "peck A", "preview")
+    for where, away in (("cross-site", "true"), ("none", "false")):
+        st, _, page = a.send("GET", "/.pelican/login", [("Sec-Fetch-Site", where),
+            ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Dest", "document")])
+        check("a login page reached with Sec-Fetch-Site %s knows it" % where, st == 200 and "const away = %s;" % away in page)
+    st, _, body = a.send("POST", "/.pelican/login", a.same() + [("Content-Length", "64")], a.token.encode())
+    check("the page is told when a signed-in browser's link was already spent", (st, body) == (200, "spent"))
     flood(a)
 
     r = run("preview", "4444")
