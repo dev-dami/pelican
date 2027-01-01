@@ -253,6 +253,12 @@ if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/lose-all" ]; then
   : >"$standin/no-open"
   exit 1
 fi
+# The server's verdict on a copy is lost: ssh ends with its own 255.
+if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/lose-verdict" ]; then
+  rm -f "$standin/lose-verdict"
+  "$PELICAN" "\$@"
+  exit 255
+fi
 # The daemon dies as soon as the copy is finished, before anyone hears of it.
 if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/kill-after-put" ]; then
   rm -f "$standin/kill-after-put"
@@ -918,6 +924,22 @@ receipts() {
   settled "after a race"
   C rm >/dev/null 2>&1
 
+  # The same race, but the loser never hears that its copy was refused.
+  new_repo "$work/noverdict"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  printf 'loser\n' >a.txt
+  rm -f "$standin/held" "$standin/go"; : >"$standin/hold-put"
+  C run >/dev/null 2>"$work/r1.err" </dev/null & p1=$!
+  for _ in $(seq 600); do [[ -f $standin/held ]] && break; sleep 0.1; done
+  id="$(id_of .)"; sent="$(recorded pending)"
+  printf 'winner\n' >a.txt
+  C run >/dev/null 2>"$work/r2.err" </dev/null; rc2=$?
+  : >"$standin/lose-verdict"; : >"$standin/go"
+  wait "$p1"; rc1=$?
+  [[ $rc1 -eq 0 && $rc2 -eq 0 ]] && ok "first runs with a lost verdict both succeed" || { notok "first runs with a lost verdict (got $rc1, $rc2)"; diag "$(cat "$work/r1.err" "$work/r2.err")"; }
+  same "a copy without a verdict stays noted" "$sent|$(sent_commit)" "$(recorded pending)|$(recorded base)"
+  older "the winning files are not called older beside that note" no
+  C rm >/dev/null 2>&1; rm -f "$(rec pending)"
+
   # The copy arrives, and neither the answer nor the next look does.
   new_repo "$work/late"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
   : >"$standin/lose-all"
@@ -1008,7 +1030,7 @@ receipts() {
 # the armed suffix: the moment between a run's read of the records and its write.
 overlaps() {
   mode=local
-  local lockers id rc p1 p2 sent_tree back_tree lockf d dead round bad owner
+  local lockers id rc p1 p2 sent_tree back_tree old_base lockf d dead round bad owner
   local holdbin="$work/holdbin" hold="$work/hold"
   mkdir -p "$holdbin" "$hold"
   cat >"$holdbin/mv" <<EOM
@@ -1122,6 +1144,22 @@ EOM
   C diff >"$work/over.out" 2>"$work/over.err" </dev/null; rc=$?
   [[ $rc -eq 0 ]] && ok "the new peck's work still comes back after the old run ends" \
     || { notok "diff of the new peck (got $rc)"; diag "$(cat "$work/over.err")"; }
+
+  # A run killed between its writes, as one copy takes another's place.
+  C rm >/dev/null 2>&1; rm -f "$(rec pending)"
+  : >"$standin/lose-all"
+  C run >/dev/null 2>&1 </dev/null
+  sent_tree="$(recorded pending)"
+  old_base="$("$git_bin" rev-parse HEAD) $("$git_bin" rev-parse 'HEAD^{tree}')"
+  echo "${old_base% *}" >"$(rec base)"; echo "${old_base#* }" >"$(rec trees)"
+  held_run trees && ok "a run is held after it replaced the base" || notok "a run is held after it replaced the base"
+  kill -KILL "$p1"; wait "$p1" 2>/dev/null; : >"$hold/go"
+  same "a run killed there loses neither copy" "$(printf '%s\n' "$old_base" "$sent_tree" | sort)|${sent_tree% *}" \
+    "$(sort "$(rec pending)" 2>&1)|$(recorded base)"
+  run_ok "the next run after it"
+  same "and it leaves only the replaced copy noted" "$old_base" "$(recorded pending)"
+  C rm >/dev/null 2>&1; rm -f "$(rec pending)"
+  run_ok "run for the lock a killed run leaves"
 
   # A lock left by a run that was killed.
   lockf="$(state_of)/pecks/local-$id.lock"
