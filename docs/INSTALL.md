@@ -1053,8 +1053,8 @@ is refused and not written.
 --apparmor-userns  root only, opt-in; see "Rootless on Ubuntu" below
 --uninstall        remove what was installed; keeps data, an edited config
                    and the kept copy of install.sh
---purge            with --uninstall: also remove config, the group, the
-                   pelican subuid/subgid entry if the installer added it, the
+--purge            with --uninstall: also remove config, the group, the pelican
+                   subuid/subgid entry if the installer added it, the
                    kept copy of install.sh, what the daemon left in its run
                    dir, and the data dir if the installer created it
 --purge-data       --purge, and remove the data dir even if the installer did

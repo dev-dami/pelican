@@ -14,10 +14,11 @@
 #   N5  doctor said claude was found (shell PATH), the daemon could not.
 # Here the daemon runs in a transient unit with every [Service] property of
 # packaging/pelican.service (parsed from the file, as t_c10_unit.sh does).
-# Through it: spawn + exec on `host` and on `agent`; the README's "Agents"
-# code block run verbatim (lines read from README.md) with a real claude and
-# the local mock LLM (tests/e2e/a2_agent_mock.js) whose tool call writes a
-# file in the workspace; the same with codex (--model, as the README says);
+# Through it: spawn + exec on `host` and on `agent`; the agents quickstart
+# run verbatim (a fixed list below, the commands the README's "Agents" code
+# block carried before the README was rewritten for pecks) with a real claude
+# and the local mock LLM (tests/e2e/a2_agent_mock.js) whose tool call writes a
+# file in the workspace; the same with codex (--model, as that block says);
 # doctor against the running daemon (claude not on its PATH, then set in
 # [agents]). No real API is called (fake keys, 127.0.0.1 only).
 # Creates its own sandbox user, socket group, unit names, mock process and
@@ -105,7 +106,7 @@ check "the shipped unit has ProtectKernelModules=yes (the B1 trigger)" bash -c '
 RUN="/run/$sbase-run"
 mkdir -p "$base/etc" "$base/data" "$base/bin"
 chmod 755 "$base/etc" "$base/bin"
-# `pelican` as the README's commands call it: this binary, this test's dirs.
+# `pelican` as the quickstart's commands call it: this binary, this test's dirs.
 cat >"$base/bin/pelican" <<EOF
 #!/bin/sh
 PELICAN_RUN_DIR="$RUN" PELICAN_CONFIG_DIR="$base/etc" PELICAN_DATA_DIR="$base/data" exec timeout 180 "$PELICAN" "\$@"
@@ -224,7 +225,7 @@ umount -l "$tool/p"
 pelican image rm cbind >/dev/null 2>&1
 
 if [[ $have_agents -eq 0 ]]; then
-  for w in "README agents quickstart (claude)" "codex turn" "doctor"; do skip "$w: needs node, claude and codex"; done
+  for w in "agents quickstart (claude)" "codex turn" "doctor"; do skip "$w: needs node, claude and codex"; done
   echo "1..$n"; [[ $failed -eq 0 ]]; exit
 fi
 
@@ -251,17 +252,31 @@ systemctl restart "$u.service"; wait_up || { notok "daemon back up after the con
 out="$(pelican doctor 2>&1)"
 check "N5: with [agents] set, doctor reports the configured claude" grep -q "✓ claude: .*set by agents.claude" <<<"$out" || diag "$out"
 
-# --- the README's Agents quickstart, verbatim --------------------------------
-mapfile -t qs < <(awk '/^## Agents/{a=1} a&&/^```sh/{b=1;next} b&&/^```/{exit} b' "$repo/README.md" | sed 's/[[:space:]]*#.*$//' | grep .)
-check "README Agents block read (${#qs[@]} commands)" test "${#qs[@]}" -ge 5 || diag "$(printf '%s\n' "${qs[@]}")"
+# --- the agents quickstart, verbatim ----------------------------------------
+# The README is about pecks now and no longer shows these; the list is fixed
+# here. It is the `## Agents` block of the README as it stood before the
+# rewrite (git show 058fa99:README.md), comments cut, in the same order.
+# Every command in it is still supported, and each runs verbatim.
+qs=(
+  'pelican image create agent'
+  'pelican doctor'
+  'pelican spawn helper --agent claude'
+  'pelican turn helper "list the files and write a short README"'
+  'pelican turn helper "now add a build section"'
+  'pelican hibernate helper'
+  'pelican checkpoint helper before'
+  'pelican restore helper before'
+  'pelican fork helper helper-b'
+)
+check "agents quickstart list loaded (${#qs[@]} commands)" test "${#qs[@]}" -ge 5 || diag "$(printf '%s\n' "${qs[@]}")"
 pelican image rm agent >/dev/null 2>&1   # the quickstart builds it
 mockset "/__set?cmd=echo%20from-claude-tool%20%3E%20tool-claude.txt"
 
 for c in "${qs[@]}"; do
   out="$(bash -c "$c" 2>&1)"; rc=$?
   # doctor may exit 1 on hosts that lack something unrelated; it must run.
-  if [[ $rc -ne 0 && $c != "pelican doctor" ]]; then notok "README: $c"; diag "rc=$rc: $out"; diag "$(tail -n 8 "$LOG")"
-  else ok "README: $c"; fi
+  if [[ $rc -ne 0 && $c != "pelican doctor" ]]; then notok "quickstart: $c"; diag "rc=$rc: $out"; diag "$(tail -n 8 "$LOG")"
+  else ok "quickstart: $c"; fi
   printf '%s\n' "$out" >>"$base/quickstart.out"
 done
 check "B2a: spawn --agent took the agent image by default" grep -q '"image":"agent"' "$base/data/instances/helper/meta.json" || diag "$(cat "$base/data/instances/helper/meta.json")"
@@ -270,7 +285,7 @@ out="$(pelican read helper tool-claude.txt 2>&1)"
 check "claude: the mock's Bash tool call ran in the instance and wrote a file" test "$out" = "from-claude-tool" || { diag "read: $out"; diag "$(grep -a -i "shell\|tool" "$base/quickstart.out" | tail -5)"; }
 check "claude: no 'No suitable shell found'" bash -c '! grep -q "No suitable shell" "$1"' _ "$base/quickstart.out"
 
-# --- codex on the agent image (with --model, as the README says) -------------
+# --- codex on the agent image (with --model, as that block says) ------------
 mockset "/__set?cmd=echo%20from-codex-tool%20%3E%20tool-codex.txt"
 out="$(pelican spawn cx --agent codex --model gpt-5.1-codex 2>&1)"; check "codex: spawn --agent codex --model gpt-5.1-codex" test $? -eq 0 || diag "$out"
 out="$(pelican turn cx "codex-first-$tag" 2>"$base/cx.err")"; rc=$?
@@ -285,7 +300,7 @@ tools="$(tail -n +"$((lines_before + 1))" "$reqlog" | grep -F "codex-nomodel-$ta
 diag "codex without --model: rc=$rc model/tools: $tools"
 # Not a check: codex picks its tools from what it knows about the model; the
 # mock's /v1/models describes none, so codex's own default gets no tools
-# here (a real provider describes it). The README says to pass --model.
+# here (a real provider describes it). The quickstart says to pass --model.
 check "codex without --model: the turn still completes" test $rc -eq 0 || diag "$(tail -n 5 "$base/cx2.err")"
 
 for i in helper cx cx2; do pelican destroy "$i" >/dev/null 2>&1; done
