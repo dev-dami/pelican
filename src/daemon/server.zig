@@ -2047,6 +2047,17 @@ pub const Server = struct {
             .hello, .ping, .status, .list, .metrics, .await, .read => {},
             else => self.metricsDirty(),
         }
+        // The one network check of a peck, for `open`, `put`, `get`, `live`
+        // and `allow` alike: each of them runs something in it or widens it.
+        // Someone else's instance falls through to the ownership refusal.
+        const peck_key: ?[]const u8 = switch (req.method) {
+            .exec, .turn => "name",
+            .proc_start, .peck_allow => "instance",
+            else => null,
+        };
+        if (peck_key) |key| if (protocol.getStr(p, key)) |name| if (self.backend.vt.peck_refusal) |f| if (self.mayTouch(c, name)) {
+            if (f(self.backend.ptr, a, name)) |why| return self.sendError(c, req.id, protocol.code.invalid_state, why);
+        };
         switch (req.method) {
             .hello => {
                 const want = protocol.getU64(p, "version") orelse protocol.version;

@@ -810,6 +810,31 @@ fn restoreAdopted(m: *Modules, name: []const u8, netns_fd: i32) void {
     slot.* = egress.Proxy.startOn(m.gpa, lfd, grantOptions(m, list, ports)) catch null;
 }
 
+/// Why nothing may run in the peck `name` now; null = it may, or `name` is no
+/// peck. A peck has no network of its own beyond `peck allow`: what a launch
+/// would get now and what a running one already has must both say so.
+pub fn peckRefusal(m: *Modules, a: std.mem.Allocator, name: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, name, "peck-")) return null;
+    const meta = m.st.get(name) catch return null;
+    if (!std.mem.eql(u8, meta.imageSlice(), "host") or !isClaudePeck(m, a, name)) return null;
+    if (policyOf(m, name).mode != .deny) return peck_open_network;
+    if (m.rung == .limits_only or m.net_fallback.contains(name)) return peck_host_network;
+    // A peck launched under another config keeps that network until it stops.
+    if (m.procs.getPtr(name)) |h| {
+        const host = egress.proxy.NsId.ofPath("/proc/self/ns/net") orelse return peck_host_network;
+        const own = h.net_id orelse return peck_host_network;
+        if (own.eql(host)) return peck_host_network;
+        if (h.egress) |px| if (!px.opts.public_only) return peck_old_network;
+    }
+    if (m.adopted.get(name)) |slot| if (slot) |px| if (!px.opts.public_only) return peck_old_network;
+    if (m.net.runs.contains(name)) return peck_old_network;
+    return null;
+}
+
+pub const peck_open_network = "this server gives its sandboxes a network, and a peck must have none: set the default network to \"deny\" (security.network, or [instance.network] mode) and restart pelican";
+pub const peck_host_network = "this peck shares the server's network; restart pelican, then run `pelican rm` and `pelican run`";
+pub const peck_old_network = "this peck still has the network of an older config; restart pelican and try again";
+
 /// `peck.allow` (the server checked ownership): add one domain to what the
 /// Claude peck `name` may reach, live and for its later launches. Nothing is
 /// restarted.

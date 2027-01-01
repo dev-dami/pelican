@@ -3519,6 +3519,7 @@ pub const Modules = struct {
         v.session_close = sessionCloseVt;
         v.proc_agent_live = procAgentLiveVt;
         v.peck_allow = peckAllowVt;
+        v.peck_refusal = peckRefusalVt;
         v.gc = gcVt;
         v.limits = limitsVt;
         v.upload_fs = uploadFsVt;
@@ -3600,6 +3601,10 @@ pub const Modules = struct {
 
     fn procAgentLiveVt(p: *anyopaque, instance_name: []const u8) bool {
         return interactive.isLive(me(p), instance_name);
+    }
+
+    fn peckRefusalVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8) ?[]const u8 {
+        return net_mod.peckRefusal(me(p), a, instance_name);
     }
 
     fn peckAllowVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, domain: []const u8) be.Outcome(void) {

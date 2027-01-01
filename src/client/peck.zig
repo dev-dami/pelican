@@ -13,7 +13,6 @@ const exit = @import("../ctx.zig").exit;
 const protocol = @import("../protocol/root.zig");
 const client_mod = @import("root.zig");
 const images = @import("../images/root.zig");
-const config = @import("../config/root.zig");
 
 const Client = client_mod.Client;
 
@@ -204,25 +203,13 @@ fn rowNamed(result: std.json.Value, name: []const u8) ?std.json.Value {
 const Status = struct {
     data_dir: []const u8,
     rung: []const u8,
-    config_path: []const u8,
-    details: []const std.json.Value,
-
-    fn says(st: Status, prefix_text: []const u8, part: []const u8) bool {
-        for (st.details) |d| {
-            if (d == .string and std.mem.startsWith(u8, d.string, prefix_text) and std.mem.indexOf(u8, d.string, part) != null) return true;
-        }
-        return false;
-    }
 };
 
 fn daemonStatus(ctx: *Ctx, c: *Client) anyerror!Status {
     const r = try callOk(ctx, c, .status, null);
-    const details = protocol.getField(r, "details");
     return .{
         .data_dir = protocol.getStr(r, "data_dir") orelse "",
         .rung = protocol.getStr(r, "rung") orelse "",
-        .config_path = protocol.getStr(r, "config_path") orelse "",
-        .details = if (details != null and details.? == .array) details.?.array.items else &.{},
     };
 }
 
@@ -232,42 +219,19 @@ fn requireFull(ctx: *Ctx, st: Status) Failure!void {
     return die(ctx, "this daemon runs at rung '{s}'; a peck needs full isolation (see `pelican doctor`)", .{if (st.rung.len == 0) "?" else st.rung});
 }
 
-/// A peck has no network (`peck allow` adds single domains to that). The
-/// server's default policy is what a peck gets, so it has to be "deny":
-/// `[instance.network]` when set, else what the daemon says `[security]
-/// network` is.
-fn requireDeny(ctx: *Ctx, st: Status) anyerror!void {
-    var diag: config.Diag = .{};
-    const cfg: config.Config = if (st.config_path.len == 0) .{} else config.loadFile(ctx.arena, ctx.io, st.config_path, &diag) catch
-        return die(ctx, "cannot read {s}, so the peck's network cannot be checked", .{st.config_path});
-    if (cfg.net.default.set) {
-        if (cfg.net.default.mode == .deny) return;
-    } else if (st.says("network: deny", "")) return;
-    return die(ctx, "this server gives its sandboxes a network, and a peck must have none: set the default network to \"deny\" (security.network, or [instance.network] mode) and restart pelican", .{});
-}
-
 /// What is in the peck's /workspace: nothing worth keeping (new, or a first
 /// copy that did not finish), or work.
 const Workspace = enum { empty, work };
 
-/// Check the network the peck really has, before anything else runs in it: a
-/// peck started under another config keeps its old one until it restarts.
-fn inspect(ctx: *Ctx, c: *Client, name: []const u8, st: Status) anyerror!Workspace {
+/// Look at the workspace. This is also the first thing run in a peck, so a
+/// peck whose network the daemon refuses stops here with the daemon's reason.
+fn inspect(ctx: *Ctx, c: *Client, name: []const u8) anyerror!Workspace {
     const r = try execShell(ctx, c, name, inspect_script);
-    var lines = std.mem.splitScalar(u8, r.output, '\n');
-    const netns = lines.next() orelse "";
-    const proxy = lines.next() orelse "";
-    const state = lines.next() orelse "";
-    if (r.code != 0 or !std.mem.startsWith(u8, netns, "net:[")) return die(ctx, "cannot check the network of the peck", .{});
-    var buf: [64]u8 = undefined;
-    const n = linux.readlink("/proc/self/ns/net", &buf, buf.len);
-    if (linux.errno(n) != .SUCCESS or std.mem.eql(u8, netns, buf[0..n]))
-        return die(ctx, "this peck shares the server's network; restart pelican, then run `pelican rm` and `pelican run`", .{});
-    // `peck allow` also sets the proxy variables, so they only count against a
-    // peck while the daemon says a network setting has not reached every sandbox.
-    if (std.mem.eql(u8, proxy, "proxy") and (st.says("pending: ", "network") or st.says("not live: ", "network")))
-        return die(ctx, "this peck still has the network of an older config; restart pelican and try again", .{});
-    return if (std.mem.eql(u8, state, "empty")) .empty else .work;
+    if (r.code != 0) {
+        try printPeck(ctx, r.output);
+        return die(ctx, "cannot look at the peck's workspace", .{});
+    }
+    return if (std.mem.startsWith(u8, r.output, "empty")) .empty else .work;
 }
 
 /// Text that came out of a peck, with control characters spelled out so it
@@ -381,8 +345,7 @@ pub fn openPeck(ctx: *Ctx, id: []const u8) anyerror!u8 {
     defer c.close();
     const st = try daemonStatus(ctx, &c);
     try requireFull(ctx, st);
-    try requireDeny(ctx, st);
-    if (rowNamed(try callOk(ctx, &c, .list, null), name)) |row| return reopen(ctx, &c, st, id, name, row);
+    if (rowNamed(try callOk(ctx, &c, .list, null), name)) |row| return reopen(ctx, &c, id, name, row);
     try ensureHostImage(ctx, st);
     var p = protocol.Obj.init(a);
     try p.str(a, "name", name);
@@ -396,11 +359,11 @@ pub fn openPeck(ctx: *Ctx, id: []const u8) anyerror!u8 {
         // Someone else created it between the list and here.
         if (std.mem.eql(u8, err.code, protocol.code.exists)) {
             const again = rowNamed(try callOk(ctx, &c, .list, null), name) orelse return dieText(ctx, not_found_msg);
-            return reopen(ctx, &c, st, id, name, again);
+            return reopen(ctx, &c, id, name, again);
         }
         return die(ctx, "spawn: {s} ({s})", .{ err.message, err.code });
     }
-    _ = inspect(ctx, &c, name, st) catch |e| {
+    _ = inspect(ctx, &c, name) catch |e| {
         // It holds nothing yet: do not leave a peck we would refuse to use.
         var d = protocol.Obj.init(a);
         try d.str(a, "name", name);
@@ -412,10 +375,10 @@ pub fn openPeck(ctx: *Ctx, id: []const u8) anyerror!u8 {
     return exit.ok;
 }
 
-fn reopen(ctx: *Ctx, c: *Client, st: Status, id: []const u8, name: []const u8, row: std.json.Value) anyerror!u8 {
+fn reopen(ctx: *Ctx, c: *Client, id: []const u8, name: []const u8, row: std.json.Value) anyerror!u8 {
     try checkPeckRow(ctx, row, name);
     const state = try wake(ctx, c, name, protocol.getStr(row, "state") orelse "?");
-    const look = try inspect(ctx, c, name, st);
+    const look = try inspect(ctx, c, name);
     try writeOpened(ctx.out, id, look == .empty, state);
     return exit.ok;
 }
@@ -425,16 +388,15 @@ fn checkPeckRow(ctx: *Ctx, row: std.json.Value, name: []const u8) Failure!void {
     if (!isPeck(row)) return die(ctx, "'{s}' exists but is not a peck; it was left alone", .{name});
 }
 
-/// The peck's row, checked and woken, with a checked network, or "peck not
-/// found". `get` and `put` never create.
+/// The peck's row, checked and woken, with a network the daemon accepts, or
+/// "peck not found". `get` and `put` never create.
 fn existing(ctx: *Ctx, c: *Client, name: []const u8) anyerror!void {
     const st = try daemonStatus(ctx, c);
     try requireFull(ctx, st);
-    try requireDeny(ctx, st);
     const row = rowNamed(try callOk(ctx, c, .list, null), name) orelse return dieText(ctx, not_found_msg);
     try checkPeckRow(ctx, row, name);
     _ = try wake(ctx, c, name, protocol.getStr(row, "state") orelse "?");
-    _ = try inspect(ctx, c, name, st);
+    _ = try inspect(ctx, c, name);
 }
 
 const ExecOut = struct {
@@ -741,12 +703,9 @@ pub fn termCode(term: std.process.Child.Term) u8 {
 // workspace nobody has worked in; `get` works on a private copy of the git
 // metadata, so the peck's own config never runs and nothing of Claude's moves.
 
-/// Three lines: the network namespace, whether a proxy is set, and whether the
-/// workspace holds work.
+/// One line: whether the workspace holds work.
 const inspect_script =
     \\set -u
-    \\readlink /proc/self/ns/net || exit 1
-    \\if [ -n "${HTTP_PROXY:-}" ]; then echo proxy; else echo direct; fi
     \\if [ -e /workspace/.git/peck-partial ] || [ -z "$(find /workspace -mindepth 1 ! -path /workspace/.git 2>/dev/null | head -n 1)" ]; then
     \\  echo empty
     \\else

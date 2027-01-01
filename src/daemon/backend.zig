@@ -698,6 +698,8 @@ pub const Backend = struct {
         session_close: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, session: []const u8) Outcome(void) = null,
         /// Whether `instance` has a live Claude (proc name `claude`).
         proc_agent_live: ?*const fn (ptr: *anyopaque, instance: []const u8) bool = null,
+        /// Why nothing may run in the peck `instance` (its network); null = it may.
+        peck_refusal: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8) ?[]const u8 = null,
         /// `peck.allow`: let `instance` reach one more domain.
         peck_allow: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, domain: []const u8) Outcome(void) = null,
         /// c4-gc: sweep agent session transcripts now (feature `gc`).
