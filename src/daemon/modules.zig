@@ -34,11 +34,8 @@ const reload_mod = @import("reload.zig");
 const egress = @import("../egress/root.zig");
 const agents_mod = @import("../agents/root.zig");
 const checkpoint_mod = @import("checkpoint.zig");
-const profiles = @import("profiles.zig");
 const net_mod = @import("net.zig");
-const lifecycle_mod = @import("lifecycle.zig");
 const gc_mod = @import("gc.zig");
-const sched_mod = @import("sched.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -171,8 +168,6 @@ const Proc = struct {
 const Pending = struct {
     name: []const u8,
     mem: u64,
-    /// dx-profiles: the profile's guaranteed floor; null = instance.memory_min.
-    memory_min: ?u64 = null,
     cpu_weight: u32,
     arrived_ms: i64,
     reason: []const u8 = "",
@@ -225,12 +220,6 @@ pub const Modules = struct {
     groups: std.StringHashMapUnmanaged(cgroup.Group) = .empty,
     st: store.Store,
     gov: governor.Governor,
-    /// dx-sched: [scheduler] policy state (reserved table, external
-    /// proposals); gov.policy points into it.
-    sched: sched_mod.State = undefined,
-    /// p6-fix: scheduled agent turns (lifecycle `turn`) waiting for the
-    /// server to queue them (gpa-owned name and prompt).
-    sched_turns: std.ArrayList(be.SchedTurn) = .empty,
     /// Storage quota state (storage.zig): mechanism, usage, verdicts.
     stor: storage.Storage = undefined,
     /// Park ladder state (park.zig): which instances park holds frozen.
@@ -251,11 +240,6 @@ pub const Modules = struct {
     /// the sandbox user). No entry: a record from before the sandbox
     /// mapping, never re-adopted after a crash.
     host_ids: std.StringHashMapUnmanaged(HostIds) = .empty,
-    /// dx-profiles: each instance's launch record (resolved profile), read
-    /// once from its directory; null = no profile ([instance] values).
-    prof: std.StringHashMapUnmanaged(?profiles.Resolved) = .empty,
-    /// dx-lifecycle: each instance's policy record and timers (lifecycle.zig).
-    lc: lifecycle_mod.State = .{},
     /// c4-gc: the agent-session disk GC pass and last run (gc.zig).
     gc: gc_mod.State = .{},
     /// Instances whose launch record says network = "deny" ran without a
@@ -531,8 +515,7 @@ pub const Modules = struct {
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
             try m.degrade(no_image_note ++ "; run `pelican image create agent` (agent instances) or `pelican image create minimal` (programs) before spawning");
         // 5. governor (stateful: OOM counters, cooldowns, queue aging).
-        m.sched = sched_mod.State.init(gpa);
-        m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), m.sched.configure(&m.cfg) catch governor.policy.fair_share);
+        m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), governor.policy.fair_share);
         // Root: light drops to the sandbox user and full maps the
         // instance root onto it; never host root.
         if (m.rung != null and m.rung != .limits_only and linux.geteuid() == 0) {
@@ -561,20 +544,12 @@ pub const Modules = struct {
         self.groups.deinit(self.gpa);
         if (self.tree) |*t| t.deinit();
         self.gov.deinit();
-        for (self.sched_turns.items) |t| {
-            self.gpa.free(t.name);
-            self.gpa.free(t.prompt);
-        }
-        self.sched_turns.deinit(self.gpa);
-        self.sched.deinit();
         self.stor.deinit();
         self.st.close();
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
         self.idents.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
-        self.prof.deinit(self.gpa);
-        self.lc.deinit(self.gpa);
         self.gc.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
@@ -1404,37 +1379,6 @@ pub const Modules = struct {
         return out.items;
     }
 
-    /// An `--agent` instance (agent.json present): it runs no program;
-    /// between turns its cgroup is empty, which is its normal idle state.
-    /// A scheduled turn for the server to queue on its next tick (bounded:
-    /// one per instance at a time, at most 256 waiting).
-    pub fn queueScheduledTurn(self: *Modules, name: []const u8, prompt: []const u8) void {
-        for (self.sched_turns.items) |t| if (std.mem.eql(u8, t.name, name)) return;
-        if (self.sched_turns.items.len >= 256) return;
-        const nm = self.gpa.dupe(u8, name) catch return;
-        const pr = self.gpa.dupe(u8, prompt) catch {
-            self.gpa.free(nm);
-            return;
-        };
-        self.sched_turns.append(self.gpa, .{ .name = nm, .prompt = pr }) catch {
-            self.gpa.free(nm);
-            self.gpa.free(pr);
-        };
-    }
-
-    fn takeSchedTurnsVt(p: *anyopaque, a: std.mem.Allocator) []const be.SchedTurn {
-        const self = me(p);
-        if (self.sched_turns.items.len == 0) return &.{};
-        const out = a.alloc(be.SchedTurn, self.sched_turns.items.len) catch return &.{};
-        for (self.sched_turns.items, out) |t, *o| {
-            o.* = .{ .name = a.dupe(u8, t.name) catch "", .prompt = a.dupe(u8, t.prompt) catch "" };
-            self.gpa.free(t.name);
-            self.gpa.free(t.prompt);
-        }
-        self.sched_turns.clearRetainingCapacity();
-        return out;
-    }
-
     pub fn isAgentInstance(self: *Modules, id: []const u8) bool {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
@@ -1572,8 +1516,6 @@ pub const Modules = struct {
         self.owners.deinit(self.gpa);
         self.idents.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
-        self.prof.deinit(self.gpa);
-        self.lc.deinit(self.gpa);
         self.gc.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
@@ -1744,7 +1686,6 @@ pub const Modules = struct {
         _ = self.owners.remove(name);
         _ = self.idents.remove(name);
         _ = self.host_ids.remove(name); // frees its pool slot
-        _ = self.prof.remove(name);
         _ = self.net_fallback.remove(name);
         _ = self.cg_info.remove(name);
         _ = self.limit_fails.remove(name);
@@ -1844,16 +1785,6 @@ pub const Modules = struct {
 
     fn row(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         var r = self.rowBase(a, meta);
-        if (self.profileOf(r.name)) |pr| r.profile = a.dupe(u8, pr.profile) catch "";
-        if (lifecycle_mod.policyOf(self, r.name)) |pol| {
-            r.lifecycle = a.dupe(u8, pol.name) catch "";
-            r.lifecycle_mode = @tagName(pol.mode);
-            r.auto_resume = pol.autoResume(self.cfg.limits.auto_wake);
-            if (lifecycle_mod.next(self, r.name)) |nx| {
-                r.next_transition = nx.what;
-                r.next_transition_ms = nx.at_ms;
-            }
-        }
         if (self.idents.get(r.name)) |d| {
             r.iid = a.dupe(u8, d.iid) catch "";
             r.project = a.dupe(u8, d.project) catch "";
@@ -1935,7 +1866,7 @@ pub const Modules = struct {
             .last_active_ms = meta.last_active_ms,
             .has_program = self.hasProgram(name),
             .storage_used = if (si) |i| i.used else 0,
-            .storage_max = self.storageLimitFor(name),
+            .storage_max = self.storageLimit(),
             .storage_mode = if (si) |i| (if (i.projid != 0) "hard" else "soft") else @tagName(self.stor.mode),
             .storage_scanned_ms = if (si) |i| i.scanned_ms else 0,
             .storage_exceeded = if (si) |i| storage.stops(i) or i.exceeded else false,
@@ -1970,104 +1901,9 @@ pub const Modules = struct {
     /// claude turn (~115 MiB) a fair share like 67 MiB as memory.high, and
     /// with no swap it stalls in reclaim for tens of seconds (a2-e2e).
     fn turnFloor(self: *Modules, id: []const u8) u64 {
-        const base_min = if (self.profileOf(id)) |r| r.memory_min else self.cfg.instance.memory_min;
+        const base_min = self.cfg.instance.memory_min;
         const lv = self.adm.live.get(id) orelse return base_min;
         return @max(base_min, lv.floor);
-    }
-
-    // ---- profiles (dx-profiles, profiles.zig) ----
-
-    /// The instance's launch record; null = no profile (the [instance]
-    /// values apply, live, as in v0.2). Read from its directory once; a
-    /// record's size and weight override the stored ones (a reload may have
-    /// changed them since the spawn).
-    pub fn profileOf(self: *Modules, name: []const u8) ?profiles.Resolved {
-        if (self.prof.get(name)) |r| return r;
-        _ = self.st.get(name) catch return null;
-        const ia = self.instAlloc(name) catch return null;
-        const rec = profiles.readRecord(ia, self.data_fd, name);
-        const key = ia.dupe(u8, name) catch return null;
-        self.prof.put(self.gpa, key, rec) catch return null;
-        if (rec) |r| if (self.st.get(name)) |meta| {
-            meta.memory_max = r.memory_max;
-            meta.cpu_weight = r.cpu_weight;
-        } else |_| {};
-        return rec;
-    }
-
-    /// `profileOf` for an instance cgroup (".../i-<id>").
-    fn profileOfGroup(self: *Modules, g: cgroup.Group) ?profiles.Resolved {
-        const base = std.fs.path.basename(g.path);
-        if (!std.mem.startsWith(u8, base, "i-")) return null;
-        return self.profileOf(base[2..]);
-    }
-
-    /// Sum of memory_min over resident instances whose profile says
-    /// hibernate = false (the governor never evicts them).
-    fn pinnedFloors(self: *Modules, a: std.mem.Allocator) u64 {
-        const snap = self.snapshot(a, null) catch return std.math.maxInt(u64);
-        var sum: u64 = 0;
-        for (snap.instances) |i| if (i.pinned and i.state != .evicted) {
-            sum +|= i.memory_min;
-        };
-        return sum;
-    }
-
-    /// Reload: re-resolve every recorded profile against the new config and
-    /// apply what changed. memory/cpu/pids/swap/storage and hibernate are
-    /// live (the record and the cgroup files now, memory.max by the plan the
-    /// reload runs next); lifecycle and network take effect at the next
-    /// launch. Returns a note for the reload's answer ("" = nothing changed).
-    fn profilesReload(self: *Modules, a: std.mem.Allocator) []const u8 {
-        const ids = self.st.reg.list(a) catch return "";
-        var live: std.ArrayList(u8) = .empty;
-        var later: std.ArrayList(u8) = .empty;
-        var kept: std.ArrayList(u8) = .empty;
-        for (ids) |id| {
-            const old = self.profileOf(id) orelse continue;
-            const new0 = profiles.reresolve(&self.cfg, old) orelse {
-                kept.print(a, "{s}{s} ({s})", .{ if (kept.items.len > 0) ", " else "", id, old.profile }) catch {};
-                continue;
-            };
-            const d = profiles.diff(old, new0);
-            if (!d.any()) continue;
-            // Strings stay the instance's own (no per-reload copy unless changed).
-            var new = new0;
-            new.profile = old.profile;
-            const ia = self.instAlloc(id) catch continue;
-            new.lifecycle = if (d.lifecycle) (ia.dupe(u8, new0.lifecycle) catch continue) else old.lifecycle;
-            new.network = if (d.network) (ia.dupe(u8, new0.network) catch continue) else old.network;
-            profiles.writeRecord(a, self.data_fd, id, new) catch |e| {
-                self.say("profiles: {s}: record not written: {s}; keeps its old values", .{ id, @errorName(e) });
-                continue;
-            };
-            self.prof.getPtr(id).?.* = new;
-            if (self.st.get(id)) |meta| {
-                meta.memory_max = new.memory_max;
-                meta.cpu_weight = new.cpu_weight;
-                meta.pids_max = new.pids_max;
-                meta.cpu_max_pct = @intFromFloat(@round(new.cpu_max * 100));
-                meta.storage_max = new.storage_max;
-            } else |_| {}
-            if (self.groupFor(id)) |g| {
-                var b: [64]u8 = undefined;
-                if (g.ctl.cpu) {
-                    cgroup.fs.write(g.fd, "cpu.weight", std.fmt.bufPrint(&b, "{d}", .{new.cpu_weight}) catch "100") catch |e| self.say("profiles: {s}: cpu.weight: {s}", .{ id, @errorName(e) });
-                    const line = cgroup.fmtCpuMax(&b, if (new.cpu_max > 0) new.cpu_max else null, 100_000) catch "max 100000";
-                    cgroup.fs.write(g.fd, "cpu.max", line) catch |e| self.say("profiles: {s}: cpu.max: {s}", .{ id, @errorName(e) });
-                }
-            }
-            var nb: std.Io.Writer.Allocating = .init(a);
-            d.names(&nb.writer) catch {};
-            if (d.live()) live.print(a, "{s}{s} ({s})", .{ if (live.items.len > 0) ", " else "", id, nb.written() }) catch {};
-            if (d.needsRestart()) later.print(a, "{s}{s}", .{ if (later.items.len > 0) ", " else "", id }) catch {};
-        }
-        var out: std.ArrayList(u8) = .empty;
-        if (live.items.len > 0) out.print(a, "profiles applied live to: {s}", .{live.items}) catch {};
-        if (later.items.len > 0) out.print(a, "{s}profile lifecycle/network changes take effect at the next launch (destroy + spawn) of: {s}", .{ if (out.items.len > 0) "; " else "", later.items }) catch {};
-        if (kept.items.len > 0) out.print(a, "{s}profile no longer defined, instance keeps its recorded values: {s}", .{ if (out.items.len > 0) "; " else "", kept.items }) catch {};
-        if (out.items.len > 0) self.say("config reload: {s}", .{out.items});
-        return out.items;
     }
 
     /// The governor's pool for minimums: the pool, less parent_reserve in
@@ -2142,18 +1978,15 @@ pub const Modules = struct {
                 .destroyed => continue,
             };
             if (st != .evicted and !self.running(id) and !in_turn) continue;
-            const rec = self.profileOf(id);
             var gi: governor.Instance = .{
-                .pinned = if (rec) |r| !r.hibernate else false,
                 .id = id,
                 .state = if (in_turn) .running else if (st != .evicted and self.park.holds(id)) .frozen else st,
                 .memory_min = @min(self.turnFloor(id), meta.memory_max),
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
                 .cpu_weight = meta.cpu_weight,
-                .priority = if (rec) |r| profilePriority(&self.cfg, r.profile) orelse meta.priority else meta.priority,
+                .priority = meta.priority,
                 .owner = self.owners.get(id),
-                .profile = if (rec) |r| r.profile else "",
                 .last_active_ms = meta.last_active_ms,
                 .live_since_ms = if (in_turn) (if (self.adm.live.get(id)) |lv| lv.started_ms else 0) else null,
             };
@@ -2184,8 +2017,9 @@ pub const Modules = struct {
             // liveView clears its own PSI).
             gi.park_grace = gi.state != .evicted and park_mod.inGrace(self, id, loop_mod.wallMs(), gi.psi.some_avg10);
             if (!in_turn and gi.state != .evicted and park_mod.justWoken(self, id, loop_mod.wallMs())) park_mod.liveView(self, id, &gi);
-            // dx-lifecycle: the one writer of tier/park/idle_evict.
-            lifecycle_mod.annotate(self, &gi);
+            // A named process, an exec or a turn keeps any instance from
+            // idle eviction; the park ladder still applies.
+            if (self.envBusy(id)) gi.idle_evict = false;
             try insts.append(a, gi);
         }
         var reqs: std.ArrayList(governor.Request) = .empty;
@@ -2487,12 +2321,8 @@ pub const Modules = struct {
     /// its instance, and an instance does not swap the host by default.
     pub fn withInstanceCaps(self: *Modules, g: cgroup.Group, l: cgroup.Limits) cgroup.Limits {
         var out = l;
-        const rec = self.profileOfGroup(g);
-        if (g.ctl.pids) out.pids_max = if (rec) |r| r.pids_max else instancePidsMax(self.cfg);
-        if (g.ctl.memory and cgroup.fs.exists(g.fd, "memory.swap.max")) out.swap_max = if (rec) |r| r.swap_max else instanceSwapMax(self.cfg);
-        if (rec) |r| if (g.ctl.cpu and r.cpu_max > 0) {
-            out.cpu = r.cpu_max;
-        };
+        if (g.ctl.pids) out.pids_max = instancePidsMax(self.cfg);
+        if (g.ctl.memory and cgroup.fs.exists(g.fd, "memory.swap.max")) out.swap_max = instanceSwapMax(self.cfg);
         return out;
     }
 
@@ -3016,9 +2846,7 @@ pub const Modules = struct {
 
     /// Why a new process cannot start in `name` now (null = it may).
     /// Why an evicted instance refuses exec / processes / uploads.
-    fn evictedMessage(self: *Modules, a: std.mem.Allocator, name: []const u8) []const u8 {
-        if (offload_mod.isOffloaded(self, name))
-            return std.fmt.allocPrint(a, "instance '{s}' is offloaded to the storage backend; `pelican resume {s}` brings its workspace back first", .{ name, name }) catch "instance offloaded; resume it first";
+    fn evictedMessage(_: *Modules, a: std.mem.Allocator, name: []const u8) []const u8 {
         return std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated";
     }
 
@@ -3209,7 +3037,6 @@ pub const Modules = struct {
         };
         if (@hasField(be.Backend.VTable, "owner")) v.owner = ownerOf;
         if (@hasField(be.Backend.VTable, "drain")) v.drain = drain;
-        v.api_tokens_file = apiTokensFile;
         v.flush = flush;
         v.fast_tick = fastTickVt;
         v.exec_stop = execStopVt;
@@ -3233,15 +3060,8 @@ pub const Modules = struct {
         v.gc = gcVt;
         v.limits = limitsVt;
         v.upload_fs = uploadFsVt;
-        v.turn_order = turnOrderVt;
-        v.turn_meta = turnMetaVt;
-        v.sched_queue = schedQueueVt;
         v.exec_ended = execEndedVt;
-        v.take_sched_turns = takeSchedTurnsVt;
         v.snapshot = snapshotVt;
-        v.deferred_fd = deferredFdVt;
-        v.deferred_take = deferredTakeVt;
-        v.resume_async = resumeAsyncVt;
         v.port = portVt;
         break :blk v;
     };
@@ -3368,8 +3188,6 @@ pub const Modules = struct {
     fn uploadFsVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.UploadFsOp, tmp: []const u8, final: []const u8) be.Outcome(u64) {
         const self = me(p);
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "upload", e);
-        // p6-store: the workspace of an offloaded instance is on the
-        // backend; a file written into the empty tree would be lost at resume.
         const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(u64, a, "instance", "upload", e);
         defer fsx.closeFd(ws);
         const r: be.Outcome(u64) = switch (op) {
@@ -3378,44 +3196,6 @@ pub const Modules = struct {
         };
         if (self.stor.entry(name)) |i| i.dirty = true else |_| {}
         return r;
-    }
-
-    fn deferredFdVt(p: *anyopaque) i32 {
-        return offload_mod.eventFd(me(p));
-    }
-
-    fn deferredTakeVt(p: *anyopaque, a: std.mem.Allocator) []const be.DeferredDone {
-        const self = me(p);
-        self.holdEvents();
-        defer self.releaseEvents();
-        var out: std.ArrayList(be.DeferredDone) = .empty;
-        offload_mod.reap(self, a, &out);
-        return out.items;
-    }
-
-    /// p6-store: `resume` whose storage download (an offloaded instance)
-    /// runs on a worker; the reply is deferred until it is back and the
-    /// resume finished (resumeReply).
-    fn resumeAsyncVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8, token: u64) be.Outcome(std.json.Value) {
-        const self = me(p);
-        self.defer_token = token;
-        defer self.defer_token = 0;
-        return self.resumeReply(a, name);
-    }
-
-    /// The reply object of a `resume`: {name, state, has_program}.
-    pub fn resumeReply(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome(std.json.Value) {
-        const r = lifecycle(self, a, name, .@"resume");
-        switch (r) {
-            .fail => |f| return .{ .fail = f },
-            .ok => |state| {
-                var o = protocol.Obj.init(a);
-                o.str(a, "name", a.dupe(u8, name) catch "") catch {};
-                o.str(a, "state", state) catch {};
-                if (self.st.get(name)) |_| o.boolean(a, "has_program", self.hasProgram(name)) catch {} else |_| {}
-                return .{ .ok = o.value() };
-            },
-        }
     }
 
     fn snapshotVt(p: *anyopaque, a: std.mem.Allocator, req: be.SnapshotRequest) be.Outcome(std.json.Value) {
@@ -3462,9 +3242,6 @@ pub const Modules = struct {
     /// jf2-turn: a turn on an agent instance the daemon evicted (idle,
     /// memory pressure) resumes it first, as `pelican resume` would.
     pub fn resumeForTurn(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
-        // dx-lifecycle: manual (or auto_resume = false) waits for `resume`.
-        if (lifecycle_mod.policyOf(self, name)) |pol| if (pol.mode == .manual or pol.auto_resume == false)
-            return be.fail([]const u8, protocol.code.invalid_state, std.fmt.allocPrint(a, "lifecycle '{s}' ({s}) does not auto-resume; run `pelican resume {s}` first", .{ pol.name, @tagName(pol.mode), name }) catch "this lifecycle does not auto-resume; resume it first");
         return lifecycle(self, a, name, .@"resume");
     }
 
@@ -3488,29 +3265,8 @@ pub const Modules = struct {
 
     // ---- scheduler (dx-sched, sched.zig) ----
 
-    fn turnOrderVt(p: *anyopaque) ?governor.policy.TurnOrder {
-        return me(p).gov.policy.turnOrder();
-    }
-
-    fn turnMetaVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) governor.policy.TurnMeta {
-        const self = me(p);
-        var t: governor.policy.TurnMeta = .{ .owner = self.owners.get(name) };
-        const meta = self.st.get(name) catch return t;
-        t.priority = meta.priority;
-        if (self.profileOf(name)) |r| {
-            t.setProfile(r.profile);
-            if (profilePriority(&self.cfg, r.profile)) |pr| t.priority = pr;
-        }
-        t.memory = admission.estimate(self, a, name);
-        return t;
-    }
-
     fn execEndedVt(p: *anyopaque, name: []const u8) void {
         me(p).stor.markDirty(name);
-    }
-
-    fn schedQueueVt(p: *anyopaque, q: []const governor.external.QueuedTurn) void {
-        me(p).sched.setQueue(q);
     }
 
     fn drain(p: *anyopaque, a: std.mem.Allocator) []const be.Event {
@@ -3558,57 +3314,20 @@ pub const Modules = struct {
                 .denied => return be.fail(R, protocol.code.permission_denied, std.fmt.allocPrint(a, "uid {d} is not an owner of project '{s}' ([projects.{s}] owners)", .{ caller_uid, project, project }) catch "not a project owner"),
             }
         }
-        // dx-profiles: the one resolve of the spawn path (ADR 0002 §4).
-        const pname = profiles.pick(&self.cfg, spec.profile);
-        const res = profiles.resolve(&self.cfg, pname, .{ .memory_max = spec.memory_max, .cpu_weight = spec.cpu_weight }) catch |e| switch (e) {
-            error.UnknownProfile => return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "unknown profile '{s}'; define [profiles.{s}] in the config (`pelican config show` lists the profiles)", .{ pname, pname }) catch "unknown profile"),
-            error.MemoryOutOfRange => {
-                const b = profiles.boundsOf(&self.cfg, pname).?;
-                return be.fail(R, protocol.code.bad_params, if (pname.len == 0)
-                    std.fmt.allocPrint(a, "memory must be between {f} and {f} (instance.memory_min/max)", .{ Size{ .b = b.min }, Size{ .b = b.max } }) catch "memory out of range"
-                else
-                    std.fmt.allocPrint(a, "memory must be between {f} and {f} (profile '{s}' memory_min/max within instance.memory_min/max)", .{ Size{ .b = b.min }, Size{ .b = b.max }, pname }) catch "memory out of range");
-            },
-        };
-        const mem = res.memory_max;
-        var meta = makeMeta(spec.name, spec.image, mem, res.cpu_weight) orelse
+        const inst = &self.cfg.instance;
+        const mem_floor = @min(inst.memory_min, inst.memory_max);
+        const mem = if (spec.memory_max) |m| blk: {
+            if (m < mem_floor or m > inst.memory_max)
+                return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "memory must be between {f} and {f} (instance.memory_min/max)", .{ Size{ .b = mem_floor }, Size{ .b = inst.memory_max } }) catch "memory out of range");
+            break :blk m;
+        } else std.math.clamp(inst.memory_default, mem_floor, inst.memory_max);
+        var meta = makeMeta(spec.name, spec.image, mem, spec.cpu_weight orelse inst.cpu_weight) orelse
             return be.fail(R, protocol.code.bad_params, "instance name must be 1..63 chars of [a-z0-9-]; image name likewise");
-        if (pname.len > 0) {
-            meta.pids_max = res.pids_max;
-            meta.cpu_max_pct = @intFromFloat(@round(res.cpu_max * 100));
-            // Aggregate budget: a floor that can never fit, or non-evictable
-            // floors above the pool, are refused now, not queued forever.
-            const pool = self.floorPool();
-            if (res.memory_min > pool)
-                return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "profile '{s}': memory_min {f} can never fit the governor's pool {f} (host.memory less the runtime reserve)", .{ pname, Size{ .b = res.memory_min }, Size{ .b = pool } }) catch "profile memory_min never fits");
-            if (!res.hibernate) {
-                const pinned = self.pinnedFloors(a);
-                if (pinned +| res.memory_min > pool)
-                    return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "profile '{s}' has hibernate = false: non-evictable instances would guarantee {f} + {f} > the pool {f}; destroy one, use an evictable profile, or raise host.memory", .{ pname, Size{ .b = pinned }, Size{ .b = res.memory_min }, Size{ .b = pool } }) catch "non-evictable floors exceed the pool");
-            }
-        }
-        // dx-net: the spawn's network (or the profile's) must exist and fit this rung.
-        const net_name: []const u8 = switch (net_mod.checkSpawn(self, a, spec.network, res.network, if (spec.caller) |c| c.uid else linux.geteuid())) {
+        // dx-net: the spawn's network must exist and fit this rung.
+        const net_name: []const u8 = switch (net_mod.checkSpawn(self, a, spec.network, if (spec.caller) |c| c.uid else linux.geteuid())) {
             .ok => |n| n,
             .refuse => |why| return be.fail(R, protocol.code.bad_params, why),
         };
-        // dx-lifecycle: --lifecycle, else the profile's, else [instance].
-        const lname = lifecycle_mod.pick(&self.cfg, spec.lifecycle, res.lifecycle);
-        var lpol: ?lifecycle_mod.Policy = null;
-        if (lname.len > 0) {
-            var pol = lifecycle_mod.resolve(&self.cfg, lname) catch
-                return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "unknown lifecycle '{s}'; use ephemeral, persistent, reactive, resident, scheduled, manual or define [lifecycle.{s}] in the config", .{ lname, lname }) catch "unknown lifecycle");
-            if (pol.mode == .scheduled and spec.argv.len == 0)
-                return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "lifecycle '{s}' is scheduled: it needs a program to run on each tick (--argv / `-- cmd ...`)", .{lname}) catch "scheduled needs a program");
-            if (pol.mode == .resident and res.hibernate) {
-                const pool = self.floorPool();
-                const pinned = self.pinnedFloors(a);
-                if (pinned +| res.memory_min > pool)
-                    return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "lifecycle '{s}' is resident: non-evictable instances would guarantee {f} + {f} > the pool {f}; destroy one, pick another lifecycle, or raise host.memory", .{ lname, Size{ .b = pinned }, Size{ .b = res.memory_min }, Size{ .b = pool } }) catch "non-evictable floors exceed the pool");
-            }
-            pol.created_ms = loop_mod.wallMs();
-            lpol = pol;
-        }
         if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0) orelse @import("harness.zig").checkAgent(self, a, ag.kind)) |why| return be.fail(R, protocol.code.bad_params, why);
         // Agent instance: kind, model, tools and the d5-mcp config (MCP
         // servers, hooks, settings) are recorded at birth in agent.json.
@@ -3655,11 +3374,11 @@ pub const Modules = struct {
         if (spec.agent != null and self.rung == .full) if (images.agentImageProblem(a, self.io, self.paths.data_dir, meta.imageSlice())) |why|
             return be.fail(R, protocol.code.unsupported, why);
         if (self.hostStorageRefusal(a, "spawn", true)) |msg| return be.fail(R, protocol.code.limit_reached, msg);
-        meta.storage_max = if (pname.len > 0) res.storage_max else self.storageLimit();
+        meta.storage_max = self.storageLimit();
         meta.created_ms = loop_mod.wallMs();
         meta.last_active_ms = meta.created_ms;
         // Admission: plan with this request included.
-        const req: governor.Request = self.request(.{ .name = spec.name, .mem = mem, .memory_min = res.memory_min, .cpu_weight = meta.cpu_weight, .arrived_ms = meta.created_ms });
+        const req: governor.Request = self.request(.{ .name = spec.name, .mem = mem, .cpu_weight = meta.cpu_weight, .arrived_ms = meta.created_ms });
         var admit: ?governor.Admit = null;
         var queued: ?[]const u8 = null;
         // Queued admits planned after this one start once it has (return).
@@ -3690,18 +3409,8 @@ pub const Modules = struct {
         var nborn: usize = 0;
         born[nborn] = .{ .name = spawn_incomplete_file, .data = "" };
         nborn += 1;
-        // dx-profiles: the resolved values are its launch record (a restart
-        // or re-adopt reads them back; a reload re-resolves them).
-        if (pname.len > 0) {
-            born[nborn] = .{ .name = profiles.record_file, .data = profiles.encode(a, res) catch return be.fail(R, protocol.code.internal, "out of memory") };
-            nborn += 1;
-        }
         if (net_name.len > 0) {
             born[nborn] = .{ .name = net_mod.record_file, .data = net_name };
-            nborn += 1;
-        }
-        if (lpol) |pol| {
-            born[nborn] = .{ .name = lifecycle_mod.record_file, .data = lifecycle_mod.encode(a, pol) catch return be.fail(R, protocol.code.internal, "out of memory") };
             nborn += 1;
         }
         if (agent_meta) |am| {
@@ -3760,14 +3469,12 @@ pub const Modules = struct {
         if (spec.argv.len > 0) {
             self.specs.put(self.gpa, key, ls) catch return be.fail(R, protocol.code.internal, "out of memory");
             if (queued) |why| {
-                const in_fd = if (spec.stdin_fd >= 0) dupFd(spec.stdin_fd) else -1;
-                self.pending.append(self.gpa, .{ .name = key, .mem = mem, .memory_min = res.memory_min, .cpu_weight = meta.cpu_weight, .arrived_ms = meta.created_ms, .reason = why, .stdin_fd = in_fd }) catch {
-                    fsx.closeFd(in_fd);
+                self.pending.append(self.gpa, .{ .name = key, .mem = mem, .cpu_weight = meta.cpu_weight, .arrived_ms = meta.created_ms, .reason = why }) catch {
                     return be.fail(R, protocol.code.internal, "out of memory");
                 };
                 self.say("governor: queued {s} ({s})", .{ spec.name, why });
             } else {
-                self.startInstance(a, spec.name, admit, spec.stdin_fd) catch |e| return launchFail(R, a, "launch", e, self.launchDiag());
+                self.startInstance(a, spec.name, admit) catch |e| return launchFail(R, a, "launch", e, self.launchDiag());
             }
         } else {
             // Workspace-only instance: cgroup now, a process on first resume.
@@ -3952,8 +3659,8 @@ pub const Modules = struct {
         // limit; an empty write (truncate) is how space comes back.
         if (data.len > 0) {
             if (self.storageRefusal(a, name, "write")) |msg| return be.fail(u64, protocol.code.limit_reached, msg);
-            if (storage.writeWouldExceed(self.stor.get(name), data.len, self.storageLimitFor(name)))
-                return be.fail(u64, protocol.code.limit_reached, std.fmt.allocPrint(a, "write refused: {f} more would take instance '{s}' past its storage limit ({f} used of {f}, instance.storage_max)", .{ storage.Human{ .b = data.len }, name, storage.Human{ .b = self.stor.get(name).?.used }, storage.Human{ .b = self.storageLimitFor(name) } }) catch "write refused: storage limit");
+            if (storage.writeWouldExceed(self.stor.get(name), data.len, self.storageLimit()))
+                return be.fail(u64, protocol.code.limit_reached, std.fmt.allocPrint(a, "write refused: {f} more would take instance '{s}' past its storage limit ({f} used of {f}, instance.storage_max)", .{ storage.Human{ .b = data.len }, name, storage.Human{ .b = self.stor.get(name).?.used }, storage.Human{ .b = self.storageLimit() } }) catch "write refused: storage limit");
         }
         if (opts.home and (data.len > 0 or opts.append))
             return be.fail(u64, protocol.code.bad_params, "write --home only empties a file in the agent home (`pelican write <name> --home <path> < /dev/null`), to free space");
@@ -4089,14 +3796,6 @@ pub const Modules = struct {
         if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
         if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
         if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
-        // p6-store: an offloaded workspace comes back first (admission
-        // inside), on a worker: a client `resume` waits for it (deferred
-        // reply, then this runs again); any other caller answers busy.
-        switch (offload_mod.startRestore(self, a, name, self.defer_token)) {
-            .none => {},
-            .refused => |r| return be.fail(S, r.code, r.msg),
-            .started => return if (self.defer_token != 0) be.deferred(S) else be.fail(S, protocol.code.busy, offload_mod.restoringMessage(a, name)),
-        }
         if (self.storageRefusal(a, name, "resume")) |msg| return be.fail(S, protocol.code.limit_reached, msg);
         if (self.hostStorageRefusal(a, "resume", false)) |msg| return be.fail(S, protocol.code.limit_reached, msg);
         self.stor.reserve(name);
@@ -4106,7 +3805,7 @@ pub const Modules = struct {
             // Workspace-only: its cgroup comes back (host exec runs there).
             _ = self.ensureGroup(name) catch |e| return if (e == error.NoSpace) be.fail(S, protocol.code.limit_reached, no_space_msg) else be.fromError(S, a, "cgroup", "create instance group", e);
         } else {
-            const snap = self.snapshot(a, .{ .id = name, .kind = .@"resume", .memory_min = @min(if (self.profileOf(name)) |r| r.memory_min else self.cfg.instance.memory_min, meta.memory_max), .memory_default = meta.memory_max, .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight, .arrived_ms = loop_mod.wallMs() }) catch return be.fail(S, protocol.code.internal, "out of memory");
+            const snap = self.snapshot(a, .{ .id = name, .kind = .@"resume", .memory_min = @min(self.cfg.instance.memory_min, meta.memory_max), .memory_default = meta.memory_max, .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight, .arrived_ms = loop_mod.wallMs() }) catch return be.fail(S, protocol.code.internal, "out of memory");
             const plan = self.gov.plan(a, snap) catch |e| return be.fromError(S, a, "governor", "plan", e);
             for (plan.reject) |rj| if (std.mem.eql(u8, rj.id, name)) return be.fail(S, protocol.code.limit_reached, rejectMessage(a, rj.reason));
             for (plan.queue) |q| if (std.mem.eql(u8, q.id, name))
@@ -4114,7 +3813,7 @@ pub const Modules = struct {
             const ad = self.apply(a, plan, name) orelse
                 return be.fail(S, protocol.code.busy, "resume held by the governor (memory not freed yet); retry shortly");
             defer self.startDeferred(a);
-            self.startInstance(a, name, ad, -1) catch |e| return launchFail(S, a, "relaunch", e, self.launchDiag());
+            self.startInstance(a, name, ad) catch |e| return launchFail(S, a, "relaunch", e, self.launchDiag());
         }
         const m = self.st.get(name) catch return .{ .ok = "active" };
         m.last_active_ms = loop_mod.wallMs();
@@ -4123,10 +3822,7 @@ pub const Modules = struct {
 
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
         const self = me(p);
-        // Hibernating an instance an offload is archiving is harmless (it
-        // is evicted already; only its hold marker is written).
-        if (op != .destroy) if (self.brokenRefusal(a, name)) |e| if (!(op == .hibernate and offload_mod.transferring(self, name))) return .{ .fail = e };
-        if (op == .destroy and offload_mod.transferring(self, name)) return be.fail([]const u8, protocol.code.busy, offload_mod.busyMessage(a, name));
+        if (op != .destroy) if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         self.holdEvents();
         defer self.releaseEvents();
         const S = []const u8;
@@ -4166,13 +3862,9 @@ pub const Modules = struct {
                 // Stopped only once the cgroup is verifiably gone.
                 if (!self.dropGroup(name))
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: the instance cgroup could not be emptied and removed; processes may remain. The instance is kept; retry destroy", .{name}) catch "destroy: cgroup not removed; retry");
-                // The remote copy of an offloaded workspace goes only after
-                // the local destroy committed (best effort, logged).
-                const remote = offload_mod.remoteKey(self, a, name);
                 self.st.destroy(name, .{ .processes_stopped = true }) catch |e| return be.fromError(S, a, "store", "destroy", e);
                 self.forget(name);
                 net_mod.forget(self, name);
-                if (remote) |k| offload_mod.dropRemote(self, a, name, k);
                 return .{ .ok = "destroyed" };
             },
         }
@@ -4363,17 +4055,6 @@ pub const Modules = struct {
                 .files_total = self.gc.files_total,
                 .bytes_total = self.gc.bytes_total,
             },
-            .scheduler = .{
-                .policy = @tagName(self.sched.kind),
-                .external = if (self.sched.kind == .external) self.sched.store.last.text() else "none",
-                .external_active = self.sched.store.active(),
-                .accepted = self.sched.store.accepted_total,
-                .refused = self.sched.store.refused_total,
-                .dropped = self.sched.store.dropped,
-                .clamped = self.sched.store.clamped,
-                .last_ms = self.sched.store.last_ms,
-                .reservations = @intCast(self.sched.reserved.entries.len),
-            },
         };
         if (self.pool_err.len > 0 and linux.geteuid() == 0 and self.rung == .full)
             st.launch_refused = pr(a, "uid range: {s}", .{self.pool_err}) catch self.pool_err
@@ -4400,9 +4081,6 @@ pub const Modules = struct {
         return out.items;
     }
 
-    fn apiTokensFile(p: *anyopaque, a: std.mem.Allocator) []const u8 {
-        return a.dupe(u8, me(p).cfg.api.tokens_file) catch "";
-    }
     fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
         const self = me(p);
         const V = []const u8;
@@ -4413,30 +4091,16 @@ pub const Modules = struct {
             fresh.deinit();
             return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{why}) catch "config reload refused");
         };
-        // Compile the new rules before swapping anything: a bad rule keeps
-        // the old config and dispatcher.
-        const d = switch (self.compileRulesFor(a, cfg)) {
-            .ok => |d| d,
-            .err => |msg| {
-                fresh.deinit();
-                return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{msg}) catch "config reload refused");
-            },
-        };
         // Restart-only values are compared with the startup config; every
         // other setting with what is live (computeDrift reads it back).
         if (!self.boot.captured) self.boot = reload_mod.Boot.of(&self.cfg);
         const ch = reload_mod.changedSet(&self.cfg, &cfg); // before old is freed
         const oom = be.fail(V, protocol.code.internal, "out of memory");
 
-        if (self.dispatcher) |*od| od.deinit(self.gpa);
-        self.dispatcher = d;
         self.cfg_arena.deinit();
         self.cfg_arena = fresh;
         self.cfg = cfg;
         self.gov.budget = self.budget();
-        // dx-sched: [scheduler] policy and reservations are live.
-        self.gov.policy = self.sched.configure(&self.cfg) catch self.gov.policy;
-        const pnote = self.profilesReload(a);
         // Launch-time settings: each running instance keeps the values it
         // was launched with (Proc.launch_h); computeDrift compares them with
         // the current ones.
@@ -4468,8 +4132,7 @@ pub const Modules = struct {
             },
             .ok => {},
         }
-        const note0 = reload_mod.standingNote(a, items) catch "";
-        const note = if (pnote.len == 0) note0 else if (note0.len == 0) pnote else std.fmt.allocPrint(a, "{s}; {s}", .{ pnote, note0 }) catch note0;
+        const note = reload_mod.standingNote(a, items) catch "";
         self.say("config reloaded from {s}{s}{s}", .{ configFile(a, self.paths), if (note.len > 0) "; " else "", note });
         if (sfail.len > 0) return be.fail(V, protocol.code.not_applied, std.fmt.allocPrint(a, "config reloaded, but the new storage limits were NOT applied to the project quota of: {s}; those instances keep their old limit (drift) until a reload succeeds", .{sfail}) catch "config reloaded; storage quota limits not applied");
         return .{ .ok = note };
@@ -4511,8 +4174,7 @@ pub const Modules = struct {
             const g = e.value_ptr.*;
             var b: [24]u8 = undefined;
             const files = [2][]const u8{ "pids.max", "memory.swap.max" };
-            const rec = self.profileOf(e.key_ptr.*);
-            const vals = [2]u64{ if (rec) |r| r.pids_max else instancePidsMax(c), if (rec) |r| r.swap_max else instanceSwapMax(c) };
+            const vals = [2]u64{ instancePidsMax(c), instanceSwapMax(c) };
             for (files, vals, 0..) |f, v, i| {
                 // A missing memory.swap.max is no swap accounting (computeDrift
                 // reports it as not enforceable); a missing pids.max a failure.
@@ -4599,14 +4261,12 @@ pub const Modules = struct {
             var names: std.ArrayList(u8) = .empty;
             var n: u32 = 0;
             var pi = self.procs.iterator();
-            // dx-profiles: a profiled instance's size and weight follow its
-            // profile (re-resolved live on reload), not instance.*.
-            while (pi.next()) |e| if (e.value_ptr.launch_h[i] != now_h[i] and !((comptime std.mem.startsWith(u8, k, "instance.")) and self.profileOf(e.key_ptr.*) != null)) {
+            while (pi.next()) |e| if (e.value_ptr.launch_h[i] != now_h[i]) {
                 if (n < 5) try names.print(a, "{s}{s}", .{ if (n > 0) ", " else "", e.key_ptr.* });
                 n += 1;
             };
             var ai = self.adopted.keyIterator();
-            while (ai.next()) |name| if ((self.adopt_h.get(name.*) orelse boot.launch)[i] != now_h[i] and !self.procs.contains(name.*) and !((comptime std.mem.startsWith(u8, k, "instance.")) and self.profileOf(name.*) != null)) {
+            while (ai.next()) |name| if ((self.adopt_h.get(name.*) orelse boot.launch)[i] != now_h[i] and !self.procs.contains(name.*)) {
                 if (n < 5) try names.print(a, "{s}{s}", .{ if (n > 0) ", " else "", name.* });
                 n += 1;
             };
@@ -4881,30 +4541,15 @@ pub const Modules = struct {
         return self.storageLimits();
     }
 
-    pub fn storageLimitsPubFor(self: *Modules, name: []const u8) storage.Limits {
-        return self.storageLimitsFor(name);
-    }
-
     fn storageLimits(self: *Modules) storage.Limits {
         return .{ .bytes = self.cfg.instance.storage_max, .inodes = self.cfg.instance.inodes_max };
-    }
-
-    /// dx-profiles: one instance's limit: its profile's storage_max (already
-    /// clamped to instance.storage_max), else instance.storage_max.
-    fn storageLimitFor(self: *Modules, name: []const u8) u64 {
-        if (self.profileOf(name)) |r| return @min(r.storage_max, self.cfg.instance.storage_max);
-        return self.storageLimit();
-    }
-
-    fn storageLimitsFor(self: *Modules, name: []const u8) storage.Limits {
-        return .{ .bytes = self.storageLimitFor(name), .inodes = self.cfg.instance.inodes_max };
     }
 
     /// RLIMIT_FSIZE for the instance's processes: the soft backstop; none
     /// under a project quota (the kernel's error is the clearer failure).
     fn fsizeLimit(self: *Modules, name: []const u8) u64 {
         if (self.stor.get(name)) |i| if (i.projid != 0) return 0;
-        return self.storageLimitFor(name);
+        return self.storageLimit();
     }
 
     /// New instance: reservation 0; hard mode tags its (empty) trees now so
@@ -4917,7 +4562,7 @@ pub const Modules = struct {
     }
 
     fn storageSetupHard(self: *Modules, name: []const u8) void {
-        const ok = self.stor.setupHard(self.io, &self.st, self.data_fd, name, self.storageLimitsFor(name), self.cfg.instance.inodes_max *| 2 +| 1024) catch false;
+        const ok = self.stor.setupHard(self.io, &self.st, self.data_fd, name, self.storageLimits(), self.cfg.instance.inodes_max *| 2 +| 1024) catch false;
         if (!ok) return self.say("storage: {s}: project quota setup failed; this instance is enforced soft", .{name});
         const i = self.stor.get(name) orelse return;
         if (i.untagged_links > 0)
@@ -4959,7 +4604,7 @@ pub const Modules = struct {
             return;
         };
         // Judged by what the kernel enforces (a failed reload keeps the old).
-        const l = storage.effective(i, self.storageLimitsFor(id));
+        const l = storage.effective(i, self.storageLimits());
         const again = storage.noteHardRead(i, u.bytes +| i.untagged_bytes, l.bytes, self.stor.xfs, loop_mod.wallMs());
         // Plus what the migration could not move into the project.
         const ch = self.stor.record(id, u.bytes +| i.untagged_bytes, u.inodes +| i.untagged_inodes, l, loop_mod.wallMs()) catch return;
@@ -5113,7 +4758,7 @@ pub const Modules = struct {
             }
             bytes +|= storage.openUnlinked(self.gpa, pids, devs[0..nd], 65_536);
         }
-        const ch = self.stor.record(name, bytes, s.inodes, self.storageLimitsFor(name), loop_mod.wallMs()) catch return;
+        const ch = self.stor.record(name, bytes, s.inodes, self.storageLimits(), loop_mod.wallMs()) catch return;
         self.storageVerdict(name, ch);
     }
 
@@ -5269,12 +4914,12 @@ pub const Modules = struct {
         var o = protocol.Obj.init(oa);
         o.str(oa, "instance", oa.dupe(u8, name) catch return) catch return;
         o.int(oa, "used", inst.used) catch return;
-        o.int(oa, "limit", self.storageLimitFor(name)) catch return;
+        o.int(oa, "limit", self.storageLimit()) catch return;
         o.int(oa, "inodes", inst.inodes) catch return;
         o.int(oa, "inodes_limit", self.cfg.instance.inodes_max) catch return;
         o.str(oa, "mode", if (inst.projid != 0) "hard" else "soft") catch return;
         if (inst.exceeded) o.str(oa, "reason", reasonText(oa, inst)) catch return;
-        self.say("instance {s} -> {s} ({f} used of {f}, {d} inodes{s}{s})", .{ name, topic, storage.Human{ .b = inst.used }, storage.Human{ .b = self.storageLimitFor(name) }, inst.inodes, if (inst.exceeded) "; " else "", if (inst.exceeded) reasonText(oa, inst) else "" });
+        self.say("instance {s} -> {s} ({f} used of {f}, {d} inodes{s}{s})", .{ name, topic, storage.Human{ .b = inst.used }, storage.Human{ .b = self.storageLimit() }, inst.inodes, if (inst.exceeded) "; " else "", if (inst.exceeded) reasonText(oa, inst) else "" });
         self.publish(topic, "pelican", o.value(), name);
     }
 
@@ -5301,7 +4946,7 @@ pub const Modules = struct {
             return std.fmt.allocPrint(a, "{s} refused: instance '{s}' is stopped because host.storage is exceeded (instances use {f} of {f}) and it grew most past its reservation. Free space in it or other instances, or raise host.storage and run `pelican config reload`", .{ what, name, storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage } }) catch "refused: host.storage exceeded";
         return std.fmt.allocPrint(a, "{s} refused: instance '{s}' is over its storage limit ({f} used of {f}, {d} inodes of {d}; {s}) and is {s} until usage drops. Ways out: {s}", .{
             what,                         name,
-            storage.Human{ .b = i.used }, storage.Human{ .b = self.storageLimitFor(name) },
+            storage.Human{ .b = i.used }, storage.Human{ .b = self.storageLimit() },
             i.inodes,                     self.cfg.instance.inodes_max,
             reasonText(a, i),             if (i.evicted) "evicted" else if (i.frozen) "frozen" else "stopped",
             self.storageWaysOut(a, name),
@@ -5336,7 +4981,7 @@ pub const Modules = struct {
         var failed: std.ArrayList(u8) = .empty;
         var it = self.stor.insts.iterator();
         while (it.next()) |e| {
-            const l = self.storageLimitsFor(e.key_ptr.*);
+            const l = self.storageLimits();
             e.value_ptr.dirty = true;
             if (e.value_ptr.projid != 0) {
                 if (store.quota.setLimit(self.data_fd, e.value_ptr.projid, l.bytes, l.inodes)) |_| {
@@ -5361,7 +5006,7 @@ pub const Modules = struct {
     fn storageRejudge(self: *Modules, a: std.mem.Allocator) void {
         var it = self.stor.insts.iterator();
         while (it.next()) |e| {
-            const l = self.storageLimitsFor(e.key_ptr.*);
+            const l = self.storageLimits();
             const i = e.value_ptr;
             if (!storage.rejudgeable(i)) continue;
             self.storageVerdict(e.key_ptr.*, storage.judge(i, storage.effective(i, l)));
@@ -5387,18 +5032,13 @@ pub const Modules = struct {
         // snapshot, so eviction covers only the rest.
         park_mod.tick(self, a);
         const snap = self.snapshot(a, null) catch return;
-        // dx-sched: policy = "external" asks the proposer (bounded wait).
-        self.sched.exchange(a, &snap);
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});
             return;
         };
         _ = self.apply(a, plan, null);
-        // dx-lifecycle: timers, ends of runs, graceful stops.
-        lifecycle_mod.tick(self, a);
         // c4-gc: periodic disk GC of agent session transcripts.
         gc_mod.tick(self, a);
-        // p6-store: [storage] offload_after.
         const now = loop_mod.wallMs();
         if (now >= self.drift_next_ms) {
             self.drift_next_ms = now + 2000;
@@ -5682,12 +5322,6 @@ pub fn validName(s: []const u8) bool {
 
 /// dx-sched: `priority` of the [profiles.<name>] an instance was launched
 /// with, read live from the current config; null = none set.
-fn profilePriority(cfg: *const config.Config, name: []const u8) ?i8 {
-    if (name.len == 0) return null;
-    for (cfg.profiles) |p| if (std.mem.eql(u8, p.name, name)) return p.priority;
-    return null;
-}
-
 fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?instance.Metadata {
     if (!validName(name)) return null;
     if (image.len > 0 and !validName(image)) return null;

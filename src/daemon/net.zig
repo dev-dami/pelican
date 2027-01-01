@@ -4,8 +4,7 @@
 //! nothing here touches the host network namespace of an instance.
 //!
 //! Policy of an instance: its spawn's `network` (record file
-//! `instances/<n>/network`), else its profile's `network`, else
-//! `[instance.network]`, else the legacy `[security] network`/`egress_allow`.
+//! `instances/<n>/network`), else `[instance.network]`, else the legacy `[security] network`/`egress_allow`.
 //!
 //! Relays live while the instance's program runs (startInstance -> onStart,
 //! every stop path -> onStop). Port forwards (`pelican port`) are kept while
@@ -117,10 +116,7 @@ pub const State = struct {
 pub fn netName(m: *Modules, name: []const u8) []const u8 {
     if (m.net.names.get(name)) |n| return n;
     var buf: [64]u8 = undefined;
-    var got: []const u8 = readRecord(m.data_fd, name, &buf) orelse "";
-    if (got.len == 0) if (m.profileOf(name)) |r| {
-        got = r.network;
-    };
+    const got: []const u8 = readRecord(m.data_fd, name, &buf) orelse "";
     const k = m.gpa.dupe(u8, name) catch return got;
     const v = m.gpa.dupe(u8, got) catch {
         m.gpa.free(k);
@@ -168,8 +164,7 @@ pub fn forget(m: *Modules, name: []const u8) void {
 
 /// The instance's effective policy. A record naming a network that is no
 /// longer in the config, or one whose `owners` no longer lists the
-/// instance's owner (a reload, or a legacy instance without a record that
-/// takes its profile's network), falls back to deny (never wider).
+/// instance's owner (a reload), falls back to deny (never wider).
 pub fn policyOf(m: *Modules, name: []const u8) Policy {
     return effectivePolicy(&m.cfg, netName(m, name), m.owners.get(name) orelse linux.geteuid());
 }
@@ -262,23 +257,20 @@ pub fn unsealedMessage(a: std.mem.Allocator, image: []const u8, layer: []const u
 
 // ---------------------------------------------------------------- spawn
 
-/// Spawn-time check of `asked` (spawn param) or the profile's network.
+/// Spawn-time check of `asked` (spawn param).
 /// Returns the name to record ("" = none) or a refusal message.
 /// `owner`: the spawning uid (checked against the network's `owners`).
-pub fn checkSpawn(m: *Modules, a: std.mem.Allocator, asked: ?[]const u8, profile_net: []const u8, owner: u32) SpawnCheck {
-    return resolveSpawn(&m.cfg, m.rung, a, asked, profile_net, owner);
+pub fn checkSpawn(m: *Modules, a: std.mem.Allocator, asked: ?[]const u8, owner: u32) SpawnCheck {
+    return resolveSpawn(&m.cfg, m.rung, a, asked, owner);
 }
 
 pub const SpawnCheck = union(enum) { ok: []const u8, refuse: []const u8 };
 
 /// `checkSpawn` without the daemon: the network actually resolved (the
-/// spawn's, else the profile's, else the default) is the one checked
-/// (exists, owners, unix sockets on this rung) and the one recorded. The
-/// default is recorded as "default", never as none, so a launch never
-/// falls back to the profile's network (which the owners check may not
-/// have covered).
-pub fn resolveSpawn(cfg: *const config.Config, rung: ?platform.Rung, a: std.mem.Allocator, asked: ?[]const u8, profile_net: []const u8, owner: u32) SpawnCheck {
-    const n0 = asked orelse profile_net;
+/// spawn's, else the default) is the one checked (exists, owners, unix
+/// sockets on this rung) and the one recorded.
+pub fn resolveSpawn(cfg: *const config.Config, rung: ?platform.Rung, a: std.mem.Allocator, asked: ?[]const u8, owner: u32) SpawnCheck {
+    const n0 = asked orelse "";
     if (n0.len == 0 or std.mem.eql(u8, n0, config.net.default_name)) {
         if (unixRefusal(defaultPolicy(cfg), rung)) |why| return .{ .refuse = why };
         return .{ .ok = config.net.default_name };
@@ -1033,36 +1025,28 @@ test "unixBindRefusal: exempts exactly the daemon's own executable file (dx-net-
     }
 }
 
-test "resolveSpawn: explicit default is recorded as default; owners checked on the network resolved" {
+test "resolveSpawn: the default is recorded as default; owners are checked on the network asked for" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var cfg: config.Config = .{};
     const nets = [_]NetDef{.{ .name = "mine", .outbound = .none, .owners = &.{0}, .set = true }};
     cfg.net.networks = &nets;
-    // Explicit default, profile network "mine": the default, recorded as such.
-    switch (resolveSpawn(&cfg, .full, a, "default", "mine", 1000)) {
+    // Explicit default, and no --network: both recorded as "default".
+    for ([_]?[]const u8{ "default", null }) |asked| switch (resolveSpawn(&cfg, .full, a, asked, 1000)) {
         .ok => |n| try testing.expectEqualStrings("default", n),
         .refuse => return error.TestUnexpectedResult,
-    }
-    // No --network, no profile network: also recorded as "default".
-    switch (resolveSpawn(&cfg, .full, a, null, "", 1000)) {
-        .ok => |n| try testing.expectEqualStrings("default", n),
-        .refuse => return error.TestUnexpectedResult,
-    }
-    // From the profile: owners apply (uid 1000 is not on it; 0 is).
-    switch (resolveSpawn(&cfg, .full, a, null, "mine", 1000)) {
+    };
+    // Owners apply (uid 1000 is not on the list; 0 is).
+    switch (resolveSpawn(&cfg, .full, a, "mine", 1000)) {
         .ok => return error.TestUnexpectedResult,
         .refuse => |why| try testing.expect(std.mem.indexOf(u8, why, "owners") != null),
     }
-    switch (resolveSpawn(&cfg, .full, a, null, "mine", 0)) {
+    switch (resolveSpawn(&cfg, .full, a, "mine", 0)) {
         .ok => |n| try testing.expectEqualStrings("mine", n),
         .refuse => return error.TestUnexpectedResult,
     }
-    // Explicit: owners apply too.
-    try testing.expect(resolveSpawn(&cfg, .full, a, "mine", "", 1000) == .refuse);
-    // At launch: a recorded "default" is the default policy, never the
-    // profile's; a named policy whose owners exclude the owner is deny.
+    // At launch: a named policy whose owners exclude the owner is deny.
     try testing.expectEqual(defaultPolicy(&cfg).mode, effectivePolicy(&cfg, "default", 1000).mode);
     try testing.expectEqual(Mode.deny, effectivePolicy(&cfg, "mine", 1000).mode);
     try testing.expectEqual(Outbound.none, effectivePolicy(&cfg, "mine", 0).outbound);
