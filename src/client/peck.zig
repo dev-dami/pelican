@@ -757,9 +757,13 @@ pub fn termCode(term: std.process.Child.Term) u8 {
 // metadata, so the peck's own config never runs and nothing of Claude's moves.
 
 /// One line: whether the workspace holds work. Work is followed by the commit
-/// `put` recorded, if the peck still has it.
+/// `put` recorded, if the peck still has it. The whole look holds the lock that
+/// `claim_script` and `put_script` take, so a copy still being written is never
+/// called work. The wait is bounded: a program in the peck can take it too.
 const inspect_script =
     \\set -u
+    \\mkdir -p /workspace || exit 5
+    \\exec 9</workspace && flock -w 120 9 || { echo "the workspace stayed locked; try again"; exit 5; }
     \\if [ -e /workspace/.git/peck-partial ] || [ -z "$(find /workspace -mindepth 1 ! -path /workspace/.git 2>/dev/null | head -n 1)" ]; then
     \\  echo empty
     \\else
@@ -998,6 +1002,12 @@ test "peck: a bundle may advertise nothing but refs/heads/pelican" {
     // Only the file transport, and every object checked.
     for ([_][]const u8{ "protocol.allow=never", "protocol.file.allow=always", "transfer.fsckObjects=true", "fetch.fsckObjects=true" }) |set|
         try testing.expect(std.mem.indexOf(u8, put_script, set) != null);
+}
+
+test "peck: the look waits, for a bounded time, on the lock a copy holds" {
+    const lock = std.mem.indexOf(u8, inspect_script, "flock -w 120 9").?;
+    try testing.expect(lock < std.mem.indexOf(u8, inspect_script, "peck-partial").?);
+    for ([_][]const u8{ claim_script, put_script }) |s| try testing.expect(std.mem.indexOf(u8, s, "exec 9</workspace") != null);
 }
 
 test "peck: git in the peck never reads system, global or hook settings" {

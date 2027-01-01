@@ -290,6 +290,26 @@ check "3: a branch a worktree is bisecting is not moved" \
 git -C "$work/wt-bs" bisect reset >/dev/null 2>&1
 git worktree remove -f "$work/wt-bs"
 
+# And while that worktree's directory is away, as on an unplugged drive.
+peck 'echo away >>/workspace/notes.txt'
+held="$(git rev-parse "$branch")"
+git worktree add -q "$work/wt-away" "$branch"
+GIT_SEQUENCE_EDITOR=true git -C "$work/wt-away" rebase -i --exec false HEAD~1 >/dev/null 2>&1
+adm="$(git -C "$work/wt-away" rev-parse --absolute-git-dir)"
+check "3: the worktree to be unplugged is mid-rebase (control)" test -s "$adm/rebase-merge/head-name"
+mv "$work/wt-away" "$work/wt-unplugged"
+out="$(C apply 2>&1)"; rc=$?
+check "3: a branch a missing worktree is rebasing is not moved" \
+  eval '[[ $rc -eq 1 && $(git rev-parse "$branch") == "$held" ]] && has "checked out"'
+mv "$work/wt-unplugged" "$work/wt-away"
+# What cannot be read might be using the branch.
+rm "$adm/rebase-merge/head-name"; mkdir "$adm/rebase-merge/head-name"
+out="$(C apply 2>&1)"; rc=$?
+check "3: a worktree whose state cannot be read stops the move" \
+  eval '[[ $rc -eq 1 && $(git rev-parse "$branch") == "$held" ]] && has "cannot tell"'
+rmdir "$adm/rebase-merge/head-name"
+git worktree remove -f -f "$work/wt-away"
+
 # ---------------------------------------------------------------- merging a second apply
 # Claude leaves its work uncommitted, so each apply wraps the whole work tree in
 # one commit on top of the copy that was sent. A second apply must build on the
@@ -433,6 +453,68 @@ out="$(L env PATH="$work/badbin:/usr/bin:/bin" sh "$repo/src/client/pecks.sh" ru
 check "7: a failed screen still shows ssh's errors" eval '[[ $rc -eq 1 ]] && has "ssh: a real error" && has "closed by remote host" && has "connection lost"'
 check "7: ...but not the closing line" hasno 'Shared connection to'
 check "7: ...and an escape sequence from ssh never reaches the terminal" has_no_esc "$out"
+
+# ssh's words arrive as they are said: one that asks for a touch is not a hang.
+mkdir -p "$work/askbin"
+cat >"$work/askbin/ssh" <<EOF
+#!/bin/sh
+# Asks for a touch on the call named in \$ASK, and waits for it.
+for last; do :; done
+case "\$1 \$last" in
+"\$ASK"*)
+  printf 'Confirm user presence for key \033[31mX\r\n' >&2
+  i=0
+  while [ ! -e "\$GO" ] && [ \$i -lt 200 ]; do sleep 0.1; i=\$((i+1)); done
+  [ -e "\$GO" ] || exit 255
+  ;;
+esac
+[ "\$1" != -t ] || exit 0
+exec "$work/bin/ssh" "\$@"
+EOF
+chmod 755 "$work/askbin/ssh"
+asked() { # label, the call that asks, then the client's argument
+  local label=$1 ask=$2 seen=no p; shift 2
+  rm -f "$work/go"; : >"$work/ask.err"
+  L env PATH="$work/askbin:/usr/bin:/bin" ASK="$ask" GO="$work/go" sh "$repo/src/client/pecks.sh" "$@" >"$work/ask.out" 2>"$work/ask.err" </dev/null &
+  p=$!
+  for _ in $(seq 150); do
+    grep -q 'Confirm user presence' "$work/ask.err" && { seen=yes; break; }
+    kill -0 "$p" 2>/dev/null || break
+    sleep 0.1
+  done
+  : >"$work/go"
+  wait "$p"; rc=$?
+  out="$(cat "$work/ask.err")"
+  check "11: $label: the request shows while ssh still waits, and the call succeeds" eval '[[ $seen == yes && $rc -eq 0 ]]'
+  check "11: $label: ...made harmless" has_no_esc "$out"
+}
+asked "a plain call" "-T pelican 'peck' 'list'" list
+asked "the screen" "-t pelican 'peck' 'live'" run
+L sh "$repo/src/client/pecks.sh" rm >/dev/null 2>&1
+asked "the copy" "-T pelican 'peck' 'put'" run
+
+# A master ssh leaves in the background must not hold the script.
+mkdir -p "$work/lingerbin"
+cat >"$work/lingerbin/ssh" <<EOF
+#!/bin/sh
+sleep 60 >/dev/null </dev/null &
+echo \$! >"$work/linger.pid"
+echo 'ssh: said before leaving' >&2
+printf '[]\n'
+EOF
+chmod 755 "$work/lingerbin/ssh"
+t0=$SECONDS
+out="$(L env PATH="$work/lingerbin:/usr/bin:/bin" timeout 30 sh "$repo/src/client/pecks.sh" list 2>&1)"; rc=$?
+took=$((SECONDS - t0))
+check "11: a child that keeps ssh's stderr open does not hang the script" \
+  eval '[[ $rc -eq 0 && $took -lt 20 ]] && has "said before leaving" && has "[]"'
+kill "$(cat "$work/linger.pid")" 2>/dev/null
+"$work/bin/ssh" -O exit pecks-test >/dev/null 2>&1
+t0=$SECONDS
+out="$(L timeout 30 sh "$repo/src/client/pecks.sh" list 2>&1)"; rc=$?
+took=$((SECONDS - t0))
+check "11: a real ssh that leaves a master behind returns at once" eval '[[ $rc -eq 0 && $took -lt 20 ]]'
+check "11: ...and the master was left (control)" "$work/bin/ssh" -O check pecks-test
 
 # ---------------------------------------------------------------- rm
 out="$(C rm 2>&1)"; rc=$?
