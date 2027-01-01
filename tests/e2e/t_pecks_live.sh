@@ -920,9 +920,10 @@ unset PELICAN_TEST_CRASH_AT
 check "idle (mid-freeze): peck open wakes the peck" wake_peck
 driver_start idleE 24 80 "$(plan_next "pecks-idle-midfreeze-$$")"
 daemon_dead() { [[ ! -e /proc/$daemon_pid ]] || grep -q '^State:.Z' "/proc/$daemon_pid/status" 2>/dev/null; }
-check "idle (mid-freeze): the daemon dies at the freeze" poll 90 daemon_dead || { driver_diag idleE; kill -TERM "$daemon_pid"; }
+died=yes
+check "idle (mid-freeze): the daemon dies at the freeze" poll 90 daemon_dead || { driver_diag idleE; died=no; kill -KILL "$daemon_pid"; }
 wait "$daemon_pid" 2>/dev/null; rc=$?
-check "idle (mid-freeze): it was killed" test "$rc" = 137
+check "idle (mid-freeze): it was killed" test "$died $rc" = "yes 137"
 check "idle (mid-freeze): the daemon is up again" start_daemon || diag "$(tail -20 "$logf" | redact)"
 sleep 4
 check "idle (mid-freeze): an idle Claude does not come back by itself" no_claude || diag "$(grep -a 'peck live' "$logf" | tail -5 | redact)"
