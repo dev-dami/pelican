@@ -8,11 +8,11 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     var f = Fx.init();
     defer f.deinit();
     const cfg = try f.ok("[agents]\nclaude = \"/opt/claude\"\nturn_timeout = \"90s\"\n[agents.creds]\nclaude_api_key_file = \"/etc/pelican/claude.key\"\n");
-    // d5-migrate r2: the deprecated spellings load, with a warning that
+    // d5-migrate r2: the deprecated spelling loads, with a warning that
     // names the new key (the file itself is never rewritten by the daemon).
-    try t.expectEqual(@as(usize, 2), f.d.warnings.len);
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "agents.claude is deprecated, use [agents.claude] command") != null);
-    try t.expect(std.mem.indexOf(u8, f.d.warnings[1], "agents.turn_timeout is deprecated, use limits.turn_timeout") != null);
+    // `agents.claude` is what `config set` and `setup` write: no warning.
+    try t.expectEqual(@as(usize, 1), f.d.warnings.len);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "agents.turn_timeout is deprecated, use limits.turn_timeout") != null);
     try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
     try t.expectEqual(@as(u64, 90_000), cfg.agents.turn_timeout_ms);
     try t.expectEqualStrings("/etc/pelican/claude.key", cfg.agents.@"creds.claude_api_key_file");

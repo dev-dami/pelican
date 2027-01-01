@@ -976,17 +976,10 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
             },
         };
         if (!found) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
-        // d5-migrate r2: the deprecated spellings keep working; the daemon
+        // d5-migrate r2: the deprecated spelling keeps working; the daemon
         // never rewrites the file.
-        const new_key: ?[]const u8 = if (std.mem.eql(u8, e.path, "agents.turn_timeout"))
-            "limits.turn_timeout"
-        else if (std.mem.eql(u8, e.path, "agents.claude") and e.value == .string and e.value.string.len > 0)
-            "[agents.claude] command"
-        else if (std.mem.eql(u8, e.path, "agents.codex") and e.value == .string and e.value.string.len > 0)
-            "[agents.codex] command"
-        else
-            null;
-        if (new_key) |nk| try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: {s} is deprecated, use {s} (still works)", .{ e.line, e.col, e.path, nk }));
+        if (std.mem.eql(u8, e.path, "agents.turn_timeout"))
+            try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: {s} is deprecated, use limits.turn_timeout (still works)", .{ e.line, e.col, e.path }));
     }
     diag.warnings = warnings.items;
 

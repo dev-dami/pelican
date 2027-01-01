@@ -520,9 +520,6 @@ pub const Modules = struct {
         park_mod.restore(m);
         // p6-fix: port forwards come back with the daemon.
         net_mod.restoreForwards(m, pa);
-        // 4. images: the default image must exist for the full rung.
-        if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
-            try m.degrade(no_image_note ++ "; run `pelican image create agent` (agent instances) or `pelican image create minimal` (programs) before spawning");
         // 5. governor (stateful: OOM counters, cooldowns, queue aging).
         m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), governor.policy.fair_share);
         // Root: light drops to the sandbox user and full maps the
@@ -3228,7 +3225,7 @@ pub const Modules = struct {
         return interactive.isLive(me(p), instance_name);
     }
 
-    fn peckAllowVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, domain: []const u8) be.Outcome(void) {
+    fn peckAllowVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, domain: []const u8) be.Outcome([]const []const u8) {
         return net_mod.allowPeck(me(p), a, instance_name, domain);
     }
 
@@ -4166,7 +4163,7 @@ pub const Modules = struct {
             .total = total,
             .data_dir = self.paths.data_dir,
             .config_path = configFile(a, self.paths),
-            .degraded = self.currentDegraded(a),
+            .degraded = self.degraded.items,
             .storage_used = self.stor.hostUsed(),
             .storage_limit = self.cfg.host.storage,
             .gc = .{
@@ -4186,21 +4183,6 @@ pub const Modules = struct {
         st.queued = queued.items;
         st.turns = admission.status(self);
         return .{ .ok = st };
-    }
-
-    /// Startup notes that still hold: "no image built" goes once an image
-    /// exists.
-    fn currentDegraded(self: *Modules, a: std.mem.Allocator) []const []const u8 {
-        var out: std.ArrayList([]const u8) = .empty;
-        var have_image: ?bool = null;
-        for (self.degraded.items) |d| {
-            if (std.mem.startsWith(u8, d, no_image_note)) {
-                if (have_image == null) have_image = images.defaultImage(a, self.io, self.paths.data_dir) != null or images.defaultAgentImage(a, self.io, self.paths.data_dir) != null;
-                if (have_image.?) continue;
-            }
-            out.append(a, d) catch return self.degraded.items;
-        }
-        return out.items;
     }
 
     fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
@@ -5504,7 +5486,6 @@ pub fn configFile(a: std.mem.Allocator, paths: Paths) []const u8 {
     return std.fs.path.join(a, &.{ paths.config_dir, config.file_name }) catch paths.config_dir;
 }
 
-const no_image_note = "images: no image built";
 /// exec on an agent instance (jf2-author): it runs no process between
 /// turns, so there is nothing to enter. Says how to get files in.
 /// Where the anchor binary is bound in a full-rung rootfs, and its argv[1].
