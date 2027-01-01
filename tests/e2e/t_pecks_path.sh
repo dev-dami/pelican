@@ -716,7 +716,6 @@ work_of_claude() {
 }
 
 # ---------------------------------------------------------------- guards
-exists() { timeout 60 "$PELICAN" exec "$1" -- true >/dev/null 2>&1; }
 refused() { # label, verb, id: exit 1 and a plain message
   local rc
   timeout 60 "$PELICAN" peck "$2" "$3" </dev/null >/dev/null 2>"$work/ref.err"; rc=$?
@@ -728,9 +727,9 @@ guards() {
   # An instance that only has the name is not a peck.
   "$PELICAN" spawn peck-legacy --image host >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
   for v in open get rm; do refused "an unrelated peck-legacy" "$v" legacy; done
-  exists peck-legacy && ok "the unrelated instance is still there" || notok "the unrelated instance was destroyed"
   [[ "$("$PELICAN" peck list --json)" != *legacy* ]] && ok "peck list --json leaves it out" || notok "peck list --json shows it"
-  "$PELICAN" destroy peck-legacy >/dev/null 2>&1
+  # Destroying it ourselves succeeds only if none of the above did.
+  "$PELICAN" destroy peck-legacy >"$work/spawn.out" 2>&1 && ok "the unrelated instance was still there" || { notok "the unrelated instance was destroyed"; diag "$(cat "$work/spawn.out")"; }
 
   # Every peck has no network, whatever the server's default is.
   new_repo "$work/net"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
@@ -742,7 +741,7 @@ guards() {
     # shellcheck disable=SC2086
     out="$("$PELICAN" config set $set 2>&1 && "$PELICAN" config reload 2>&1)" || diag "$out"
     refused "$set, new peck" open netcheck
-    ! exists peck-netcheck && ok "$set: no peck was left behind" || { notok "$set: a peck was made"; "$PELICAN" destroy peck-netcheck >/dev/null 2>&1; }
+    [[ "$("$PELICAN" peck list --json)" != *netcheck* ]] && ok "$set: no peck was left behind" || { notok "$set: a peck was made"; "$PELICAN" destroy peck-netcheck >/dev/null 2>&1; }
     refused "$set, existing peck" open "$id"
     refused "$set, existing peck" get "$id"
   done
