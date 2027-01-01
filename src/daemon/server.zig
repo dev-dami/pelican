@@ -818,6 +818,28 @@ pub const Server = struct {
         return false;
     }
 
+    /// `peck.preview`. The URL holds a login token: it goes only into the
+    /// answer to the peck's owner.
+    fn peckPreview(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, p: ?std.json.Value) error{OutOfMemory}!void {
+        const f = self.backend.vt.peck_preview orelse return self.sendError(c, id, protocol.code.unsupported, "this daemon does not support peck.preview");
+        const name = protocol.getStr(p, "instance") orelse return self.sendError(c, id, protocol.code.bad_params, "params.instance is required");
+        if (!self.requireOwner(c, id, name)) return;
+        var port: ?u16 = null;
+        // `checkParams` has refused anything but an unsigned integer.
+        if (protocol.getField(p, "port")) |v| if (v != .null) {
+            if (v != .integer or v.integer < 1 or v.integer > std.math.maxInt(u16)) return self.sendError(c, id, protocol.code.bad_params, "params.port must be 1 to 65535");
+            port = @intCast(v.integer);
+        };
+        switch (f(self.backend.ptr, a, name, port)) {
+            .fail => |e| self.sendFail(c, id, e),
+            .ok => |url| {
+                var o = Obj.init(a);
+                try o.str(a, "url", url);
+                self.sendResult(c, id, o.value());
+            },
+        }
+    }
+
     fn freeConn(self: *Server, c: *Conn) void {
         self.loop.remove(c.fd);
         _ = linux.close(c.fd);
@@ -2085,6 +2107,7 @@ pub const Server = struct {
                     },
                 }
             },
+            .peck_preview => try self.peckPreview(c, a, req.id, p),
             .proc_list => {
                 const f = self.backend.vt.proc_list orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.list (feature proc)");
                 const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");

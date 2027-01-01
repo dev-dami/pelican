@@ -205,6 +205,7 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     // 3-8. config (trusted chain) -> store (lock + replay) -> cgroup tree
     // (probe, setup, moveSelfToRuntime) -> images -> governor.
     var settings = opts.settings;
+    if (ctx.env.get("PELICAN_PREVIEW_DOMAIN")) |d| settings.preview_domain = d;
     if (paths.cgroup_root == null and mode == .root and nonEmpty(ctx.env.get("INVOCATION_ID")) != null and settings.cgroup_mode == null)
         settings.cgroup_mode = .delegated; // systemd unit with Delegate=yes
     const mods = try modules.Modules.init(ctx.gpa, ctx.io, paths, mode, ctx.err, settings);
@@ -520,6 +521,7 @@ test {
     _ = @import("reload.zig");
     _ = @import("session.zig");
     _ = @import("proc.zig");
+    _ = @import("preview.zig");
     _ = @import("gc.zig");
 }
 

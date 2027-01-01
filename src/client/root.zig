@@ -889,7 +889,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             return null;
         },
         // Protocol-only steps of an upload (driven by `pelican upload`).
-        .upload_data, .upload_raw, .upload_commit, .upload_abort, .peck_allow => return error.NotImplemented,
+        .upload_data, .upload_raw, .upload_commit, .upload_abort, .peck_allow, .peck_preview => return error.NotImplemented,
     }
     return o.value();
 }

@@ -630,6 +630,8 @@ pub const Backend = struct {
         proc_agent_live: ?*const fn (ptr: *anyopaque, instance: []const u8) bool = null,
         /// `peck.allow`: let `instance` reach one more domain.
         peck_allow: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, domain: []const u8) Outcome([]const []const u8) = null,
+        /// `peck.preview`: a login URL for the dev server `instance` runs.
+        peck_preview: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, port: ?u16) Outcome([]const u8) = null,
         /// c4-gc: sweep agent session transcripts now (feature `gc`).
         gc: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: GcRequest) Outcome(GcResult) = null,
         /// dx-limits: the live `[limits]` and the effective default turn
