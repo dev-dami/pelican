@@ -877,6 +877,8 @@ pub const ReadOut = struct {
     signal: ?i32 = null,
     /// The record read (Entry.serial).
     serial: u64 = 0,
+    /// Why it ended, when the OOM killer is known to have ended it.
+    message: ?[]const u8 = null,
 };
 
 /// Output of `proc` from absolute offset `since` (at most `max` bytes).
@@ -884,7 +886,11 @@ pub const ReadOut = struct {
 /// record under the same name (instance destroyed and re-created, process
 /// re-created) answers not_found, so its output never reaches the attach.
 pub fn read(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize, serial: u64) be.Outcome(ReadOut) {
-    const e = find(m, instance, proc) orelse return notFound(ReadOut, a, instance, proc);
+    const e = find(m, instance, proc) orelse {
+        // Removed with its namespace: if the OOM killer just did that, say so.
+        if (m.oomNotice(a, instance, loop_mod.wallMs() - 10_000)) |why| return be.fail(ReadOut, protocol.code.limit_reached, why);
+        return notFound(ReadOut, a, instance, proc);
+    };
     if (serial != 0 and e.serial != serial) return notFound(ReadOut, a, instance, proc);
     pumpEntry(m, e);
     const from = @max(since, e.ring.first());
@@ -892,7 +898,9 @@ pub fn read(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []con
     const n = e.ring.copyOut(from, buf);
     const next = from + n;
     const drained = e.out_fd < 0 and e.err_fd < 0 and e.log_fd < 0;
-    return .{ .ok = .{ .data = buf[0..n], .next = next, .from = from, .done = e.exited and e.restart_at == 0 and drained and next >= e.ring.total, .exit_code = e.exit_code, .signal = e.signal, .serial = e.serial } };
+    const done = e.exited and e.restart_at == 0 and drained and next >= e.ring.total;
+    const why = if (done and e.signal != null) m.oomNotice(a, instance, e.started_ms) else null;
+    return .{ .ok = .{ .data = buf[0..n], .next = next, .from = from, .done = done, .exit_code = e.exit_code, .signal = e.signal, .serial = e.serial, .message = why } };
 }
 
 /// Attach bookkeeping (list column `attached`), for record `serial` only.

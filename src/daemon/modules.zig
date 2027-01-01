@@ -2671,7 +2671,7 @@ pub const Modules = struct {
     fn procReadVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, since: u64, max: usize, serial: u64) be.Outcome(be.ProcChunk) {
         return switch (proc_mod.read(me(p), a, instance_name, proc_name, since, max, serial)) {
             .fail => |f| .{ .fail = f },
-            .ok => |r| .{ .ok = .{ .data = r.data, .next = r.next, .from = r.from, .done = r.done, .exit_code = r.exit_code, .signal = r.signal, .serial = r.serial } },
+            .ok => |r| .{ .ok = .{ .data = r.data, .next = r.next, .from = r.from, .done = r.done, .exit_code = r.exit_code, .signal = r.signal, .serial = r.serial, .message = r.message } },
         };
     }
 
@@ -3169,6 +3169,18 @@ pub const Modules = struct {
         const s = cgroup.stats(g.*) catch return null;
         const ci = self.cg_info.getPtr(name) orelse return null;
         return if (s.events_oom_kill > ci.oom_reported) s.events_oom_kill else null;
+    }
+
+    /// The message for a process of `name` that started at `since_ms`, when
+    /// the OOM killer is known to have ended it (the group's count, or the
+    /// report already made); never guessed from its signal.
+    pub fn oomNotice(self: *Modules, a: std.mem.Allocator, name: []const u8, since_ms: i64) ?[]const u8 {
+        if (self.oomPeek(name) != null) {
+            const meta = self.st.get(name) catch return null;
+            return oomMessage(a, .{ .signal = 9, .memory_max = meta.memory_max });
+        }
+        const last = self.last_oom.get(name) orelse return null;
+        return if (last.at_ms >= since_ms) oomMessage(a, last) else null;
     }
 
     /// `<id>.failed` for the owner: `code` (exit code or signal, null =

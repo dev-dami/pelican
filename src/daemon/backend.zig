@@ -205,6 +205,8 @@ pub const ProcChunk = struct {
     done: bool = false,
     exit_code: ?i32 = null,
     signal: ?i32 = null,
+    /// Why it ended, when the daemon knows (an OOM kill).
+    message: ?[]const u8 = null,
     /// Identity of the process record read (bind an attach to it).
     serial: u64 = 0,
 };

@@ -758,6 +758,7 @@ pub const Server = struct {
                             o.int(a, "exit_code", 128 + x) catch {};
                         }
                         o.int(a, "offset", ch.next) catch {};
+                        if (ch.message) |why| o.str(a, "message", why) catch {};
                         self.sendResult(c, at.req_id, o.value());
                         self.freeAttach(self.attaches.swapRemove(i));
                         continue;
