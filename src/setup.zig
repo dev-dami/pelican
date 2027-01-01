@@ -22,6 +22,7 @@ const probe = @import("platform/probe.zig");
 const fsx = @import("daemon/fsx.zig");
 const server = @import("daemon/server.zig");
 const agents = @import("platform/agents.zig");
+const preview = @import("daemon/preview.zig");
 
 pub const usage_text = "usage: pelican setup [--key-file PATH]";
 
@@ -86,6 +87,13 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         return exit.ok;
     }
 
+    // The daemon turns previews off for a domain it cannot use, so say it now.
+    const domain = ctx.env.get("PELICAN_PREVIEW_DOMAIN") orelse "";
+    if (domain.len > 0 and !preview.validDomain(ctx.gpa, domain)) {
+        try ctx.err.print("pelican setup: PELICAN_PREVIEW_DOMAIN is not a domain name (give your base domain, such as example.com, without preview.); no key taken\n", .{});
+        return exit.failure;
+    }
+
     // 1. The host first: a key is worthless where the sandbox cannot run.
     if (!try checkHost(ctx, arena)) return exit.failure;
 
@@ -135,7 +143,69 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         .missing => try ctx.err.print("pelican setup: Claude Code is not installed. Run `{s}`, then `pelican setup` again\n", .{install_claude}),
     }
     try ctx.err.print("pelican setup: next: `pelican config reload` if the daemon is running, else `systemctl enable --now pelican`\n", .{});
+    try writePreviewHelp(ctx.err, domain);
     return exit.ok;
+}
+
+// ---------------------------------------------------------------- preview
+
+/// What to paste so that `pelican preview` gives an https link. Setup changes
+/// no service, DNS, certificate or web server itself. An empty `domain` prints
+/// `example.com` for the reader to replace.
+pub fn writePreviewHelp(w: *std.Io.Writer, domain: []const u8) !void {
+    const name = if (domain.len > 0) domain else "example.com";
+    try w.writeAll("\npelican setup: optional: https links for `pelican preview`, which also open on a phone\n");
+    if (domain.len == 0) try w.writeAll("Replace example.com below with your own domain.\n");
+    try w.print(
+        \\
+        \\1. Give the Pelican daemon this variable when it starts, then restart it
+        \\   (for systemd: `systemctl edit pelican`, then `systemctl restart pelican`):
+        \\     [Service]
+        \\     Environment=PELICAN_PREVIEW_DOMAIN={[name]s}
+        \\2. Point the wildcard DNS record *.preview.{[name]s} at this server.
+        \\3. Use a wildcard certificate for *.preview.{[name]s} that you already have
+        \\   (put its paths below).
+        \\4. Add one of the two web server blocks below.
+        \\5. Run `pelican preview`. Run it again for a link for another device.
+        \\
+        \\Caddy (Caddyfile):
+        \\
+        \\*.preview.{[name]s} {{
+        \\    tls /path/to/fullchain.pem /path/to/privkey.pem
+        \\    reverse_proxy 127.0.0.1:{[port]d} {{
+        \\        flush_interval -1
+        \\    }}
+        \\}}
+        \\
+        \\Caddy can also get the certificate itself, with a DNS challenge:
+        \\https://caddyserver.com/docs/automatic-https#wildcard-certificates
+        \\
+        \\nginx (inside the http block; a file in conf.d/ already is):
+        \\
+        \\map $http_upgrade $pelican_connection {{
+        \\    default upgrade;
+        \\    ''      close;
+        \\}}
+        \\server {{
+        \\    listen 443 ssl;
+        \\    server_name *.preview.{[name]s};
+        \\    ssl_certificate     /path/to/fullchain.pem;
+        \\    ssl_certificate_key /path/to/privkey.pem;
+        \\    access_log off;
+        \\    client_max_body_size 16m;
+        \\    location / {{
+        \\        proxy_pass http://127.0.0.1:{[port]d};
+        \\        proxy_http_version 1.1;
+        \\        proxy_set_header Host $http_host;
+        \\        proxy_set_header Upgrade $http_upgrade;
+        \\        proxy_set_header Connection $pelican_connection;
+        \\        proxy_buffering off;
+        \\        proxy_cache off;
+        \\        proxy_read_timeout 1h;
+        \\    }}
+        \\}}
+        \\
+    , .{ .name = name, .port = preview.domain_port });
 }
 
 // ---------------------------------------------------------------- host
@@ -911,4 +981,23 @@ test "peck setup: installKey writes 0600 and refuses an unsafe existing target" 
     try testing.expectEqual(before.size, after.size);
     const link = statName(linux.AT.FDCWD, key_plain).?;
     try testing.expect(linux.S.ISLNK(link.mode));
+}
+
+test "peck setup: the preview snippets use the given domain, or mark example.com for replacement" {
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writePreviewHelp(&w, "dev.test");
+    for ([_][]const u8{
+        "Environment=PELICAN_PREVIEW_DOMAIN=dev.test\n",
+        "*.preview.dev.test {\n    tls /path/to/fullchain.pem /path/to/privkey.pem\n    reverse_proxy 127.0.0.1:18787 {\n        flush_interval -1\n",
+        "map $http_upgrade $pelican_connection {",
+        "server_name *.preview.dev.test;",
+        "proxy_set_header Host $http_host;",
+    }) |want| try testing.expect(std.mem.indexOf(u8, w.buffered(), want) != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "example.com") == null);
+
+    w.end = 0;
+    try writePreviewHelp(&w, "");
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Replace example.com") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "server_name *.preview.example.com;") != null);
 }
