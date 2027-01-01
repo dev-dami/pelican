@@ -955,7 +955,9 @@ caught_up() { # urls.log offset, requests.jsonl offset, tokens and requests save
   read -r tokens calls <<<"$(mock_usage "$1" "$2")"
   read -r now_day now_tokens <<<"$(day_usage)"
   now_requests="$(sess_requests)"
-  [[ $now_tokens -eq $(($3 + tokens)) && $now_requests -eq $(($4 + calls)) ]]
+  # Nothing new came in between, so offsets and figures belong together.
+  [[ $(urloff) == "$now_uoff" && $(reqoff) == "$now_moff" ]] &&
+    [[ $now_tokens -eq $(($3 + tokens)) && $now_requests -eq $(($4 + calls)) ]]
 }
 logged() { tail -n "+$((mark + 1))" "$logf" | grep -aq "$1"; }
 # One pass. False when the UTC day changed before the last daily figure was

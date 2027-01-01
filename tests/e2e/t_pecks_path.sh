@@ -1342,24 +1342,31 @@ forgetting() {
   done
 
   # e. The same copy, but the `rm` is answered and forgets its note before it
-  # lands in the peck made after it.
-  new_repo "$work/forget-landed"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
-  claude_idle; id="$(id_of .)"
-  rm -f "$standin/held" "$standin/go"; : >"$standin/hold-put"
-  C run >/dev/null 2>"$work/early.err" </dev/null & pa=$!
-  for _ in $(seq 600); do [[ -f $standin/held ]] && break; sleep 0.05; done
-  C rm >/dev/null 2>"$work/rm.err" </dev/null; rc=$?
-  [[ $rc -eq 0 && ! -e $(rec pending) ]] && ok "rm forgets a copy that is held before it is sent" || { notok "rm beside a held copy (got $rc)"; diag "$(cat "$work/rm.err")"; }
-  "$PELICAN" peck open "$id" >/dev/null 2>"$work/open.err" </dev/null || diag "$(cat "$work/open.err")"
-  : >"$standin/go"; wait "$pa"; pc=$?
-  [[ $pc -eq 0 ]] && ok "the held copy fills the peck made after the rm" || { notok "the held copy (got $pc)"; diag "$(cat "$work/early.err")"; }
-  settled "after a copy outlived an rm"
-  P 'echo late work >/workspace/n.txt'
-  out="$(C apply 2>&1)"; rc=$?
-  [[ $rc -eq 0 && "$("$git_bin" show "refs/heads/pelican/$id:n.txt" 2>&1)" == "late work" ]] \
-    && ok "apply brings back the work on it" || { notok "apply after a copy outlived an rm (got $rc)"; diag "$out"; }
-  C rm >/dev/null 2>&1
-  cd "$work" || exit 1
+  # lands in the peck made after it. Then once more with the connection lost as
+  # it lands: a later run finds it.
+  local how want
+  for how in answered lost; do
+    want=0; [[ $how == lost ]] && want=1
+    new_repo "$work/forget-landed-$how"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+    claude_idle; id="$(id_of .)"
+    rm -f "$standin/held" "$standin/go"; : >"$standin/hold-put"
+    C run >/dev/null 2>"$work/early.err" </dev/null & pa=$!
+    for _ in $(seq 600); do [[ -f $standin/held ]] && break; sleep 0.05; done
+    C rm >/dev/null 2>"$work/rm.err" </dev/null; rc=$?
+    [[ $rc -eq 0 && ! -e $(rec pending) ]] && ok "rm forgets a copy that is held before it is sent" || { notok "rm beside a held copy (got $rc)"; diag "$(cat "$work/rm.err")"; }
+    [[ $how == lost ]] && : >"$standin/lose-all"
+    "$PELICAN" peck open "$id" >/dev/null 2>"$work/open.err" </dev/null || diag "$(cat "$work/open.err")"
+    : >"$standin/go"; wait "$pa"; pc=$?
+    [[ $pc -eq $want ]] && ok "the held copy fills the peck made after the rm ($how)" || { notok "the held copy, $how (got $pc)"; diag "$(cat "$work/early.err")"; }
+    [[ $how == lost ]] && run_ok "a run once the connection is back"
+    settled "after a copy outlived an rm ($how)"
+    P 'echo late work >/workspace/n.txt'
+    out="$(C apply 2>&1)"; rc=$?
+    [[ $rc -eq 0 && "$("$git_bin" show "refs/heads/pelican/$id:n.txt" 2>&1)" == "late work" ]] \
+      && ok "apply brings back the work on it ($how)" || { notok "apply after a copy outlived an rm, $how (got $rc)"; diag "$out"; }
+    C rm >/dev/null 2>&1
+    cd "$work" || exit 1
+  done
 
   # f. A plain rm forgets everything, settled or not.
   new_repo "$work/forget-c"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
