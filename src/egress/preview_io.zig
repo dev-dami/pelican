@@ -51,8 +51,9 @@ pub const Decide = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, byt
 
 pub const Limits = struct {
     /// Connections whose request is still being read or answered here. A
-    /// newcomer to a full table closes the oldest that has not sent all of
-    /// its request, which need take no credentials to hold.
+    /// newcomer to a full table closes the one answered longest ago, and with
+    /// none answered the oldest that has not sent all of its request, which
+    /// need take no credentials to hold.
     heads: u16 = max_heads,
     /// Of those, how many may have sent a head and still owe a login body.
     bodies: u16 = 16,
@@ -77,8 +78,9 @@ pub const Limits = struct {
 const max_heads = 256;
 const max_streams = 64;
 const max_queued = 256;
-/// A page's burst of connections waits in the kernel, not in refusals.
-const backlog = 512;
+/// A burst waits in the kernel: a full Unix socket refuses at once. The
+/// kernel cuts this to `net.core.somaxconn`.
+const backlog = 4096;
 
 const head_max = gateway.max_head;
 /// A buffered request: the head limit plus room for the login body.
@@ -87,7 +89,10 @@ const id_max = 32;
 /// `Set-Cookie` fields passed on from one response.
 const max_cookies = 32;
 const reply_max = 64 * 1024;
-const accepts_per_pump = 32;
+const accepts_per_batch = 32;
+/// Batches in one pump: a flood is taken off the backlog, and the daemon
+/// thread, which serves everything else too, still gets back.
+const batches_per_pump = 16;
 const reply_ms = 5000;
 const linger_ms = 1000;
 const stack_size = 256 * 1024;
@@ -760,14 +765,22 @@ pub const Service = struct {
             if (s.gone(c)) s.close(c) else s.decideOn(c, ctx, allocator, decide, false);
             if (c.fd < 0 or c.state != .queued) moved = true;
         }
-        if (s.accept()) moved = true;
         var waiting = false;
-        for (s.conns) |*c| {
-            if (c.fd < 0) continue;
-            const before = .{ c.state, c.len };
-            s.step(c, ctx, allocator, decide);
-            if (c.fd < 0 or c.state != before[0] or c.len != before[1]) moved = true;
-            if (c.fd >= 0) waiting = true;
+        // Each batch is read before the next is accepted, so that a newcomer
+        // to a full table finds answered connections to replace.
+        for (0..batches_per_pump) |_| {
+            const taken = s.accept();
+            if (taken > 0) moved = true;
+            waiting = false;
+            for (s.conns) |*c| {
+                if (c.fd < 0) continue;
+                const before = .{ c.state, c.len };
+                s.step(c, ctx, allocator, decide);
+                if (c.fd < 0 or c.state != before[0] or c.len != before[1]) moved = true;
+                if (c.fd >= 0) waiting = true;
+            }
+            // A short batch emptied the backlog.
+            if (taken < accepts_per_batch) break;
         }
         const longest: i64 = if (waiting) waiting_delay else if (streams) stream_delay else idle_delay;
         s.delay = if (moved) active_delay else @min(s.delay * 2, longest);
@@ -788,17 +801,18 @@ pub const Service = struct {
         c.* = .{};
     }
 
-    fn accept(s: *Service) bool {
-        var any = false;
-        for (0..accepts_per_pump) |_| {
+    /// Take one batch off the backlog; returns how many there were.
+    fn accept(s: *Service) usize {
+        var taken: usize = 0;
+        for (0..accepts_per_batch) |_| {
             const rc = linux.accept4(s.listen_fd, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
             // EAGAIN, or out of fds: the next pump tries again.
             if (!ok(rc)) break;
             const fd: fd_t = @intCast(rc);
-            any = true;
+            taken += 1;
             var held: usize = 0;
             var free: ?*Conn = null;
-            // The oldest still sending its request, and one already answered.
+            // The oldest still sending its request, and the oldest answered.
             var unsent: ?*Conn = null;
             var answered: ?*Conn = null;
             for (s.conns) |*c| {
@@ -808,12 +822,13 @@ pub const Service = struct {
                 }
                 if (c.state == .queued) continue;
                 held += 1;
-                if (c.state == .drain) answered = c;
+                if (c.state == .drain and (answered == null or c.deadline < answered.?.deadline)) answered = c;
                 if (c.state == .head and (unsent == null or c.deadline < unsent.?.deadline)) unsent = c;
             }
             var conn = if (held < s.limits.heads) free else null;
-            // Full: one that has not passed the gate makes room.
-            if (conn == null) if (unsent orelse answered) |old| {
+            // Full: one that has not passed the gate makes room, an answered
+            // one first, for an unread one may be a signed-in request.
+            if (conn == null) if (answered orelse unsent) |old| {
                 s.close(old);
                 conn = old;
             };
@@ -828,7 +843,7 @@ pub const Service = struct {
             _ = recvSome(fd, &waste);
             proxy.closeFd(fd);
         }
-        return any;
+        return taken;
     }
 
     fn step(s: *Service, c: *Conn, ctx: *anyopaque, allocator: std.mem.Allocator, decide: Decide) void {
@@ -1697,6 +1712,54 @@ test "preview io: a full table closes the oldest unanswered connection, not the 
     }
     try testing.expect(!readable(waiting, 0) and !readable(running, 0));
     try testing.expectEqual(@as(usize, 1), r.svc.live());
+}
+
+test "preview io: a full table gives up an answered connection before an unread one" {
+    var r = try Rig.init();
+    defer r.deinit();
+    r.svc.limits.heads = 2;
+    var out: [4096]u8 = undefined;
+    // Two answered whose clients stay, so both linger.
+    var old: [2]fd_t = @splat(-1);
+    defer for (old) |fd| proxy.closeFd(fd);
+    for (&old) |*fd| {
+        fd.* = try r.client("GET /no HTTP/1.1\r\n\r\n");
+        try has(try r.read(fd.*, &out, null), "HTTP/1.1 403 ");
+    }
+    // The later slot has the earlier deadline.
+    const later = after(60_000);
+    r.svc.conns[0].deadline = later;
+    r.svc.conns[1].deadline = after(30_000);
+    // Two newcomers at once, neither read when the second is accepted.
+    var new: [2]fd_t = @splat(-1);
+    defer for (new) |fd| proxy.closeFd(fd);
+    new[0] = try r.client("GET /no HTTP/1.1\r\n\r\n");
+    r.pump();
+    try testing.expectEqual(later, r.svc.conns[0].deadline);
+    new[1] = try r.client("GET /no HTTP/1.1\r\n\r\n");
+    const third = try r.client("GET /no HTTP/1.1\r\n\r\n");
+    defer proxy.closeFd(third);
+    for ([_]fd_t{ new[0], new[1], third }) |fd| try has(try r.read(fd, &out, null), "HTTP/1.1 403 ");
+}
+
+test "preview io: one pump takes a whole backlog, up to sixteen batches" {
+    var r = try Rig.init();
+    defer r.deinit();
+    _ = linux.listen(r.svc.listen_fd, 1024);
+    var open: [16 * 32 + 8]fd_t = @splat(-1);
+    defer for (open) |fd| proxy.closeFd(fd);
+    for (&open) |*fd| fd.* = try r.client("GET /no HTTP/1.1\r\n\r\n");
+    r.pump();
+    var out: [1024]u8 = undefined;
+    for (open[0 .. 16 * 32]) |fd| {
+        try testing.expect(readable(fd, 1000));
+        const n = linux.read(fd, &out, out.len);
+        try testing.expect(ok(n));
+        try has(out[0..n], "HTTP/1.1 403 ");
+    }
+    // The rest wait for the next one.
+    for (open[16 * 32 ..]) |fd| try testing.expect(!readable(fd, 0));
+    try has(try r.read(open[open.len - 1], &out, null), "HTTP/1.1 403 ");
 }
 
 test "preview io: connections waiting for a login body are capped, oldest first" {
