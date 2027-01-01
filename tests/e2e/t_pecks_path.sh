@@ -963,6 +963,118 @@ receipts() {
   cd "$work" || exit 1
 }
 
+# ---------------------------------------------------------------- overlapping runs
+# An `mv` that waits, once, just before it replaces the record whose name ends in
+# the armed suffix: the moment between a run's read of the records and its write.
+overlaps() {
+  mode=local
+  local lockers id rc p1 p2 sent_tree back_tree lockf d dead round bad owner
+  local holdbin="$work/holdbin" hold="$work/hold"
+  mkdir -p "$holdbin" "$hold"
+  cat >"$holdbin/mv" <<EOM
+#!/bin/sh
+for last; do :; done
+if [ -f "$hold/armed" ] && [ "\${last%.\$(cat "$hold/armed")}" != "\$last" ]; then
+  rm -f "$hold/armed"
+  : >"$hold/held"
+  i=0
+  while [ ! -f "$hold/go" ] && [ \$i -lt 200 ]; do sleep 0.1; i=\$((i+1)); done
+fi
+exec $(command -v mv) "\$@"
+EOM
+  chmod 755 "$holdbin/mv"
+  held_run() { # suffix: starts a `run` that stops there; sets p1
+    rm -f "$hold/held" "$hold/go"; echo "$1" >"$hold/armed"
+    env PATH="$holdbin:$PATH" PELICAN_BIN="$shim" sh "$work/client.sh" run >/dev/null 2>"$work/held.err" </dev/null & p1=$!
+    for _ in $(seq 600); do [[ -f $hold/held ]] && return 0; kill -0 "$p1" 2>/dev/null || break; sleep 0.05; done
+    diag "$(cat "$work/held.err")"; return 1
+  }
+  # Time for the other command to finish, if nothing makes it wait.
+  a_moment() { for _ in $(seq 30); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
+
+  # A reconnect settles an unanswered copy while `diff` brings work back.
+  new_repo "$work/twice"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  claude_idle; : >"$standin/lose-all"
+  C run >/dev/null 2>&1 </dev/null
+  id="$(id_of .)"
+  sent_tree="$(P 'git -C /workspace rev-parse "refs/peck/base^{tree}"' 2>&1)"
+  P 'echo made >/workspace/made.txt'
+  held_run trees && ok "a run is held while it settles a copy" || notok "a run is held while it settles a copy"
+  C diff >"$work/over.out" 2>"$work/over.err" </dev/null & p2=$!
+  a_moment "$p2"
+  : >"$hold/go"
+  wait "$p1"; wait "$p2"; rc=$?
+  [[ $rc -eq 0 ]] || diag "$(cat "$work/over.err")"
+  back_tree="$("$git_bin" rev-parse "refs/peck/$id^{tree}" 2>&1)"
+  same "the copy's tree and the tree brought back meanwhile are both kept" \
+    "$(printf '%s\n' "$sent_tree" "$back_tree" | sort)" "$(recorded trees | sort)"
+  C rm >/dev/null 2>&1
+
+  # The same reconnect, overtaken by `rm` and a new copy whose answer is lost.
+  new_repo "$work/stale"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  : >"$standin/lose-all"
+  C run >/dev/null 2>&1 </dev/null
+  id="$(id_of .)"
+  held_run base && ok "a run is held before it records a settled copy" || notok "a run is held before it records a settled copy"
+  C rm >/dev/null 2>&1 </dev/null & p2=$!
+  if a_moment "$p2"; then d=no; else d=yes; : >"$hold/go"; wait "$p1"; fi
+  wait "$p2"
+  printf 'two\n' >a.txt
+  : >"$standin/lose-all"
+  C run >/dev/null 2>&1 </dev/null
+  if [[ $d == no ]]; then : >"$hold/go"; wait "$p1"; fi
+  same "\`rm\` waits for a run that is writing the records" yes "$d"
+  C diff >"$work/over.out" 2>"$work/over.err" </dev/null; rc=$?
+  [[ $rc -eq 0 ]] && ok "the new peck's work still comes back after the old run ends" \
+    || { notok "diff of the new peck (got $rc)"; diag "$(cat "$work/over.err")"; }
+
+  # A lock left by a run that was killed.
+  lockf="$(state_of)/pecks/local-$id.lock"
+  dead="$(sh -c 'echo $$')"
+  echo "$dead" >"$lockf"
+  timeout 60 env PELICAN_BIN="$shim" sh "$work/client.sh" diff >/dev/null 2>"$work/over.err" </dev/null; rc=$?
+  [[ $rc -eq 0 && ! -e $lockf ]] && ok "a dead owner's lock is taken over and then removed" \
+    || { notok "a dead owner's lock (got $rc)"; diag "$(cat "$work/over.err")"; }
+  C rm >/dev/null 2>&1
+
+  # The lock itself, from the script's own functions (all but the last line).
+  d="$work/locks"; mkdir -p "$d"
+  sed '$d' "$work/client.sh" >"$d/lib.sh"
+  cat >"$d/locker.sh" <<'EOM'
+. "$1"
+state_dir=$2 lock_path=$2/p.lock
+lock
+echo "in $$" >>"$2/order"
+sleep "$3"
+echo "out $$" >>"$2/order"
+unlock
+EOM
+  bad=0
+  for round in 1 2 3 4 5; do
+    : >"$d/order"; echo "$dead" >"$d/p.lock"
+    lockers=()
+    for _ in 1 2 3 4 5 6; do sh "$d/locker.sh" "$d/lib.sh" "$d" 0.1 2>>"$d/err" & lockers+=($!); done
+    wait "${lockers[@]}"
+    [[ "$(awk '$1=="in"{if(h!="")b=1; h=$2} $1=="out"{if(h!=$2)b=1; h=""; n++} END{print b+0, n+0}' "$d/order")" == "0 6" ]] || bad=$((bad+1))
+    [[ -z "$(ls -A "$d" | grep -e '^p\.lock' -e '^\.new\.')" ]] || bad=$((bad+1))
+  done
+  [[ $bad -eq 0 ]] && ok "waiters on a dead owner's lock take it one at a time, and it goes away" \
+    || { notok "waiters on a dead lock ($bad bad rounds)"; diag "$(cat "$d/order" "$d/err")"; }
+  : >"$d/order"
+  sh "$d/locker.sh" "$d/lib.sh" "$d" 2 2>>"$d/err" & p1=$!
+  for _ in $(seq 100); do [[ -s $d/order ]] && break; sleep 0.05; done
+  kill -TERM "$p1"; wait "$p1"; rc=$?
+  [[ $rc -eq 143 && ! -e $d/p.lock ]] && ok "a run that is stopped takes its lock with it" || notok "the lock of a stopped run (got $rc)"
+  sleep 120 & owner=$!
+  echo "$owner" >"$d/p.lock"
+  timeout 100 sh "$d/locker.sh" "$d/lib.sh" "$d" 0 2>"$d/err"; rc=$?
+  [[ $rc -eq 1 && "$(cat "$d/err")" == *"still using this peck's records"* && "$(cat "$d/p.lock")" == "$owner" ]] \
+    && ok "a living owner's lock is waited for, then reported and left alone" \
+    || { notok "a living owner's lock (got $rc)"; diag "$(cat "$d/err")"; }
+  kill "$owner"; wait "$owner" 2>/dev/null
+  cd "$work" || exit 1
+}
+
 # ---------------------------------------------------------------- get
 # Everything Claude could see, to compare before and after a download.
 peck_view='cd /workspace && { cat .git/HEAD; sha256sum .git/index .git/config; GIT_OPTIONAL_LOCKS=0 git status --porcelain -uall; git for-each-ref; git stash list; git count-objects -v; ls -A .git | sort; find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 sha256sum; }'
@@ -1149,6 +1261,7 @@ else
   look
   first_look
   receipts
+  overlaps
   work_of_claude
   guards
   wakes

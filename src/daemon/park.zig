@@ -74,6 +74,8 @@ pub const Park = struct {
     freeze_fn: *const fn (cgroup.Group, u32) cgroup.Error!void = cgroup.freeze,
     fail_thaw: bool = false,
     fail_marker: bool = false,
+    /// Runs after a wake's memory plan, which may stop instances.
+    after_plan: ?*const fn (*Modules, []const u8) void = null,
 
     pub fn deinit(self: *Park, gpa: std.mem.Allocator) void {
         var it = self.recs.keyIterator();
@@ -363,6 +365,7 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, name: []const u8, why: []const u8
     const r_stage = prev.stage;
     m.park.recs.getPtr(name).?.stage = .live;
     const planned = m.replan(a);
+    if (m.park.after_plan) |hook| hook(m, name);
     const r = m.park.recs.getPtr(name) orelse return .not_parked;
     r.stage = r_stage;
     const g = m.groupFor(name) orelse {

@@ -239,14 +239,23 @@ pub fn persistUsage(m: *Modules, now_ms: i64) void {
     };
 }
 
+const gone_msg = "Claude was stopped while its peck was waking up (the server may have needed the memory); run `pelican run` again";
+
 /// Input, resize or attach on a live Claude: one frozen for being idle, or
 /// a parked (frozen) instance, is woken first, or the screen would hang.
 /// Null, or why it could not be.
 pub fn wake(m: *Modules, a: std.mem.Allocator, instance: []const u8) ?[]const u8 {
-    const e = liveEntry(m, instance) orelse return null;
+    var e = liveEntry(m, instance) orelse return null;
     // The instance first: while it is frozen its leaf cannot thaw.
-    if (m.groupFor(instance) != null) if (park_mod.ensureLaunchable(m, a, instance, "peck live")) |why| return why;
-    const l = e.live.?;
+    if (m.groupFor(instance) != null) {
+        // Waking plans memory again, and that plan may evict this instance,
+        // which frees `e`: only the serial is kept across the call.
+        const serial = e.serial;
+        if (park_mod.ensureLaunchable(m, a, instance, "peck live")) |why| return why;
+        e = proc_mod.find(m, instance, proc_name) orelse return gone_msg;
+        if (e.serial != serial) return gone_msg;
+    }
+    const l = e.live orelse return gone_msg;
     if (l.idle.stage != .awake) {
         // Waited for, unlike `rouse`: on failure the freeze stays ours, with
         // its marker and its clock.
@@ -1456,6 +1465,37 @@ test "pecks interactive: an attach that cannot wake Claude is refused and not co
     try testing.expectEqual(@as(usize, 1), w.srv.attaches.items.len);
     try testing.expectEqual(peck_idle.Stage.awake, l.idle.stage);
     try testing.expect(!turn_mod.hasMarker(m, name, idle_marker));
+}
+
+test "pecks interactive: an eviction inside the wake is a refusal, and the freed Claude is not touched" {
+    const Evict = struct {
+        fn gone(m: *Modules, instance: []const u8) void {
+            proc_mod.stopInstance(m, instance);
+        }
+        fn replaced(m: *Modules, instance: []const u8) void {
+            proc_mod.find(m, instance, proc_name).?.serial += 1;
+        }
+    };
+    for ([_]*const fn (*Modules, []const u8) void{ Evict.gone, Evict.replaced }) |hook| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const m = f.m;
+        const a = f.ar.allocator();
+        const name = Fixture.name;
+        const e = try f.addEntry(try f.newLive());
+        e.serial = 7;
+
+        const root = std.fs.path.dirname(m.paths.data_dir).?;
+        const g = try modules.fakeGroup(a, root, "cg-evict", 0);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cgroup.freeze" }), .data = "0\n" });
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cgroup.events" }), .data = "populated 1\nfrozen 0\n" });
+        try m.trackGroup(name, g);
+        try m.park.recs.put(m.gpa, try m.gpa.dupe(u8, name), .{ .stage = .parked });
+        m.park.after_plan = hook;
+
+        const why = wake(m, a, name) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(gone_msg, why);
+    }
 }
 
 test "pecks interactive: counts a failed save could not write carry over to the next gateway" {
