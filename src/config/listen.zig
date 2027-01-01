@@ -53,7 +53,6 @@ fn parsePort(s: []const u8) ?u16 {
     return if (p == 0) null else p;
 }
 
-
 test "metrics listen parse and loopback" {
     const a = parse("127.0.0.1:9464").?;
     try std.testing.expect(!a.v6 and a.loopback() and a.port == 9464);

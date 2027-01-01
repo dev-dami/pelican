@@ -107,7 +107,9 @@ pub const Park = struct {
 };
 
 pub fn settings(m: *Modules) governor.park.Settings {
-    return .{ .park_after_ms = m.cfg.governor.park_after_ms, };
+    return .{
+        .park_after_ms = m.cfg.governor.park_after_ms,
+    };
 }
 
 /// [governor] no_park: exact names, or a prefix ending in '*' (config
