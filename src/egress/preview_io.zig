@@ -75,6 +75,7 @@ const linger_ms = 1000;
 const stack_size = 256 * 1024;
 const buf_len = 16 * 1024;
 const active_delay = 10;
+const waiting_delay = 50;
 const stream_delay = 100;
 const idle_delay = 200;
 /// Forked namespace helpers at once, daemon-wide.
@@ -242,6 +243,8 @@ const Stream = struct {
             if (deadline == null and x.sent()) deadline = after(st.limits.response_ms);
             switch (x.read(buf[len..], deadline orelse after(st.limits.idle_ms))) {
                 .n => |n| len += n,
+                // The body moved: a fresh wait, or the response deadline.
+                .moved => {},
                 .timeout => return st.fail(slow_gateway),
                 .eof, .fail => return st.fail(bad_gateway),
             }
@@ -275,10 +278,8 @@ const Stream = struct {
                     if (take > 0 and !st.write(st.client, data[0..take])) return;
                     left -= take;
                     if (left == 0) break;
-                    switch (x.read(&buf, after(st.limits.idle_ms))) {
-                        .n => |n| data = buf[0..n],
-                        else => return,
-                    }
+                    data = x.body(&buf) orelse return;
+                    if (data.len == 0) return;
                 }
             },
             // Without the last chunk the client knows the body was cut.
@@ -290,10 +291,8 @@ const Stream = struct {
                     _ = dec.feed(data, &sink) catch return;
                     if (sink.failed) return;
                     if (dec.done()) break;
-                    switch (x.read(&buf, after(st.limits.idle_ms))) {
-                        .n => |n| data = buf[0..n],
-                        else => return,
-                    }
+                    data = x.body(&buf) orelse return;
+                    if (data.len == 0) return;
                 }
                 _ = st.write(st.client, "0\r\n\r\n");
             },
@@ -303,11 +302,8 @@ const Stream = struct {
                 while (true) {
                     sink.payload(data);
                     if (sink.failed) return;
-                    switch (x.read(&buf, after(st.limits.idle_ms))) {
-                        .n => |n| data = buf[0..n],
-                        .eof => break,
-                        else => return,
-                    }
+                    data = x.body(&buf) orelse return;
+                    if (data.len == 0) break;
                 }
                 _ = st.write(st.client, "0\r\n\r\n");
             },
@@ -377,7 +373,8 @@ const Exchange = struct {
         return x.pending.len == 0 and x.body_left == 0;
     }
 
-    fn read(x: *Exchange, dst: []u8, deadline: u64) union(enum) { n: usize, eof, timeout, fail } {
+    /// `moved`: request body made progress and nothing came back yet.
+    fn read(x: *Exchange, dst: []u8, deadline: u64) union(enum) { n: usize, moved, eof, timeout, fail } {
         while (true) {
             const now = proxy.monoNs();
             if (now >= deadline) return .timeout;
@@ -420,7 +417,19 @@ const Exchange = struct {
                     .fail => return .fail,
                 }
             }
+            if (pfd[0].revents & linux.POLL.OUT != 0 or (want_body and pfd[1].revents != 0)) return .moved;
         }
+    }
+
+    /// The next bytes of the response body; null when it ends any other
+    /// way than a clean EOF, which is an empty slice.
+    fn body(x: *Exchange, dst: []u8) ?[]const u8 {
+        while (true) switch (x.read(dst, after(x.st.limits.idle_ms))) {
+            .n => |n| return dst[0..n],
+            .moved => {},
+            .eof => return dst[0..0],
+            .timeout, .fail => return null,
+        };
     }
 };
 
@@ -569,13 +578,13 @@ fn forwarded(hs: []const gateway.Header, name: []const u8) bool {
 
 fn writeResponseHead(w: *std.Io.Writer, head: []const u8, rh: gateway.RespHead, hs: []const gateway.Header, head_only: bool) std.Io.Writer.Error!void {
     const reason = head[9..std.mem.indexOf(u8, head, "\r\n").?];
-    try w.print("HTTP/1.1 {s}\r\n", .{reason});
+    try w.print("HTTP/1.1 {s}{s}\r\n", .{ reason, if (reason.len == 3) " " else "" });
     for (hs) |h| if (forwarded(hs, h.name)) try w.print("{s}: {s}\r\n", .{ h.name, h.value });
     switch (rh.framing) {
         .length => |n| try w.print("Content-Length: {d}\r\n", .{n}),
         .chunked, .until_eof => try w.writeAll("Transfer-Encoding: chunked\r\n"),
         // HEAD and 304 state the length of the body they leave out.
-        .none => if (head_only or rh.status == 304) {
+        .none => if (rh.status != 204 and (head_only or rh.status == 304)) {
             if (headerValue(hs, "content-length")) |v| try w.print("Content-Length: {s}\r\n", .{v});
         },
     }
@@ -612,7 +621,7 @@ fn validId(id: []const u8) bool {
 pub const Service = struct {
     gpa: std.mem.Allocator,
     listen_fd: fd_t,
-    /// May be lowered before the first `pump`; never raised past the defaults' caps.
+    /// May be changed between pumps; `heads` and `streams` stay capped at 64.
     limits: Limits = .{},
     conns: []Conn,
     /// Stable for the Service's life: stream threads point into it.
@@ -649,8 +658,8 @@ pub const Service = struct {
     /// End every stream of `id`. Does not wait for them.
     pub fn drop(s: *Service, id: []const u8) void {
         for (s.slots) |*st| if (st.thread != null and std.mem.eql(u8, st.id, id)) st.stop();
-        if (!s.deciding) return;
-        if (s.dropped_n < s.dropped_ids.len and id.len <= id_max) {
+        if (!s.deciding or id.len > id_max) return;
+        if (s.dropped_n < s.dropped_ids.len) {
             @memcpy(s.dropped_ids[s.dropped_n][0..id.len], id);
             s.dropped_lens[s.dropped_n] = id.len;
         }
@@ -673,13 +682,17 @@ pub const Service = struct {
         for (s.slots) |*st| if (st.thread != null) {
             if (st.done.load(.acquire)) s.join(st) else streams = true;
         };
-        var active = s.accept();
+        var moved = s.accept();
+        var waiting = false;
         for (s.conns) |*c| {
             if (c.fd < 0) continue;
+            const before = .{ c.state, c.len };
             s.step(c, ctx, allocator, decide);
-            if (c.fd < 0 or c.state != .drain) active = true;
+            if (c.fd < 0 or c.state != before[0] or c.len != before[1]) moved = true;
+            if (c.fd >= 0) waiting = true;
         }
-        s.delay = if (active) active_delay else @min(s.delay * 2, @as(i64, if (streams) stream_delay else idle_delay));
+        const longest: i64 = if (waiting) waiting_delay else if (streams) stream_delay else idle_delay;
+        s.delay = if (moved) active_delay else @min(s.delay * 2, longest);
         return s.delay;
     }
 
@@ -1362,5 +1375,19 @@ test "preview io: dials the peck namespace's own loopback, IPv4 and IPv6 (real, 
         defer proxy.closeFd(c);
         try has(try r.read(c, &out, null), "HTTP/1.1 502 ");
         try testing.expect(!readable(r.up.fd, 0));
+    }
+}
+
+test "preview io: a silent dev server is answered 504, with or without a request body" {
+    var r = try Rig.init();
+    defer r.deinit();
+    r.svc.limits.response_ms = 300;
+    var out: [4096]u8 = undefined;
+    for ([_][]const u8{ "GET / HTTP/1.1\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody" }) |request| {
+        const c = try r.client(request);
+        defer proxy.closeFd(c);
+        const s = try r.accept(r.up.fd);
+        defer proxy.closeFd(s);
+        try has(try r.read(c, &out, null), "HTTP/1.1 504 ");
     }
 }
