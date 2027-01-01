@@ -556,6 +556,24 @@ fn awaitParams(c: *Conn, topic: []const u8) !std.json.Value {
     return o.value();
 }
 
+test "in-process daemon: spawn refuses the removed profile and lifecycle parameters" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    const a = c.arena.allocator();
+    for ([_][]const u8{ "profile", "lifecycle" }) |key| {
+        var sp = c.obj();
+        try sp.str(a, "name", "web");
+        try sp.str(a, key, "restricted");
+        const e = (try c.call(.spawn, sp.value())).@"error".?;
+        try testing.expectEqualStrings(protocol.code.bad_params, e.code);
+        try testing.expect(std.mem.indexOf(u8, e.message, key) != null);
+    }
+    const l = try c.call(.list, null);
+    try testing.expectEqual(@as(usize, 0), protocol.getField(l.result, "instances").?.array.items.len);
+}
+
 test "in-process daemon: duplicate in-flight ids are rejected, waiter caps hold" {
     var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .max_waiters_per_conn = 2, .max_waiters = 3 });
     defer hs.stop();

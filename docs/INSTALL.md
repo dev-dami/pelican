@@ -1079,9 +1079,27 @@ Procedure:
    steps 1 to 3 for a running service.
 4. Check: `pelican status`, `pelican list`.
 
-**The daemon never rewrites your config file.** Older keys keep working; the
-daemon logs `config: ... has a newer spelling, use <new key>` at start. Edit
-the file by hand to move to the new key, then `pelican config reload`.
+**The data dir must be format 4.** There is no migration: a daemon that finds
+another format, or state without a `FORMAT` file, refuses to start.
+
+**The daemon never rewrites your config file.** Three deprecated spellings
+keep working: `agents.turn_timeout` (now `limits.turn_timeout`) and a string
+`agents.claude` or `agents.codex` (now `command` under `[agents.claude]` or
+`[agents.codex]`). The daemon logs `... is deprecated, use <new key> (still
+works)` at start. Edit the file by hand, then `pelican config reload`.
+
+**Some removed settings stop the daemon** (and fail a reload, which keeps the
+running config), because ignoring them would run instances less restricted
+than you asked. The error names the key and what to do:
+
+- `isolation.backend`, unless it is `"namespaces"`
+- `instance.profile` and any `[profiles.<name>]`
+- `instance.lifecycle`, unless it is `"persistent"`, and any `[lifecycle.<name>]`
+- `scheduler.policy`, unless it is `"fair-share"`, and any
+  `[scheduler.reserved.<name>]`
+
+`spawn` with a `profile` or `lifecycle` parameter (an older client) is refused
+too. Other unknown keys are ignored with a warning from `pelican config`.
 
 **One daemon per data dir.** The daemon holds the data dir's `store.lock`
 (the Store's own `flock`): a second daemon pointed at the same data dir

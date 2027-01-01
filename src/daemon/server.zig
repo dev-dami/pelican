@@ -3,6 +3,7 @@
 //! request to the Backend. Single-threaded on one readiness loop.
 const std = @import("std");
 const linux = std.os.linux;
+const removed = @import("../config/removed.zig");
 const protocol = @import("../protocol/root.zig");
 const cli_version = @import("../cli/root.zig").version;
 const be = @import("backend.zig");
@@ -1581,6 +1582,7 @@ pub const Server = struct {
         // A typed field present with the wrong type is an error, never a
         // default (a string timeout_ms would otherwise wait forever).
         if (try protocol.checkParams(a, req.method, p)) |why| return self.sendError(c, req.id, protocol.code.bad_params, why);
+        if (try removed.inParams(a, req.method, p)) |why| return self.sendError(c, req.id, protocol.code.bad_params, why);
         // Anything that may change the instance set or their state: the
         // next metrics answer collects afresh (the cache is for storms of
         // reads, never a stale answer after one's own change).

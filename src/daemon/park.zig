@@ -71,6 +71,7 @@ pub const Park = struct {
     /// Keys owned (gpa).
     recs: std.StringHashMapUnmanaged(Rec) = .empty,
     /// Test hooks.
+    freeze_fn: *const fn (cgroup.Group, u32) cgroup.Error!void = cgroup.freeze,
     fail_thaw: bool = false,
     fail_marker: bool = false,
 
@@ -240,9 +241,9 @@ pub const Restore = enum {
     take_back,
 };
 
-pub fn restoreDecision(has_group: bool, frozen_bit: bool) Restore {
+pub fn restoreDecision(has_group: bool, state: Kernel) Restore {
     if (!has_group) return .drop_marker;
-    if (!frozen_bit) return .not_frozen;
+    if (state == .thawed) return .not_frozen;
     return .take_back;
 }
 
@@ -258,7 +259,7 @@ pub fn restore(m: *Modules) void {
     for (ids) |id| {
         if (!hasMarker(m, id)) continue;
         const g = m.groupFor(id);
-        switch (restoreDecision(g != null, if (g) |grp| frozenBit(grp.*) else false)) {
+        switch (restoreDecision(g != null, if (g) |grp| kernelState(grp.*) else .unknown)) {
             .drop_marker, .not_frozen => |d| {
                 _ = turn_mod.setMarker(m, id, marker, false);
                 m.say("park: {s}: marker from the previous daemon dropped ({s})", .{ id, if (d == .drop_marker) "no live group" else "group not frozen" });
@@ -274,10 +275,18 @@ pub fn restore(m: *Modules) void {
     }
 }
 
-fn frozenBit(g: cgroup.Group) bool {
+/// What the kernel says about a group's freeze. `.thawed` needs both reads to
+/// succeed and say 0 (cgroup.freeze and cgroup.events frozen); anything else
+/// is never treated as running.
+pub const Kernel = enum { thawed, frozen, unknown };
+
+fn kernelState(g: cgroup.Group) Kernel {
     var b: [8]u8 = undefined;
-    const cur = cgroup.fs.read(g.fd, "cgroup.freeze", &b) catch return false;
-    return std.mem.startsWith(u8, cur, "1");
+    const bit = cgroup.fs.read(g.fd, "cgroup.freeze", &b) catch return .unknown;
+    if (std.mem.startsWith(u8, bit, "1")) return .frozen;
+    if (!std.mem.startsWith(u8, bit, "0")) return .unknown;
+    const frozen = cgroup.isFrozen(g) catch return .unknown;
+    return if (frozen) .frozen else .thawed;
 }
 
 fn storageHolds(m: *Modules, name: []const u8) bool {
@@ -290,21 +299,33 @@ fn park(m: *Modules, name: []const u8) void {
     // nothing; whoever releases last thaws. Frozen by anyone else: not
     // ours, so park never claims (and never thaws) it.
     const by_storage = storageHolds(m, name);
-    if (!by_storage and frozenBit(g.*)) return;
+    if (!by_storage and kernelState(g.*) != .thawed) return;
     // The claim is on disk before anything is frozen: a daemon that dies
     // right after the freeze finds it at restart.
     if (m.park.fail_marker or !turn_mod.writeMarker(m, name, marker, "", true)) {
         m.say("park: {s}: cannot record the park durably (instances/{s}/{s}); not parked", .{ name, name, marker });
         return;
     }
+    // The record is reserved before the freeze, so whatever the freeze
+    // leaves behind has an owner that can thaw it.
+    const had = m.park.recs.get(name);
+    const r = m.park.put(m.gpa, name) orelse {
+        _ = turn_mod.setMarker(m, name, marker, false);
+        return;
+    };
     if (!by_storage) {
-        cgroup.freeze(g.*, 500) catch |e| {
-            m.say("park: {s}: freeze failed: {s}; retried next tick", .{ name, @errorName(e) });
-            _ = turn_mod.setMarker(m, name, marker, false);
+        m.park.freeze_fn(g.*, 500) catch |e| {
+            if (kernelState(g.*) == .thawed) {
+                if (had) |prev| r.* = prev else m.park.remove(m.gpa, name);
+                _ = turn_mod.setMarker(m, name, marker, false);
+                m.say("park: {s}: freeze failed: {s}; retried next tick", .{ name, @errorName(e) });
+                return;
+            }
+            r.* = .{ .stage = .parked, .since_ms = loop_mod.wallMs(), .parked_resident = (cpark.memCurrent(g.*) catch 0) +| cpark.swapCurrent(g.*) };
+            m.say("park: {s}: freeze failed: {s}, and the group is not confirmed thawed; held as parked until a thaw succeeds", .{ name, @errorName(e) });
             return;
         };
     }
-    const r = m.park.put(m.gpa, name) orelse return;
     const res = cpark.memCurrent(g.*) catch 0;
     // The grace clocks carry over: PSI from the last read-back may still
     // be decaying when it parks again (activity_grace_ms).
@@ -411,7 +432,7 @@ pub fn ensureLaunchable(m: *Modules, a: std.mem.Allocator, name: []const u8, why
         .not_parked, .woken => {},
     }
     const g = m.groupFor(name) orelse return null;
-    if (frozenBit(g.*) or (cgroup.isFrozen(g.*) catch false))
+    if (kernelState(g.*) != .thawed)
         return std.fmt.allocPrint(a, "instance could not be woken: its cgroup is frozen ({s}); nothing was started", .{if (storageHolds(m, name)) "storage limit" else if (m.park.holds(name)) "parked" else "frozen by someone else; not ours to thaw"}) catch "instance could not be woken: its cgroup is frozen";
     return null;
 }
@@ -419,16 +440,21 @@ pub fn ensureLaunchable(m: *Modules, a: std.mem.Allocator, name: []const u8, why
 /// The instance's program is gone (exited, OOM-killed) or its group is
 /// (stopped, evicted, destroyed): park lets go. A group still there is
 /// thawed unless storage holds it, so nothing launched in it later freezes.
+/// Until the kernel confirms that thaw, the record and marker stay: the next
+/// launch tries again, and a restart takes the group back.
 pub fn drop(m: *Modules, name: []const u8) void {
     const had = m.park.recs.get(name) orelse return;
+    const held: ?*cgroup.Group = if (had.stage == .live or storageHolds(m, name)) null else m.groupFor(name);
+    if (held) |g| if (kernelState(g.*) != .thawed) {
+        cgroup.thaw(g.*, 100) catch |e| {
+            m.say("park: {s}: thaw of the emptied group failed: {s}; still parked", .{ name, @errorName(e) });
+            return;
+        };
+        if (kernelState(g.*) != .thawed) return;
+    };
     m.park.remove(m.gpa, name);
     _ = turn_mod.setMarker(m, name, marker, false);
-    if (had.stage == .live) return;
-    const g = m.groupFor(name) orelse return;
-    if (storageHolds(m, name)) return;
-    if (frozenBit(g.*)) cgroup.thawStart(g.*) catch |e|
-        m.say("park: {s}: thaw of the emptied group failed: {s}", .{ name, @errorName(e) });
-    m.say("park: {s}: program gone; no longer parked", .{name});
+    if (had.stage != .live) m.say("park: {s}: program gone; no longer parked", .{name});
 }
 
 fn hasMarker(m: *Modules, name: []const u8) bool {
@@ -461,12 +487,13 @@ test "park records: holds tracks the stage" {
 test "restart: each gap between marker, freeze, thaw and unlink" {
     // Died after the marker, before the freeze (or after thaw, before
     // unlink): the group runs, the marker goes.
-    try std.testing.expectEqual(Restore.not_frozen, restoreDecision(true, false));
-    // Died while parked: taken back.
-    try std.testing.expectEqual(Restore.take_back, restoreDecision(true, true));
+    try std.testing.expectEqual(Restore.not_frozen, restoreDecision(true, .thawed));
+    // Died while parked: taken back. So is a group whose state cannot be read.
+    try std.testing.expectEqual(Restore.take_back, restoreDecision(true, .frozen));
+    try std.testing.expectEqual(Restore.take_back, restoreDecision(true, .unknown));
     // The program did not survive the restart: stale marker.
-    try std.testing.expectEqual(Restore.drop_marker, restoreDecision(false, false));
-    try std.testing.expectEqual(Restore.drop_marker, restoreDecision(false, true));
+    try std.testing.expectEqual(Restore.drop_marker, restoreDecision(false, .thawed));
+    try std.testing.expectEqual(Restore.drop_marker, restoreDecision(false, .frozen));
 }
 
 // ---- daemon-level tests on a cgroup-shaped temp dir (modules.fakeGroup)
@@ -583,6 +610,7 @@ test "restart: markers read back at startup; a group that is not frozen loses it
     // Gap: marker written, daemon gone before the freeze.
     t.m.park.remove(t.m.gpa, "w");
     try t.set("cgroup.freeze", "0\n");
+    try t.set("cgroup.events", "populated 1\nfrozen 0\n");
     restore(t.m);
     try std.testing.expect(!t.m.park.holds("w"));
     try std.testing.expect(!hasMarker(t.m, "w"));
@@ -611,10 +639,79 @@ test "program gone while parked: park lets go, the empty group thaws, status not
     try t.set("cgroup.events", "populated 0\nfrozen 1\n");
     try std.testing.expect(stateWord(t.m, "w") == null);
     try std.testing.expect(turn_mod.writeMarker(t.m, "w", marker, "", true));
+    // Not confirmed yet: record and marker stay.
+    drop(t.m, "w");
+    try std.testing.expect(t.m.park.holds("w"));
+    try std.testing.expect(hasMarker(t.m, "w"));
+    try std.testing.expectEqualStrings("0", t.get("cgroup.freeze"));
+    // The kernel confirms: gone.
+    try t.set("cgroup.events", "populated 0\nfrozen 0\n");
     drop(t.m, "w");
     try std.testing.expect(!t.m.park.holds("w"));
     try std.testing.expect(!hasMarker(t.m, "w"));
-    try std.testing.expectEqualStrings("0", t.get("cgroup.freeze"));
+}
+
+fn rollbackFails(g: cgroup.Group, _: u32) cgroup.Error!void {
+    cgroup.fs.write(g.fd, "cgroup.freeze", "1") catch return error.ThawFailed;
+    return error.ThawFailed;
+}
+
+fn freezeTimesOut(_: cgroup.Group, _: u32) cgroup.Error!void {
+    return error.Timeout;
+}
+
+test "park: a freeze whose rollback fails keeps the record and marker until a thaw is confirmed" {
+    var t = try T.init(false);
+    defer t.deinit();
+    const a = t.ar.allocator();
+    // An ordinary failed freeze leaves nothing behind.
+    t.m.park.freeze_fn = freezeTimesOut;
+    park(t.m, "w");
+    try std.testing.expect(!t.m.park.holds("w"));
+    try std.testing.expect(!hasMarker(t.m, "w"));
+    t.m.park.freeze_fn = rollbackFails;
+    park(t.m, "w");
+    try std.testing.expect(t.m.park.holds("w"));
+    try std.testing.expect(hasMarker(t.m, "w"));
+    // The daemon restarts: the marker claims the frozen group.
+    t.m.park.remove(t.m.gpa, "w");
+    restore(t.m);
+    try std.testing.expect(t.m.park.holds("w"));
+    // A launch thaws it, and only then lets go.
+    t.m.park.fail_thaw = true;
+    try std.testing.expect(ensureLaunchable(t.m, a, "w", "exec") != null);
+    try std.testing.expect(hasMarker(t.m, "w"));
+    t.m.park.fail_thaw = false;
+    try std.testing.expect(ensureLaunchable(t.m, a, "w", "exec") == null);
+    try std.testing.expect(!t.m.park.holds("w"));
+    try std.testing.expect(!hasMarker(t.m, "w"));
+}
+
+test "unreadable freeze state is never thawed: marker kept, launch refused, not parked anew" {
+    var t = try T.init(false);
+    defer t.deinit();
+    const a = t.ar.allocator();
+    const unreadable = [_][2][]const u8{ .{ "cgroup.freeze", "cgroup.events" }, .{ "cgroup.events", "cgroup.freeze" } };
+    for (unreadable) |pair| {
+        try t.set("cgroup.freeze", "0\n");
+        try t.set("cgroup.events", "populated 1\nfrozen 0\n");
+        // A directory in the file's place: every read of it fails.
+        const p = try std.fs.path.join(a, &.{ t.g.path, pair[0] });
+        try std.Io.Dir.cwd().deleteFile(std.testing.io, p);
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, p);
+
+        try std.testing.expect(ensureLaunchable(t.m, a, "w", "turn") != null);
+        park(t.m, "w");
+        try std.testing.expect(!t.m.park.holds("w"));
+        try std.testing.expect(turn_mod.writeMarker(t.m, "w", marker, "", true));
+        restore(t.m);
+        try std.testing.expect(t.m.park.holds("w"));
+        try std.testing.expect(hasMarker(t.m, "w"));
+
+        t.m.park.remove(t.m.gpa, "w");
+        _ = turn_mod.setMarker(t.m, "w", marker, false);
+        try std.Io.Dir.cwd().deleteDir(std.testing.io, p);
+    }
 }
 
 test "reload: parking turned off wakes every parked instance first" {
