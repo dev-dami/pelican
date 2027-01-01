@@ -249,7 +249,10 @@ lose_session() {
   f="$(ls "$PELICAN_DATA_DIR"/instances/d3/agent/.claude/projects/*/*.jsonl | head -1)"
   : >"${f%/*}/$lost.jsonl"; chown --reference="$f" "${f%/*}/$lost.jsonl"
   sed -i "s/\"$sk\":\"[^\"]*\"/\"$sk\":\"$lost\"/" "$mf"
+  # A refused retry leaves no session in the file at all.
+  grep -q "$lost" "$mf" || sed -i "s/}\$/,\"$sk\":\"$lost\"}/" "$mf"
 }
+lost_seen() { grep -c 'has no record of session' "$logf"; }
 results() { grep -c '"topic":"d3.agent.result"' "$1"; }
 # The refusal of the retry: the API key goes away while the first try runs.
 hide_key_when_running() {
@@ -260,13 +263,14 @@ journaled() { sleep 5; kill "$aw" 2>/dev/null; wait "$aw" 2>/dev/null; results "
 follow() { "$PELICAN" await d3.agent.result --count 0 --timeout 60s --json >"$work/d3.ev" 2>&1 & aw=$!; sleep 0.5; }
 for mode in attached detached; do
   for retry in works refused; do
-    lose_session; follow
+    lose_session; follow; seen="$(lost_seen)"
     if [[ $mode == detached ]]; then P turn d3 "lost-$mode-$retry-$$" --detach >/dev/null 2>&1
     else P turn d3 "lost-$mode-$retry-$$" --json >"$work/d3.out" 2>&1 & bg=$!; fi
     [[ $retry == refused ]] && hide_key_when_running
     [[ $mode == attached ]] && wait "$bg"
     got="$(journaled)"
     [[ $retry == refused ]] && mv "$work/etc/claude.key.away" "$work/etc/claude.key"
+    check "lost session, $mode, retry $retry: claude reported it lost" test "$(lost_seen)" -gt "$seen"
     check "lost session, $mode, retry $retry: one agent.result" test "$got" = 1 || diag "got=$got $(cat "$work/d3.ev" | head -c 1500)"
     if [[ $retry == refused ]]; then
       check "... and it says the retry was refused" grep -q 'retry with a fresh one was refused' "$work/d3.ev"
