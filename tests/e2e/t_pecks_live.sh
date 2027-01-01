@@ -864,7 +864,8 @@ rm -f "$q"
 driver_start idleC 24 80 "$(jq -cn --arg q "$q" '{argv:[], steps:['"$ready_step"', {op:"sendfile", path:$q, secs:60, settle:6},
     {op:"key", key:"ctrl-]", settle:1.0}, {op:"expect", text:"Detached from Claude.", secs:30}, {op:"exit", secs:30}]}')"
 check "idle: reconnecting thaws the leaf" poll 30 running
-check "idle: a woken Claude is no longer recorded as idle" test ! -e "$PELICAN_DATA_DIR/instances/$inst/claude.idle"
+# The leaf reads as running a moment before the daemon takes the marker away.
+check "idle: a woken Claude is no longer recorded as idle" poll 10 test ! -e "$PELICAN_DATA_DIR/instances/$inst/claude.idle"
 diag "idle figures: client start to thawed leaf $(( $(now_ms) - t0 )) ms"
 off="$(reqoff)"; t0="$(now_ms)"; printf '%s\n' "$msgC" >"$q"
 check "idle: the woken Claude sends fresh input to the model" poll 60 reqs_since_have "$off" "$msgC" || driver_diag idleC
@@ -903,6 +904,12 @@ for how in TERM KILL; do
   check "idle ($how): with --continue" bash -c '[[ "$1 " == *" --continue "* ]]' _ "$(cmdline_of "$(claude_pid "$inst")")"
   check "idle ($how): that client detaches" driver_done "idle$how" 60
 done
+# While Claude is there to be scanned: the next part ends it.
+kp="$(claude_pid "$inst")" scanned="$(inst_pids)"
+check "idle: no process of the peck has the key" scan_procs $scanned
+check "idle: Claude was one of the processes scanned, environment and command line" \
+  bash -c '[[ -n "$1" ]] && grep -qx -- "$1" <<<"$2" && [[ -n "$(tr "\0" " " <"/proc/$1/environ")" && -n "$(tr "\0" " " <"/proc/$1/cmdline")" ]]' _ "$kp" "$scanned" \
+  || diag "claude pid=$kp scanned=$(tr '\n' ' ' <<<"$scanned")"
 # A daemon killed between asking for the freeze and seeing it take.
 P proc kill "$inst" claude >/dev/null 2>&1
 check "idle (mid-freeze): no Claude to start with" poll 30 no_claude
@@ -919,7 +926,6 @@ check "idle (mid-freeze): it was killed" test "$rc" = 137
 check "idle (mid-freeze): the daemon is up again" start_daemon || diag "$(tail -20 "$logf" | redact)"
 sleep 4
 check "idle (mid-freeze): an idle Claude does not come back by itself" no_claude || diag "$(grep -a 'peck live' "$logf" | tail -5 | redact)"
-check "idle: no process of the peck has the key" scan_procs $(inst_pids)
 for t in idleA idleC idleD idleKILL; do check "idle: the raw PTY output of $t holds no key" scan_pty "$work/$t.raw"; done
 check "idle: no writable file of the peck holds the key" scan_files $(peck_dirs "$inst")
 # ---- a key replaced while usage cannot be saved: nothing is lost -----------
