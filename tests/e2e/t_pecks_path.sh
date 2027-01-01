@@ -244,6 +244,16 @@ if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/lose-answer" ]; then
   "$PELICAN" "\$@"
   exit 1
 fi
+# \`rm\` waits with its local records untouched until the test lets it go: the
+# moment between the server's delete and the laptop's own.
+if [ "\$1 \$2" = "peck rm" ] && [ -f "$standin/hold-rm" ]; then
+  rm -f "$standin/hold-rm"
+  "$PELICAN" "\$@"
+  : >"$standin/rm-held"
+  i=0
+  while [ ! -f "$standin/go-rm" ] && [ \$i -lt 1200 ]; do sleep 0.1; i=\$((i+1)); done
+  exit 0
+fi
 exec "$PELICAN" "\$@"
 EOF
 chmod 755 "$shim"
@@ -1073,6 +1083,98 @@ EOM
   cd "$work" || exit 1
 }
 
+# ---------------------------------------------------------------- forgetting
+# `rm` deletes the peck on the server first and its records after, with no lock
+# held across the ssh. A `run` that starts in between makes another peck and
+# writes records of its own: `rm` must not take those with it.
+forgetting() {
+  mode=local
+  local id rc p1 out base_now tree_now
+  # Starts a `rm` that stops once the server has removed the peck, and returns
+  # when it is stopped there.
+  held_rm() {
+    rm -f "$standin/rm-held" "$standin/go-rm"
+    : >"$standin/hold-rm"
+    C rm >"$work/rm.out" 2>"$work/rm.err" </dev/null & p1=$!
+    for _ in $(seq 600); do [[ -f $standin/rm-held ]] && return 0; kill -0 "$p1" 2>/dev/null || break; sleep 0.05; done
+    diag "$(cat "$work/rm.err")"
+    return 1
+  }
+  released_rm() { # label
+    : >"$standin/go-rm"
+    wait "$p1"; rc=$?
+    [[ $rc -eq 0 && "$(cat "$work/rm.out")" == "removed peck $id, "* ]] && ok "$1" || { notok "$1 (got $rc)"; diag "$(cat "$work/rm.out" "$work/rm.err")"; }
+  }
+  gone_records() { # label: none of the four records is left
+    local f left=""
+    for f in base pending trees applied; do [[ -e $(rec "$f") ]] && left+="$(rec "$f") "; done
+    same "$1" "" "$left"
+  }
+
+  # a. A run settles a whole new peck while `rm` is between the two.
+  new_repo "$work/forget-a"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  claude_idle; run_ok "run for the peck an rm removes"
+  id="$(id_of .)"
+  out="$(P 'git -C /workspace rev-parse "refs/peck/base^{tree}"' 2>&1)"
+  held_rm && ok "rm is held after the server removed the peck" || notok "rm is held after the server removed the peck"
+  printf 'two\n' >a.txt
+  claude_does 'printf "new peck\n" >/workspace/from-new.txt'
+  run_ok "a run makes another peck while rm is held"
+  claude_idle
+  base_now="$(P 'git -C /workspace rev-parse refs/peck/base' 2>&1)"
+  tree_now="$(P 'git -C /workspace rev-parse "refs/peck/base^{tree}"' 2>&1)"
+  released_rm "the held rm goes on and finishes"
+  same "rm keeps the records the new run wrote" "$base_now|$tree_now|none" "$(recorded base)|$(recorded trees)|$(recorded pending)"
+  [[ "$(recorded trees)" != *"$out"* ]] && ok "the old settle trace is gone" || notok "the old settle trace is still there"
+  C diff >"$work/diff.out" 2>"$work/diff.err"; rc=$?
+  [[ $rc -eq 0 ]] && grep -q '^+new peck$' "$work/diff.out" && ok "diff brings back the new peck's work after rm" \
+    || { notok "diff after the held rm (got $rc)"; diag "$(cat "$work/diff.err")"; }
+  out="$(C apply 2>&1)"; rc=$?
+  [[ $rc -eq 0 && "$("$git_bin" show "refs/heads/pelican/$id:from-new.txt" 2>&1)" == "new peck" ]] \
+    && ok "apply brings back the new peck's work after rm" || { notok "apply after the held rm (got $rc)"; diag "$out"; }
+  cd "$work" || exit 1
+
+  # b. The same, but the new run's answer is lost: only its pending line is there.
+  new_repo "$work/forget-b"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  claude_idle; run_ok "run for the peck a lost answer leaves pending"
+  id="$(id_of .)"
+  held_rm && ok "a second rm is held after the server removed the peck" || notok "a second rm is held after the server removed the peck"
+  printf 'two\n' >a.txt
+  : >"$standin/lose-all"
+  C run >/dev/null 2>"$work/lost.err" </dev/null; rc=$?
+  [[ $rc -eq 1 ]] && ok "the new run's answer is lost" || { notok "the new run with a lost answer (got $rc)"; diag "$(cat "$work/lost.err")"; }
+  released_rm "the held rm goes on with only a pending line to weigh"
+  same "rm keeps the pending line the new run added, and drops the old base" \
+    "none|none|yes" "$(recorded base)|$(recorded trees)|$([[ -s $(rec pending) ]] && echo yes)"
+  claude_does 'printf "b work\n" >/workspace/b.txt'
+  run_ok "a later run settles the pending copy"
+  claude_idle
+  out="$(C apply 2>&1)"; rc=$?
+  [[ $rc -eq 0 && "$("$git_bin" show "refs/heads/pelican/$id:b.txt" 2>&1)" == "b work" ]] \
+    && ok "apply brings back the work of the new peck" || { notok "apply after a pending line survived rm (got $rc)"; diag "$out"; }
+  C rm >/dev/null 2>&1
+  cd "$work" || exit 1
+
+  # c. A plain rm forgets everything, settled or not.
+  new_repo "$work/forget-c"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  claude_idle; run_ok "run for the peck a plain rm removes"
+  id="$(id_of .)"
+  [[ -e $(rec base) && -e $(rec trees) ]] && ok "a settled run left a base and a tree" || notok "a settled run left a base and a tree"
+  C rm >"$work/rm.out" 2>"$work/rm.err"; rc=$?
+  [[ $rc -eq 0 ]] && ok "a plain rm of a settled peck" || { notok "a plain rm (got $rc)"; diag "$(cat "$work/rm.err")"; }
+  gone_records "a plain rm leaves none of the four records"
+  cd "$work" || exit 1
+  new_repo "$work/forget-d"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  : >"$standin/lose-all"
+  C run >/dev/null 2>&1 </dev/null
+  id="$(id_of .)"
+  [[ -s $(rec pending) && ! -e $(rec base) ]] && ok "an unsettled copy is left pending" || notok "an unsettled copy is left pending"
+  C rm >"$work/rm.out" 2>"$work/rm.err"; rc=$?
+  [[ $rc -eq 0 ]] && ok "a plain rm of a peck with only a pending line" || { notok "a plain rm with a pending line (got $rc)"; diag "$(cat "$work/rm.err")"; }
+  gone_records "a plain rm leaves none of the four records of an unsettled peck"
+  cd "$work" || exit 1
+}
+
 # ---------------------------------------------------------------- get
 # Everything Claude could see, to compare before and after a download.
 peck_view='cd /workspace && { cat .git/HEAD; sha256sum .git/index .git/config; GIT_OPTIONAL_LOCKS=0 git status --porcelain -uall; git for-each-ref; git stash list; git count-objects -v; ls -A .git | sort; find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 sha256sum; }'
@@ -1260,6 +1362,7 @@ else
   first_look
   receipts
   overlaps
+  forgetting
   work_of_claude
   guards
   wakes
