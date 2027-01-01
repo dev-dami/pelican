@@ -153,8 +153,8 @@ pub fn held(m: *Modules, a: std.mem.Allocator) ?[]const u8 {
 /// may. A group that already holds one needs no new slot or budget. Anything
 /// unreadable refuses.
 pub fn refusal(m: *Modules, a: std.mem.Allocator, name: []const u8, want: u64) ?[]const u8 {
-    if (held(m, a)) |why| return why;
     if (m.groupFor(name)) |g| if (cgroup.isPopulated(g.*) catch return full_msg) return null;
+    if (held(m, a)) |why| return why;
     // Only a daemon told to run without cgroups (unit tests) may do so.
     if (m.tree == null and m.settings.use_cgroup) return uncapped_msg;
     var slots: u32 = 0;
@@ -334,13 +334,14 @@ test "capacity: pecks left running that today's settings cannot hold stop new la
         }
         const why = recovered(f.m, a).?;
         try std.testing.expect(std.mem.indexOf(u8, why, case[1]) != null);
-        // Nothing new, also in a peck that runs; the parent's limit stays.
-        try std.testing.expect(refusal(f.m, a, "one", 64 * MiB) != null);
+        // No new peck; one that runs may still be worked in, as `pelican
+        // diff` does. The parent's limit stays.
+        try std.testing.expectEqual(@as(?[]const u8, null), refusal(f.m, a, "one", 64 * MiB));
         try std.testing.expect(refusal(f.m, a, "three", 64 * MiB) != null);
         try std.testing.expectEqualStrings("1073741824\n", try f.get(base, "memory.max"));
         // One ends: it fits, and the new limit is written.
         try f.put(running[1], "cgroup.events", "populated 0\nfrozen 0\n");
-        try std.testing.expectEqual(@as(?[]const u8, null), refusal(f.m, a, "one", 64 * MiB));
+        try std.testing.expectEqual(@as(?[]const u8, null), held(f.m, a));
         try std.testing.expect(std.mem.startsWith(u8, try f.get(base, "memory.max"), "268435456"));
     }
 }
