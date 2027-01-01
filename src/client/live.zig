@@ -18,8 +18,6 @@ const allow_usage = "pelican peck allow <id> [domain]";
 
 /// The daemon process name of the live screen.
 const proc_name = "claude";
-/// The only `exists` answer that means "reconnect".
-const already_live = "Claude is already live in this peck";
 
 pub const max_id = 32;
 
@@ -83,14 +81,13 @@ fn writeAllowed(w: *std.Io.Writer, id: []const u8, added: ?[]const u8, domains: 
     for (domains) |d| if (d == .string) try w.print("  {s}\n", .{d.string});
 }
 
-const Started = enum { show, fail };
+/// The record `proc.start` answered with: the one to attach to, and whether
+/// it was already running (so the prompt was not submitted).
+const Started = struct { serial: u64, reconnected: bool };
 
-/// What `proc.start`'s answer means. A duplicate live screen is a reconnect
-/// (the prompt is not submitted again); every other error is shown.
-fn startOutcome(err: ?protocol.ErrorBody) Started {
-    const e = err orelse return .show;
-    if (std.mem.eql(u8, e.code, protocol.code.exists) and std.mem.eql(u8, e.message, already_live)) return .show;
-    return .fail;
+fn startedFrom(result: ?std.json.Value) Started {
+    const r = result orelse .null;
+    return .{ .serial = protocol.getU64(r, "serial") orelse 0, .reconnected = protocol.getBool(r, "reconnected") orelse false };
 }
 
 /// The command's exit code from `proc.attach`'s result (the daemon already
@@ -119,6 +116,8 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     };
     var ca = (try term.connect(ctx, a)) orelse return 1;
     defer ca.close();
+    // Only a peck, as every other peck command.
+    try peck.existing(ctx, &ca, inst);
     var cb = (try term.connect(ctx, a)) orelse return 1;
     defer cb.close();
 
@@ -127,17 +126,17 @@ pub fn cmdLive(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         try ctx.err.print("pelican peck live: {s}\n", .{@errorName(e)});
         return 1;
     };
-    if (startOutcome(started.@"error") == .fail) {
-        try ctx.err.print("pelican: {s}\n", .{try peck.plainMessage(a, parsed.id, started.@"error".?)});
+    if (started.@"error") |e| {
+        try ctx.err.print("pelican: {s}\n", .{try peck.plainMessage(a, parsed.id, e)});
         return 1;
     }
-    if (started.@"error" != null and parsed.prompt != null)
+    const found = startedFrom(started.result);
+    if (found.reconnected and parsed.prompt != null)
         try ctx.err.print("pelican: Claude is already running in this peck; reconnecting without sending the prompt.\n", .{});
     try ctx.out.flush();
     try ctx.err.flush();
-    // The record this terminal talks to: on a reconnect the list names it.
-    var serial = protocol.getU64(started.result orelse .null, "serial") orelse 0;
-    if (serial == 0) serial = term.procSerial(a, &ca, inst, proc_name);
+    // The record this terminal talks to.
+    const serial = found.serial;
     if (serial == 0) {
         try ctx.err.print("pelican: Claude ended before this terminal could attach; run `pelican run` again\n", .{});
         return 1;
@@ -281,16 +280,17 @@ test "peck allow: says what it did, or lists what the peck may reach" {
     try testing.expectEqualStrings("peck web can reach the model and:\n  a.org\n  b.org\n", aw.written());
 }
 
-test "pecks live: only the live duplicate reconnects; exit codes" {
-    try testing.expectEqual(Started.show, startOutcome(null));
-    try testing.expectEqual(Started.show, startOutcome(.{ .code = "exists", .message = already_live }));
-    try testing.expectEqual(Started.fail, startOutcome(.{ .code = "exists", .message = "process 'claude' is already running" }));
-    try testing.expectEqual(Started.fail, startOutcome(.{ .code = "busy", .message = "another agent is running in this peck" }));
-    try testing.expectEqual(Started.fail, startOutcome(.{ .code = "busy", .message = already_live }));
-
+test "pecks live: the start answer names the record; exit codes" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
+    var s = protocol.Obj.init(a);
+    try s.int(a, "serial", 7);
+    try testing.expectEqual(Started{ .serial = 7, .reconnected = false }, startedFrom(s.value()));
+    try s.boolean(a, "reconnected", true);
+    try testing.expectEqual(Started{ .serial = 7, .reconnected = true }, startedFrom(s.value()));
+    try testing.expectEqual(Started{ .serial = 0, .reconnected = false }, startedFrom(null));
+
     var o = protocol.Obj.init(a);
     try o.int(a, "signal", 9);
     try testing.expectEqual(@as(u8, 137), exitCode(o.value()));

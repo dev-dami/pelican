@@ -3211,14 +3211,14 @@ pub const Modules = struct {
         };
     }
 
-    fn procAttachedVt(p: *anyopaque, instance_name: []const u8, proc_name: []const u8, serial: u64, up: bool) void {
+    fn procAttachedVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, serial: u64, up: bool) ?[]const u8 {
         const self = me(p);
-        if (up and std.mem.eql(u8, proc_name, interactive.proc_name)) {
-            var ar = std.heap.ArenaAllocator.init(self.gpa);
-            defer ar.deinit();
-            if (interactive.wake(self, ar.allocator(), instance_name)) |why| self.say("peck live {s}: {s}", .{ instance_name, why });
-        }
+        if (up and std.mem.eql(u8, proc_name, interactive.proc_name)) if (interactive.wake(self, a, instance_name)) |why| {
+            self.say("peck live {s}: {s}", .{ instance_name, why });
+            return why;
+        };
         proc_mod.attachDelta(self, instance_name, proc_name, serial, up);
+        return null;
     }
 
     fn procAgentLiveVt(p: *anyopaque, instance_name: []const u8) bool {
