@@ -15,19 +15,19 @@ Needs Linux 6.5 or later with cgroup v2, on x86_64 or aarch64. The daemon
 checks for `SO_PEERPIDFD` (6.5) and `openat2` at startup and refuses to start
 without them. Tested on Ubuntu 24.04 (kernel 6.8). Building the `minimal`
 image needs a static busybox on the host (Ubuntu: `apt install busybox-static`).
-The `agent` image, which Claude Code and Codex turns run on, also needs git and
+The `agent` image, which Claude Code turns run on, also needs git and
 CA certificates, and it picks up ssh and ripgrep if they are installed:
 
 ```sh
 sudo apt install busybox-static git ca-certificates   # required for `pelican image create agent`
 sudo apt install openssh-client ripgrep               # optional, copied when present
-pelican doctor                                        # "agent image: can be built", plus claude/codex versions
+pelican doctor                                        # "agent image: can be built", plus the claude version
 pelican image create agent                            # about 36 MiB, copied from the host
 ```
 
-claude (`curl -fsSL https://claude.ai/install.sh | bash`) and codex
-(`npm install -g @openai/codex`) are installed on the host, not in the image.
-Turns bind them read-only at `/opt/pelican/agents/<kind>`. Install claude before
+claude (`curl -fsSL https://claude.ai/install.sh | bash`) is installed on
+the host, not in the image. Turns bind it read-only at
+`/opt/pelican/agents/claude`. Install claude before
 building the image so that its exact libraries are copied (the common glibc set
 is copied either way).
 
@@ -207,75 +207,40 @@ Install paths may contain spaces, `&` or `%`; the installer quotes `ExecStart`
 for systemd. systemd allows no quotes or backslashes in an executable path, so
 the installer refuses those when it writes a unit (`--no-systemd` still works).
 
-### Agents (Claude Code, Codex)
+### Claude Code
 
-Agent instances run the host's `claude` / `codex` binaries, bound read-only
-into each instance (no copy). Install the CLIs on the host, then:
+Claude Code is the only agent. Agent instances run the host's `claude`
+binary, bound read-only into each instance (no copy). Install it on the
+host, then:
 
 ```toml
 [agents]
 claude = ""        # "" = found in the daemon's PATH; symlinks are resolved
-codex = ""         # the native binary; an npm wrapper (codex.js) is resolved
 # max_tokens_per_day = 0    # per instance (all its sessions together), input + output tokens per UTC day (0 = no budget)
 creds.claude_api_key_file = "/etc/pelican/claude.key"
-creds.openai_api_key_file = "/etc/pelican/openai.key"
 # creds.claude_oauth_token_file = "/etc/pelican/claude.oauth"   # instead of the API key
-# creds.codex_auth_json_file = "/etc/pelican/codex-auth.json"   # ChatGPT login: the instance CAN read it
 
 [agents.gateway]
 anthropic_upstream = ""     # "" = claude_base_url, else https://api.anthropic.com
-openai_upstream = ""        # "" = codex_base_url, else https://api.openai.com/v1
 # allow_http_loopback = false   # tests only: http:// to a loopback mock
 # extra_paths = ["POST /anthropic/v1/messages/batches"]   # more calls to forward
-# max_request_body = "8MiB"    # OpenAI bodies under a budget are buffered to send their new Content-Length; larger: 413
+# max_request_body = "8MiB"
 
 [limits]
 turn_timeout = "10m"          # default for `pelican turn --timeout` (older configs: agents.turn_timeout, still read)
 ```
 
-#### Custom agents (`[agents.<name>]`)
+`[agents.claude] command = "/path"` is the same as `agents.claude = "/path"`
+(keep one).
 
-Any executable can be an agent: an `[agents.<name>]` table is an adapter
-that `pelican spawn <n> --agent <name>` and `pelican turn` use like claude
-and codex (one process per turn, cwd `/workspace`, in the instance's
-cgroup and sandbox). claude and codex are built in; `[agents.claude]
-command = "/path"` is the same as `agents.claude = "/path"` (keep one).
-
-```toml
-[agents.aider]
-command = "/opt/aider/bin/aider"   # absolute, or a name in the daemon's PATH (as root: owned by root)
-args = ["--yes-always", "--no-git", "--message-file", "{prompt_file}"]
-resume_args = []                   # turns that resume a session; empty = args
-env = ["AIDER_ANALYTICS=false"]
-protocol = "text"                  # pelican-jsonl (default) | text
-prompt = "file"                    # argv | stdin | file
-session_id = "none"                # event | none
-result = "exit-code"               # event | exit-code
-
-[agents.pytest]                    # a non-LLM workload
-command = "/usr/bin/python3"
-args = ["-m", "pytest", "-q", "{prompt}"]   # the prompt is the test selector
-protocol = "text"
-result = "exit-code"
-session_id = "none"
-```
-
-Placeholders: `{prompt}` (prompt = "argv"), `{prompt_file}` (prompt =
-"file": a 0600 file in the agent home), `{session}` (the harness's session
-id from its last turn; a token holding it is dropped on a fresh session),
-`{model}` (spawn `--model`; dropped when unset), `{workspace}`, `{home}`. No
-shell and no other expansion. `command`, `args` and `env` are operator
-config: no client can set them. A harness that speaks pelican-jsonl v1
-(PROTOCOL.md, `turn`) streams sessions, text, tool calls, usage and
-progress; a `text` harness's stdout lines stream as text and its exit code
-decides the result. On the full rung the binary's directory is bound
-read-only at `/opt/pelican/agents/<name>` (every directory on its path must
-be root-owned and not group/other-writable); a script's interpreter must
-exist in the instance image. `pelican config check` names a bad key.
-Not yet: `session = "persistent"`, `session_id = "file:..."`,
-`home_template`. A custom adapter reaches an API through the credential
-gateway with `provider = "<a [providers.*] table>"`, `key_env` and
-`base_url_env` (below).
+Codex, custom `[agents.<name>]` adapters, `[agents.mcp.<name>]` tables and
+`agents.hooks_file` were removed. A config that still sets one of them (or
+`agents.codex`, `codex_base_url`, the OpenAI or Codex key files,
+`gateway.openai_upstream`) is refused by name at start; delete the line.
+A peck made for a removed agent, with its own MCP servers, hooks or
+settings, or with a fork that never ran, is refused before anything runs in
+it, and its records are left as they are: get the work out with `pelican
+diff` and `pelican apply`, then `pelican rm` it.
 
 **Providers and secrets** (dx-secrets). `[secrets.<name>]` holds a value
 the daemon reads at each turn from `file` (0600, owned by the daemon user,
@@ -288,8 +253,8 @@ that spawned it); `project:<p>`, a `[projects.<p>]` table you declare with
 instance's launch record and `project:` grants match only that field (a
 name like `web-1` grants nothing by itself); `instance:<id>`, the 16-hex id
 `pelican status <name>` shows (a fresh one per spawn: a destroyed and
-re-spawned name does not inherit the grant); `agent:<adapter>` only narrows
-the others (`["owner:1000", "agent:aider"]`), and a list of `agent:`
+re-spawned name does not inherit the grant); `agent:<name>` only narrows
+the others (`["owner:1000", "agent:claude"]`), and a list of `agent:`
 entries alone is refused.
 A secret's value never enters an instance (no env, no file): kinds are
 `api-key` (a provider's key), `git-token` and `header`.
@@ -324,20 +289,14 @@ Budgets: `budget_tokens_per_day` / `budget_requests_per_day`
 per project and per instance; the strictest exhausted scope answers 429
 naming it (`daily request budget for instance web-2 on or reached`). The
 v0.2 `agents.max_tokens_per_day` still caps each instance over every
-provider. The built-ins `anthropic` / `openai` keep their `[agents]` keys;
-a `[providers.anthropic]` table may add only `grant`, `models` and budgets.
+provider. The built-in `anthropic` keeps its `[agents]` key; a
+`[providers.anthropic]` table may add only `grant`, `models` and budgets.
 The day counters of every scope (provider, project, instance) are saved
 to `<data_dir>/gateway-ledger.json` (atomic, 0600, read back only if it is
 a regular file the daemon owns) during and after each turn and reloaded at
-start: a restart does not reset a day's budget. Codex in auth.json mode
-(`agents.creds.codex_auth_json_file` without `openai_api_key_file`) talks
-to OpenAI past the gateway, so a `[providers.openai]` table (grants,
-models, budgets) is refused while that mode is on: switch to the gateway
-key mode. `pelican status` and `pelican doctor` name the mode.
+start: a restart does not reset a day's budget.
 
-A custom adapter with `provider = "openrouter"` gets the instance's
-placeholder token in `key_env` and `http://127.0.0.1:<port>/p/openrouter` in
-`base_url_env`. A `git-token` secret with `hosts = ["github.com"]` makes the
+A `git-token` secret with `hosts = ["github.com"]` makes the
 turn's git use the gateway: `GIT_CONFIG_*` sets
 `url."http://127.0.0.1:<port>/git/<secret>/github.com/".insteadOf =
 "https://github.com/"` and sends the placeholder to the gateway only
@@ -365,19 +324,17 @@ daemon sees.
 daemon gives the CLI the instance's placeholder token (`sk-pelican-gw-` + 256
 random bits; one per instance, minted by its first turn, dropped when it
 hibernates, is destroyed or stops for storage, so a resume rotates it) as
-`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` / `OPENAI_API_KEY`, and a base
-URL on the gateway: `ANTHROPIC_BASE_URL=http://127.0.0.1:3129/anthropic`, codex's
-provider `base_url = "http://127.0.0.1:3129/openai/v1"`. The gateway listens
+`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`, and a base URL on the
+gateway: `ANTHROPIC_BASE_URL=http://127.0.0.1:3129/anthropic`. The gateway listens
 inside the turn's own net namespace (full and light, also with
 `network = "deny"`, where it is the only thing the instance can reach); with
 `network = "host"` or on `limits_only` it listens on an ephemeral port of the
 host's loopback. It accepts only that instance's token, swaps in the real
-credential (`x-api-key`, or `Authorization: Bearer` for OAuth and OpenAI) and
+credential (`x-api-key`, or `Authorization: Bearer` for OAuth) and
 forwards over TLS (system CA bundle, host name verified) to the upstream,
 streaming the response. Only the API calls the CLIs make are forwarded:
 `POST /anthropic/v1/messages`, `POST /anthropic/v1/messages/count_tokens`,
-`GET /anthropic/v1/models[/<id>]`, `POST /openai/v1/responses`,
-`POST /openai/v1/responses/compact`, `GET /openai/v1/models[/<id>]`, plus the
+`GET /anthropic/v1/models[/<id>]`, plus the
 exact `"METHOD /prefix/path"` entries of `extra_paths`; any other method or
 path, and any non-canonical path (empty, `.` or `..` segments, backslashes,
 percent-encoded `/`, `\` or `.`), gets 403. Responses pass only an allowlist
@@ -386,7 +343,7 @@ of headers (content type, request ids, rate-limit and retry headers;
 real key is replaced by `[REDACTED]` should it ever appear in a response
 header or body. The upstreams are https only; `http://` is accepted only to a
 loopback host with `allow_http_loopback = true` (test mocks), checked on the
-resolved address too, and a legacy `claude_base_url` / `codex_base_url` is
+resolved address too, and a legacy `claude_base_url` is
 used as the upstream when the `[agents.gateway]` key is empty. Usage
 (requests, input/output tokens read from the responses, best effort) is kept
 per instance in its `agent.json` and shown by `pelican status <inst>`. With
@@ -432,14 +389,11 @@ closes the gateway's listener and cuts its open requests at once. With
 loopback, so the placeholder token in the CLI's environment is readable by
 other processes of the same uid on the host, which could use it until the
 turn ends or the instance is revoked; unauthenticated connections there get
-5 s to send their request head and a small cap of their own. A ChatGPT login for codex
-cannot be proxied: `codex_auth_json_file` copies it into the agent home, the
-instance can read it, and `pelican doctor` / `status` warn; an
-`openai_api_key_file` wins when both are set.
+5 s to send their request head and a small cap of their own.
 
 A system service's PATH does not include `~/.local/bin`: set the paths
 explicitly, e.g. `claude = "/root/.local/bin/claude"`. `pelican doctor`
-resolves claude and codex with the daemon's own resolver: the configured
+resolves claude with the daemon's own resolver: the configured
 path, else the running daemon's PATH (the daemon is the process on the
 other end of its socket, SO_PEERCRED; its PATH comes from
 `/proc/<pid>/environ`), else, as root with no daemon running, systemd's
@@ -447,10 +401,10 @@ service PATH. `/proc/<pid>/environ` is read to its end (procfs reports
 size 0); an empty environment or one without PATH is named, with the
 built-in PATH the daemon then searches. When the daemon's environment
 cannot be read, doctor says so (path and errno; run it as root) instead of
-guessing. Doctor also checks, per agent, the `[agents.creds]` key file the
+guessing. Doctor also checks the `[agents.creds]` key file the
 daemon will read: present, a regular file (not a symlink), owned by the
 daemon's user, mode 0600; or warns that no key is configured, in which case
-that agent's turns are refused up front (`no API key configured for
+turns are refused up front (`no API key configured for
 claude: set [agents.creds] ...`) instead of the CLI's "Not logged in". A
 turn the gateway refuses for `max_tokens_per_day` fails with `pelican:
 daily token budget for instance X reached (max_tokens_per_day=N); resets
@@ -469,124 +423,28 @@ trusted config only. Turns reach the API through the gateway whatever
 pelican image create agent        # once; spawn --agent uses `agent`, else `host`
 pelican spawn helper --agent claude
 pelican turn helper "add a README with build steps"
-pelican spawn coder --agent codex --model gpt-5.1-codex
 ```
 
 The `agent` image carries bash (`/bin/bash`, `SHELL=/bin/bash` in every
-turn): Claude Code runs its Bash tool only through bash or zsh. Codex
-chooses its tools from what it knows about the model: name one with
-`--model` (recorded in the instance's `agent.json`, passed on every turn).
-Without it codex uses its own default, and when the provider does not
-describe that model (a proxy, a mock) codex offers no shell tool at all.
+turn): Claude Code runs its Bash tool only through bash or zsh.
 
-#### MCP servers, hooks, instructions and settings
+#### Instructions and settings
 
-Each CLI's own features are written into its native config in the agent
-home before every turn (formats checked against the installed CLIs:
-claude 2.1.333 `--mcp-config` JSON and settings.json `"hooks"`; codex 0.171
-`[mcp_servers.<name>]` in config.toml and `$CODEX_HOME/hooks.json`).
+Pelican writes Claude's `settings.json` into the agent home before every
+turn. There are no options for your own MCP servers, hooks or settings.
 
-```toml
-[agents]
-hooks_file = "/etc/pelican/agent-hooks.json"   # every agent instance; a spawn's --hooks wins
-
-[agents.mcp.docs]                  # every agent instance; a spawn's --mcp docs=... wins
-command = "python3"                # stdio: runs inside the instance, cwd = the workspace
-args = ["tools/mcp_docs.py"]
-env = ["DOCS_DIR=/workspace/docs"]
-
-[agents.mcp.github]
-url = "https://api.githubcopilot.com/mcp/"     # remote, streamable HTTP
-headers = ["Authorization: Bearer <token>"]
-```
-
-Per instance: `pelican spawn <n> --agent claude|codex --mcp NAME=SPEC
-(repeatable) --hooks FILE --settings FILE --instructions FILE`.
-
-- **MCP, stdio** servers run inside the instance, as its uid, with its
-  isolation (the same as a tool's shell command). The program must exist
-  in the instance: in the image or written to the workspace. Claude gets a
-  `--mcp-config` file and `mcp__<name>` plus `ToolSearch` on its allowlist
-  (claude defers MCP tools behind ToolSearch); codex runs them with its
-  approvals off (`never`, or bypassed on full/light).
-- **limits_only**: that rung has no containment (codex launches MCP
-  servers and hooks outside its own sandbox; claude runs them as the host
-  account), so stdio MCP servers and hooks are refused there for both CLIs,
-  at spawn (`--mcp` with a command, `--hooks`) and at every turn
-  (`[agents.mcp.*]` commands, `hooks_file`): "limits_only has no
-  containment: stdio MCP servers and hooks are refused; use full or light".
-  Remote (`url`) servers stay allowed.
-- **MCP, remote** (`url`) servers are reached from inside the instance, so
-  the network policy applies: with `security.network = "deny"` they are
-  unreachable; with `"allow"` their host must be in `security.egress_allow`
-  (an empty list allows any public host). `pelican doctor` and
-  `pelican status <inst>` warn when a configured server is blocked. Headers
-  you put in the config are written into the agent home, which the
-  instance can read: use a token scoped to that server.
-- **Hooks** use the Claude Code schema (`{"SessionStart":[{"hooks":[{"type":
-  "command","command":"..."}]}]}`, bare or wrapped in `{"hooks":...}`).
-  Each handler is `{"type":"command","command":"<non-empty>"}` with optional
-  `timeout` (1..86400 s), `statusMessage`, `async`; `matcher` is an optional
-  string; anything else is refused with the reason. They run inside the
-  instance. Codex runs operator hooks only with
-  `--dangerously-bypass-hook-trust`, which Pelican passes when hooks are
-  configured. `hooks_file` must be a regular file (opened without following
-  symlinks and non-blocking, so a FIFO is refused at once) owned by root or
-  the daemon user, not group/other-writable, at most 16 KiB and a valid
-  hooks object: it is checked at daemon start, and a bad one stops the start
-  with the reason.
 - **Workspace configuration never applies.** The workspace is writable by
   the instance, so a turn could otherwise plant settings for the next one.
   Claude runs with `--setting-sources user --strict-mcp-config`: only the
-  settings.json Pelican writes into the agent home before every turn, and
-  only the `--mcp-config` servers, load; a workspace
-  `.claude/settings.json`, `.claude/settings.local.json` (allow rules,
-  hooks, helpers) or `.mcp.json` is ignored. `CLAUDE.md` still loads:
-  `--setting-sources user` alone would drop it, so the workspace is added
-  back with `--add-dir .` and `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`
-  (that loads its CLAUDE.md, not its settings).
-  Codex reads a workspace's `.codex/config.toml` and `.codex/hooks.json`
-  only for a project marked trusted (`[projects."<path>"] trust_level`) in
-  `$CODEX_HOME/config.toml`, which Pelican rewrites every turn with no
-  `projects` table (and a fragment may not set it), so the hook-trust bypass
-  covers Pelican's own hooks file only. Verified against claude 2.1.333 and
-  codex 0.171 (`tests/e2e/t_d5mcp_native.sh`).
-- **Instructions**: both CLIs read `CLAUDE.md` / `AGENTS.md` from the
-  workspace every turn, so `pelican write <n> CLAUDE.md < file` works at any
-  time; `--instructions FILE` does that write right after the spawn.
-- **Settings** fragments (JSON objects) are merged into claude's
-  settings.json (deep; `env` merges) or rendered into codex's config.toml
-  (nested objects become tables, merged with Pelican's). Only an
-  **allowlist** of known-safe keys is accepted (both CLIs add
-  security-relevant keys every release, so a denylist would lag); anything
-  else is refused with a message naming the key and the allowlist:
-  - claude: `env`, `model`, `alwaysThinkingEnabled`, `effortLevel`,
-    `includeCoAuthoredBy`, `includeGitInstructions`, `attribution`,
-    `outputStyle`, `language`, `respectGitignore`, `spinnerTipsEnabled`.
-  - codex: `model`, `model_reasoning_effort`, `model_reasoning_summary`,
-    `model_verbosity`, `model_context_window`,
-    `model_auto_compact_token_limit`, `hide_agent_reasoning`,
-    `show_raw_agent_reasoning`, `project_doc_max_bytes`,
-    `project_doc_fallback_filenames`, `tool_output_token_limit`,
-    `personality`, `web_search`, `shell_environment_policy` (`inherit`,
-    `exclude`, `include_only`, `set`, `ignore_default_excludes` = false
-    only), `features` (entries may only be `false`).
-  - `env` / `shell_environment_policy.set` may not name the base URL,
-    credentials or provider (`ANTHROPIC_*`, `OPENAI_*`, `CODEX_*`,
-    `CLAUDE_CODE_USE_*`, `AWS_*`, ...), updater, telemetry, proxy, TLS,
-    `LD_*`, `PATH`, `HOME`, `SHELL`, `BASH_ENV`, `ENV`, nor contain `=`.
-  - Keys Pelican sets say so ("is set by pelican"): claude `permissions`,
-    `*Helper`, `hooks`, `disableAllHooks`, `enableAllProjectMcpServers`,
-    `enabledMcpjsonServers`, `enabledPlugins`, `statusLine`, `sandbox`,
-    ...; codex `projects`, `notify`, `permissions`, `default_permissions`,
-    `model_provider(s)`, `sandbox_mode`, `approval_policy`, `mcp_servers`,
-    `profile(s)`, `hooks`, ...
-- **MCP env and headers**: a name may appear once (headers compared
-  without case), and an env name may not contain `=` (nor a header name
-  `:`), so a spec reads back exactly as written.
-
-A server or hook removed from the config stops applying at the next turn
-(the old file is removed from the agent home).
+  settings.json Pelican writes loads; a workspace `.claude/settings.json`,
+  `.claude/settings.local.json` (allow rules, hooks, helpers) or `.mcp.json`
+  is ignored. `CLAUDE.md` still loads: `--setting-sources user` alone would
+  drop it, so the workspace is added back with `--add-dir .` and
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` (that loads its
+  CLAUDE.md, not its settings).
+- **Instructions**: Claude reads `CLAUDE.md` from the workspace every turn,
+  so `pelican write <n> CLAUDE.md < file` works at any time;
+  `--instructions FILE` does that write right after the spawn.
 
 #### Memory caps and a full server
 
