@@ -1136,6 +1136,26 @@ forgetting() {
     && ok "apply brings back the new peck's work after rm" || { notok "apply after the held rm (got $rc)"; diag "$out"; }
   cd "$work" || exit 1
 
+  # The same files at the same second: the two copies must still differ.
+  new_repo "$work/forget-same"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  export GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'
+  claude_idle; run_ok "run for a peck whose copy is made twice"
+  id="$(id_of .)"
+  out="$(recorded base)"
+  held_rm && ok "rm is held before the same files are copied again" || notok "rm is held before the same files are copied again"
+  claude_does 'printf "same\n" >/workspace/same.txt'
+  run_ok "a run copies the same files while rm is held"
+  claude_idle
+  base_now="$(P 'git -C /workspace rev-parse refs/peck/base' 2>&1)"
+  released_rm "the held rm goes on after an equal copy"
+  [[ $base_now != "$out" ]] && ok "two copies of the same files differ" || notok "two copies of the same files have one ID"
+  same "rm keeps the record of the equal copy" "$base_now" "$(recorded base)"
+  out="$(C apply 2>&1)"; rc=$?
+  [[ $rc -eq 0 && "$("$git_bin" show "refs/heads/pelican/$id:same.txt" 2>&1)" == "same" ]] \
+    && ok "apply brings back the work on the equal copy" || { notok "apply after an equal copy (got $rc)"; diag "$out"; }
+  unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE
+  cd "$work" || exit 1
+
   # b. The same, but the new run's answer is lost: only its pending line is there.
   new_repo "$work/forget-b"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
   claude_idle; run_ok "run for the peck a lost answer leaves pending"

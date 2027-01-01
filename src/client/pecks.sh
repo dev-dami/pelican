@@ -485,7 +485,9 @@ snapshot() {
 	(
 		GIT_OBJECT_DIRECTORY=$bare/objects
 		export GIT_OBJECT_DIRECTORY
-		set -- "$tree" -m 'pelican: snapshot of the working tree'
+		# Each copy gets an ID of its own, also of the same files in the same
+		# second: the records tell one copy from another by it.
+		set -- "$tree" -m 'pelican: snapshot of the working tree' -m "copy ${tmp##*.}"
 		[ -z "$parent" ] || set -- "$@" -p "$parent"
 		# The peck takes its commit identity from this commit.
 		GIT_AUTHOR_NAME=$who GIT_AUTHOR_EMAIL=$mail GIT_COMMITTER_NAME=$who GIT_COMMITTER_EMAIL=$mail
