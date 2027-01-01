@@ -395,15 +395,14 @@ fn checkPeckRow(ctx: *Ctx, row: std.json.Value, name: []const u8) Failure!void {
     if (!isPeck(row)) return die(ctx, "'{s}' exists but is not a peck; it was left alone", .{name});
 }
 
-/// The peck's row, checked and woken, with a network the daemon accepts, or
-/// "peck not found". `get` and `put` never create.
+/// The peck's row, checked and woken, or "peck not found". `get` and `put`
+/// never create.
 fn existing(ctx: *Ctx, c: *Client, name: []const u8) anyerror!void {
     const st = try daemonStatus(ctx, c);
     try requireFull(ctx, st);
     const row = rowNamed(try callOk(ctx, c, .list, null), name) orelse return dieText(ctx, not_found_msg);
     try checkPeckRow(ctx, row, name);
     _ = try wake(ctx, c, name, protocol.getStr(row, "state") orelse "?");
-    _ = try inspect(ctx, c, name);
 }
 
 const ExecOut = struct {
@@ -480,6 +479,8 @@ pub fn put(ctx: *Ctx, id: []const u8) anyerror!u8 {
     var c = try connect(ctx);
     defer c.close();
     try existing(ctx, &c, name);
+    // No look first: claiming is a command in the peck too, so a network the
+    // daemon refuses stops here just the same.
     // 1. Mark the copy as started, before a byte lands.
     const claim = try execShell(ctx, &c, name, claim_script);
     switch (claim.code) {
@@ -565,6 +566,7 @@ pub fn get(ctx: *Ctx, id: []const u8) anyerror!u8 {
     var c = try connect(ctx);
     defer c.close();
     try existing(ctx, &c, name);
+    _ = try inspect(ctx, &c, name);
     const tag = try nonce(ctx);
     const path = try std.fmt.allocPrint(a, ".git/peck-out-{s}.bundle", .{tag});
     // Removed however this ends: a failed step, a lost daemon or a reader that
@@ -757,7 +759,9 @@ const put_script =
     \\heads=$(g bundle list-heads "$B") || { echo "put: not a git bundle"; exit 6; }
     \\[ "${heads#* }" = refs/heads/pelican ] || { echo "put: the bundle must advertise refs/heads/pelican and nothing else"; exit 7; }
     \\g fetch -q --no-tags --no-write-fetch-head "$B" refs/heads/pelican:refs/heads/pelican
-    \\g checkout -q -f -B pelican refs/heads/pelican
+    \\# Creating files is most of a copy, and it scales with more writers (git
+    \\# 2.32). The cache limit bounds what eight of them can hold in a small peck.
+    \\g -c checkout.workers=8 -c core.deltaBaseCacheLimit=32m checkout -q -f -B pelican refs/heads/pelican
     \\# What was sent stays reachable, whatever is rewritten later.
     \\g update-ref refs/peck/base HEAD
     \\# The copied commit carries the user's identity; Claude commits as them.

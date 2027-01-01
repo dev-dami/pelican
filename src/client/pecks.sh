@@ -12,6 +12,8 @@ root=
 id=
 base_file=
 pending_file=
+checked=
+format=
 
 # Repository redirects from the environment would point us at another repo.
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
@@ -247,28 +249,32 @@ save_line() {
 	return 1
 }
 
-# Refuses repos a peck cannot hold. Read-only.
+# Refuses repos a peck cannot hold, once per command. Read-only. Sets format.
 check_repo() {
+	[ -z "$checked" ] || return 0
 	make_tmp
-	shallow=$(g rev-parse --is-shallow-repository) || die 'cannot read the repository'
+	answer=$(g rev-parse --is-shallow-repository --show-object-format) || die 'cannot read the repository'
+	shallow=${answer%%[!a-z]*}
+	format=${answer##*[!a-z0-9]}
 	[ "$shallow" != true ] || die 'shallow clones are not supported; run: git fetch --unshallow'
 
 	g ls-files --stage >"$tmp/staged" || die 'cannot list the repository files'
-	g ls-files --others --exclude-standard >"$tmp/others" || die 'cannot list the untracked files'
 	if LC_ALL=C grep '^160000 ' "$tmp/staged" >"$tmp/found"; then
 		sed 's/^[^	]*	/  /' "$tmp/found" >&2
 		die 'submodules are not supported yet'
 	fi
-	if LC_ALL=C grep '/"\{0,1\}$' "$tmp/others" >"$tmp/found"; then
+	g ls-files --cached --others --exclude-standard >"$tmp/files" || die 'cannot list the repository files'
+	# Only an untracked nested repository is listed with a trailing slash.
+	if LC_ALL=C grep '/"\{0,1\}$' "$tmp/files" >"$tmp/found"; then
 		sed 's/^/  /' "$tmp/found" >&2
 		die 'nested git repositories are not supported; remove or ignore them'
 	fi
 
-	g ls-files --cached --others --exclude-standard >"$tmp/files" || die 'cannot list the repository files'
 	g check-attr --stdin filter <"$tmp/files" >"$tmp/attrs" || die 'cannot read the git attributes'
 	if LC_ALL=C grep -q ': filter: lfs$' "$tmp/attrs"; then
 		die 'Git LFS files are not supported yet'
 	fi
+	checked=true
 }
 
 # Builds $tmp/send.bundle: HEAD plus every uncommitted and untracked file that
@@ -278,9 +284,10 @@ snapshot() {
 	check_repo
 	objects=$(g rev-parse --git-path objects) || die 'cannot find the object store'
 	objects=$(CDPATH='' cd -- "$objects" && pwd -P) || die 'cannot find the object store'
-	format=$(g rev-parse --show-object-format) || die 'cannot read the object format'
 	bare=$tmp/snap.git
-	git init -q --bare --template= "--object-format=$format" "$bare" || die 'cannot create the snapshot store'
+	# HEAD must name the branch we bundle: some git (2.43) reads attributes
+	# from a bare HEAD, and one that does not resolve costs a lookup per object.
+	git init -q --bare --template= --initial-branch=pelican "--object-format=$format" "$bare" || die 'cannot create the snapshot store'
 	mkdir -p "$bare/objects/info" || die 'cannot create the snapshot store'
 	printf '%s\n' "$objects" >"$bare/objects/info/alternates" || die 'cannot create the snapshot store'
 
