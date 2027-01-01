@@ -9,8 +9,10 @@
 # take its name; the links log a browser in (raw HTTP with an explicit Host, Origin and
 # Fetch Metadata, standing in for the TLS edge); each peck serves its own page;
 # the port is chosen or named; the dev server sees only localhost; replayed,
-# sibling and signed-out requests are refused; a WebSocket echoes; a reply
-# streams; `rm` ends access. Without a domain: the localhost link works over
+# sibling and signed-out requests are refused; one browser can use any number
+# of links, and a spent one goes on if it is signed in; the dev server's own
+# cookies and Authorization work and never touch the session's; a WebSocket
+# echoes; a reply streams; `rm` ends access. Without a domain: the localhost link works over
 # loopback. The laptop side runs `pelican client` against a recording fake ssh.
 #
 # Login links and cookies stay in the Python client's memory: nothing here
@@ -144,7 +146,15 @@ class H(socketserver.StreamRequestHandler):
             w.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nearly\n")
             w.flush(); time.sleep(5); w.write(b"late\n")
             return
-        if path == "/head":
+        if path == "/applogin":
+            w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n"
+                    b"Set-Cookie: sid=app-session; Path=/; HttpOnly; Domain=localhost\r\n"
+                    b"Set-Cookie: __Host-pelican=evil; Secure; Path=/\r\n"
+                    b"Set-Cookie: pelican-local=evil\r\n\r\n")
+            return
+        if path == "/auth":
+            body = "".join("%s=%s\n" % (k, hs.get(k, "-")) for k in ("cookie", "authorization"))
+        elif path == "/head":
             body = "".join("%s=%s\n" % (k, hs.get(k, "-")) for k in ("host", "origin", "cookie"))
         else:
             body = "peck %s port %d\n" % (name, self.server.server_address[1])
@@ -243,6 +253,40 @@ class Site:
         self.cookie = m.group(1) + "=" + m.group(2)
         secrets.append(m.group(2))
 
+def sign(site, l, cookie=None):
+    """POST link l's token from this browser, with the cookie it holds."""
+    st, head, _ = site.send("POST", "/.pelican/login", site.same(cookie=cookie) + [("Content-Length", "64")], l[3].encode())
+    m = re.search(r"(?im)^set-cookie: ([^=]+=([0-9a-f]+));", head)
+    if m: secrets.append(m.group(2))
+    return st, m.group(1) if m else None
+
+def many_links(site, name, *args):
+    good = True
+    for _ in range(10):
+        l, old = link(*args), site.cookie
+        st, new = sign(site, l)
+        if st != 200 or new is None:
+            good = False
+            break
+        site.cookie = new
+        good = good and site.typed("/")[0] == 200 and site.typed("/", cookie=old)[0] == 401
+    check(name + ": ten more links from one browser all sign it in, each ending its last cookie", good)
+    check(name + ": a used link in a signed-in browser goes on and grants nothing", sign(site, l) == (200, None))
+    others = [sign(site, link(*args), cookie="") for _ in range(9)]
+    check(name + ": nine other browsers still sign in", all(st == 200 and new for st, new in others))
+    site.cookie = sign(site, link(*args), cookie="")[1] or ""
+
+def app_login(site, name):
+    st, head, _ = site.send("GET", "/applogin", site.same())
+    got = re.findall(r"(?im)^set-cookie: ([^\r\n]*)", head)
+    prefix = "__Host-pk-" if site.scheme == "https" else "pk-"
+    check(name + ": the app's cookies are set under the reserved prefix, without a Domain",
+          st == 200 and len(got) == 3 and all(c.startswith(prefix) and "domain=" not in c.lower() for c in got))
+    jar = "; ".join([site.cookie, "theme=dark"] + [c.split(";")[0] for c in got])
+    st, _, seen = site.send("GET", "/auth", site.same(cookie=jar) + [("Authorization", "Bearer app-token")])
+    check(name + ": the app gets its own cookies and Authorization back, never the session's",
+          st == 200 and seen == "cookie=sid=app-session; __Host-pelican=evil; pelican-local=evil\nauthorization=Bearer app-token\n")
+
 def websocket(site):
     s = site.open("GET", "/ws", site.same() + [("Connection", "Upgrade"), ("Upgrade", "websocket"),
         ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")])
@@ -284,6 +328,9 @@ def public():
     check("one peck's cookie does not open another", b.typed("/", cookie=a.cookie)[0] == 401)
     stray = Site(("https", "nobody.preview." + domain, None, ""))
     check("a name with no preview is refused", stray.typed("/", cookie=a.cookie)[0] == 404)
+
+    app_login(a, "peck A")
+    many_links(a, "peck A", "preview")
 
     r = run("preview", "4444")
     check("a port nothing listens on fails plainly", r.returncode == 1 and not r.stdout and "4444" in r.stderr)
@@ -344,6 +391,8 @@ def local():
     check("a used localhost link is refused", a.post_token()[0] == 401)
     st = a.send("GET", "/", a.same(origin="http://evil.localhost"))[0]
     check("another page's request is refused", st == 403)
+    app_login(a, "localhost")
+    many_links(a, "localhost", "preview", "5173")
 
 public() if mode == "public" else local()
 

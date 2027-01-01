@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const proxy = @import("proxy.zig");
 const gateway = @import("gateway.zig");
+const preview_auth = @import("preview_auth.zig");
 const fd_t = linux.fd_t;
 
 pub const Family = enum { ip4, ip6 };
@@ -49,12 +50,21 @@ pub const Decision = union(enum) {
 pub const Decide = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, bytes: []const u8) Decision;
 
 pub const Limits = struct {
-    /// Connections whose request is still being read or answered here.
+    /// Connections whose request is still being read or answered here. A
+    /// newcomer to a full table closes the oldest that has not sent all of
+    /// its request, which need take no credentials to hold.
     heads: u16 = max_heads,
+    /// Of those, how many may have sent a head and still owe a login body.
+    bodies: u16 = 16,
     streams: u16 = max_streams,
     per_peck: u16 = 32,
+    /// Streams kept for pecks that have fewer than this many.
+    spare_streams: u16 = 8,
     /// Forwards waiting for a stream slot, and how long each may wait.
     queue: u16 = max_queued,
+    peck_queue: u16 = 224,
+    /// Waiting places kept for pecks that hold fewer than this many.
+    spare_queue: u16 = 16,
     queue_ms: u32 = 10_000,
     /// Absolute time for a client to send its request head (and login body).
     header_ms: u32 = 5000,
@@ -74,6 +84,8 @@ const head_max = gateway.max_head;
 /// A buffered request: the head limit plus room for the login body.
 const request_max = head_max + 1024;
 const id_max = 32;
+/// `Set-Cookie` fields passed on from one response.
+const max_cookies = 32;
 const reply_max = 64 * 1024;
 const accepts_per_pump = 32;
 const reply_ms = 5000;
@@ -125,6 +137,8 @@ const Conn = struct {
     /// `queued`: its peck was dropped.
     revoked: bool = false,
     deadline: u64 = 0,
+    /// `head`: the head is complete and the login body is not.
+    owes_body: bool = false,
     /// The request so far (`head`), or the reply being written (`reply`).
     buf: []u8 = &.{},
     len: usize = 0,
@@ -144,6 +158,8 @@ const Stream = struct {
     family: Family = .ip4,
     body_len: u64 = 0,
     head_only: bool = false,
+    /// Reached under the preview domain, not on `.localhost`.
+    public: bool = true,
     limits: Limits = .{},
     /// One allocation behind `id`, `head`, `early` and `ws_key`.
     mem: []u8 = &.{},
@@ -279,7 +295,7 @@ const Stream = struct {
             var none: NullSink = .{};
             _ = probe.feed(early, &none) catch return st.fail(bad_gateway);
         }
-        writeResponseHead(&w, buf[0..rh.head_len], rh, headers, st.head_only, st.port) catch return st.fail(bad_gateway);
+        writeResponseHead(&w, buf[0..rh.head_len], rh, headers, st.head_only, st.port, st.public) catch return st.fail(bad_gateway);
         if (!st.write(st.client, w.buffered())) return;
         switch (rh.framing) {
             .none => {},
@@ -565,8 +581,9 @@ fn nominated(hs: []const gateway.Header, name: []const u8) bool {
     return false;
 }
 
-/// Response headers that never reach the browser: hop-by-hop, framing,
-/// state and grants a peck may not set, and those we set ourselves.
+/// Response headers that never reach the browser as they are: hop-by-hop,
+/// framing, state and grants a peck may not set, and those we set ourselves.
+/// `Set-Cookie` is passed on only rewritten.
 const dropped = [_][]const u8{
     "connection",                   "keep-alive",                 "proxy-connection",
     "proxy-authenticate",           "proxy-authorization",        "proxy-authentication-info",
@@ -607,10 +624,19 @@ fn localRedirect(value: []const u8, port: u16, buf: *[64]u8) struct { []const u8
     return .{ "", value };
 }
 
-fn writeResponseHead(w: *std.Io.Writer, head: []const u8, rh: gateway.RespHead, hs: []const gateway.Header, head_only: bool, port: u16) std.Io.Writer.Error!void {
+fn writeResponseHead(w: *std.Io.Writer, head: []const u8, rh: gateway.RespHead, hs: []const gateway.Header, head_only: bool, port: u16, public: bool) std.Io.Writer.Error!void {
     const reason = head[9..std.mem.indexOf(u8, head, "\r\n").?];
     try w.print("HTTP/1.1 {s}{s}\r\n", .{ reason, if (reason.len == 3) " " else "" });
+    var cookies: usize = 0;
     for (hs) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "set-cookie")) {
+            if (cookies == max_cookies or nominated(hs, h.name)) continue;
+            var line: [preview_auth.max_set_cookie]u8 = undefined;
+            const value = preview_auth.rewriteSetCookie(h.value, public, &line) orelse continue;
+            try w.print("Set-Cookie: {s}\r\n", .{value});
+            cookies += 1;
+            continue;
+        }
         if (!forwarded(hs, h.name)) continue;
         var buf: [64]u8 = undefined;
         const prefix, const value = if (std.ascii.eqlIgnoreCase(h.name, "location")) localRedirect(h.value, port, &buf) else .{ "", h.value };
@@ -772,10 +798,25 @@ pub const Service = struct {
             any = true;
             var held: usize = 0;
             var free: ?*Conn = null;
+            // The oldest still sending its request, and one already answered.
+            var unsent: ?*Conn = null;
+            var answered: ?*Conn = null;
             for (s.conns) |*c| {
-                if (c.fd < 0) free = free orelse c else if (c.state != .queued) held += 1;
+                if (c.fd < 0) {
+                    free = free orelse c;
+                    continue;
+                }
+                if (c.state == .queued) continue;
+                held += 1;
+                if (c.state == .drain) answered = c;
+                if (c.state == .head and (unsent == null or c.deadline < unsent.?.deadline)) unsent = c;
             }
-            const conn = if (held < s.limits.heads) free else null;
+            var conn = if (held < s.limits.heads) free else null;
+            // Full: one that has not passed the gate makes room.
+            if (conn == null) if (unsent orelse answered) |old| {
+                s.close(old);
+                conn = old;
+            };
             const buf: ?[]u8 = if (conn != null) s.gpa.alloc(u8, request_max) catch null else null;
             if (buf) |b| {
                 conn.?.* = .{ .fd = fd, .buf = b, .deadline = after(s.limits.header_ms) };
@@ -857,11 +898,26 @@ pub const Service = struct {
                 // A queued request was complete once; it cannot grow.
                 if (c.state == .queued) return s.reply(c, bad_gateway);
                 if (c.len == c.buf.len) return s.reply(c, too_large);
-                if (eof) s.close(c);
+                if (eof) return s.close(c);
+                c.owes_body = true;
+                s.capBodies(c);
             },
             .reply => |r| s.reply(c, r),
             .forward => |job| s.forward(c, job),
         }
+    }
+
+    /// Close the oldest connection owing a login body when `newest` makes
+    /// one too many.
+    fn capBodies(s: *Service, newest: *const Conn) void {
+        var owing: usize = 0;
+        var oldest: ?*Conn = null;
+        for (s.conns) |*c| {
+            if (c.fd < 0 or c.state != .head or !c.owes_body) continue;
+            owing += 1;
+            if (c != newest and (oldest == null or c.deadline < oldest.?.deadline)) oldest = c;
+        }
+        if (owing > s.limits.bodies) if (oldest) |c| s.close(c);
     }
 
     /// Answer here and close. `data` is copied.
@@ -909,7 +965,9 @@ pub const Service = struct {
             total += 1;
             if (std.mem.eql(u8, st.id, id)) peck += 1;
         }
-        return free and total < s.limits.streams and peck < s.limits.per_peck;
+        // The last streams go only to pecks that have few.
+        return free and total < s.limits.streams and peck < s.limits.per_peck and
+            (peck < s.limits.spare_streams or total < s.limits.streams -| s.limits.spare_streams);
     }
 
     fn nextQueued(s: *Service, after_seq: u64) ?*Conn {
@@ -925,10 +983,15 @@ pub const Service = struct {
     fn queue(s: *Service, c: *Conn, id: []const u8) void {
         if (c.state == .queued) return;
         var queued: usize = 0;
+        var peck: usize = 0;
         for (s.conns) |*o| {
-            if (o.fd >= 0 and o.state == .queued) queued += 1;
+            if (o.fd < 0 or o.state != .queued) continue;
+            queued += 1;
+            if (std.mem.eql(u8, o.id_buf[0..o.id_len], id)) peck += 1;
         }
-        if (queued >= @min(s.limits.queue, max_queued)) return s.reply(c, busy);
+        // Likewise the last waiting places.
+        if (queued >= @min(s.limits.queue, max_queued) or peck >= s.limits.peck_queue or
+            (peck >= s.limits.spare_queue and queued >= s.limits.queue -| s.limits.spare_queue)) return s.reply(c, busy);
         const copy = s.gpa.dupe(u8, c.buf[0..c.len]) catch return s.reply(c, busy);
         s.gpa.free(c.buf);
         s.next_seq += 1;
@@ -988,6 +1051,7 @@ pub const Service = struct {
             .family = job.family,
             .body_len = job.body_len,
             .head_only = job.head_only,
+            .public = !preview_auth.isLocalRequest(c.buf[0..job.original_head_len]),
             .limits = s.limits,
             .mem = mem,
             .id = mem[0..head_at],
@@ -1213,7 +1277,8 @@ test "preview io: the declared body goes up exactly, a pipelined request never d
     try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 200 OK\r\n"));
     try testing.expect(std.mem.endsWith(u8, res, "\r\n\r\nok"));
     for ([_][]const u8{ "Content-Type: text/plain", "Content-Length: 2\r\n", "ETag: \"a\"", "X-Powered-By: vite", "Cache-Control: no-store", "Referrer-Policy: same-origin", "Cross-Origin-Resource-Policy: same-origin", "Cross-Origin-Opener-Policy: same-origin", "Origin-Agent-Cluster: ?1", "document-domain=()", "Connection: close" }) |want| try has(res, want);
-    for ([_][]const u8{ "Set-Cookie", "Access-Control", "X-Nominated", "Clear-Site-Data", "Alt-Svc", "X-Accel-Redirect", "Service-Worker", "Report-To", "public", "EXTRA" }) |bad| try lacks(res, bad);
+    try has(res, "Set-Cookie: __Host-pk-a=1; Path=/; Secure\r\n");
+    for ([_][]const u8{ "Access-Control", "X-Nominated", "Clear-Site-Data", "Alt-Svc", "X-Accel-Redirect", "Service-Worker", "Report-To", "public", "EXTRA" }) |bad| try lacks(res, bad);
     // The upstream connection is closed, with nothing more sent on it.
     try testing.expectEqualStrings("", try r.read(s, &in, null));
 }
@@ -1403,15 +1468,6 @@ test "preview io: slow, oversized and surplus clients are bounded; deinit leaks 
         defer proxy.closeFd(c3);
         const s3 = try r.accept(r.up.fd);
         defer proxy.closeFd(s3);
-        // The head cap refuses at once.
-        r.svc.limits.heads = 1;
-        r.svc.limits.header_ms = 5000;
-        const idle = try r.client("G");
-        defer proxy.closeFd(idle);
-        r.pump();
-        const c4 = try r.client("G");
-        defer proxy.closeFd(c4);
-        try has(try r.read(c4, &out, null), "HTTP/1.1 503 ");
         // Streams blocked on the dev server and a half-sent head are all
         // ended by deinit.
         try testing.expectEqual(@as(usize, 2), r.svc.live());
@@ -1566,4 +1622,146 @@ test "preview io: a request over the stream cap waits for a slot, and 503 only a
     for (0..20) |_| r.pump();
     r.svc.drop("a");
     try testing.expectEqual(@as(usize, 0), (try r.read(c4, &out, null)).len);
+}
+
+test "preview io: a dev server's cookies come back prefixed, by the host asked for, and bounded" {
+    var r = try Rig.init();
+    defer r.deinit();
+    const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: sid=1; Domain=example.com\r\n" ++
+        "set-cookie: __Host-pelican=evil; Path=/; Secure\r\nSet-Cookie: =__Host-pelican=x\r\nSet-Cookie2: old=1\r\n\r\nok";
+    var out: [16 * 1024]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "web.preview.example.com", "__Host-pk-" },
+        .{ "web-0123456789abcdef.localhost:41000", "pk-" },
+        // Only a local host name is two labels.
+        .{ "web.preview.localhost", "__Host-pk-" },
+    }) |case| {
+        var req: [128]u8 = undefined;
+        const c = try r.client(try std.fmt.bufPrint(&req, "GET / HTTP/1.1\r\nHost: {s}\r\n\r\n", .{case[0]}));
+        defer proxy.closeFd(c);
+        const s = try r.accept(r.up.fd);
+        var in: [1024]u8 = undefined;
+        _ = try r.read(s, &in, "\r\n\r\n");
+        try send(s, response);
+        _ = linux.shutdown(s, linux.SHUT.WR);
+        defer proxy.closeFd(s);
+        const res = try r.read(c, &out, null);
+        var want: [64]u8 = undefined;
+        try has(res, try std.fmt.bufPrint(&want, "\r\nSet-Cookie: {s}sid=1", .{case[1]}));
+        try has(res, try std.fmt.bufPrint(&want, "\r\nSet-Cookie: {s}__Host-pelican=evil", .{case[1]}));
+        try testing.expectEqual(2, std.mem.count(u8, res, "Set-Cookie"));
+        try lacks(res, "; Domain");
+    }
+    // Very many are cut off, and the response still arrives.
+    const res = try r.exchange("GET", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" ++ "Set-Cookie: a=1\r\n" ** 90 ++ "\r\nok", &out);
+    try testing.expectEqual(max_cookies, std.mem.count(u8, res, "Set-Cookie: __Host-pk-a=1"));
+    try testing.expect(std.mem.endsWith(u8, res, "\r\n\r\nok"));
+}
+
+test "preview io: a full table closes the oldest unanswered connection, not the newcomer" {
+    var r = try Rig.init();
+    defer r.deinit();
+    r.svc.limits.heads = 2;
+    var out: [4096]u8 = undefined;
+    const silent = try r.client("G");
+    defer proxy.closeFd(silent);
+    r.pump();
+    const half = try r.client("POST /login HTTP/1.1\r\n\r\nab");
+    defer proxy.closeFd(half);
+    r.pump();
+    const new = try r.client("GET /no HTTP/1.1\r\n\r\n");
+    defer proxy.closeFd(new);
+    try has(try r.read(new, &out, null), "HTTP/1.1 403 ");
+    try testing.expectEqualStrings("", try r.read(silent, &out, null));
+    try send(half, "cd");
+    try has(try r.read(half, &out, null), "abcd");
+    // Answered ones that linger make room too.
+    r.svc.limits.heads = 1;
+    const next = try r.client("GET /no HTTP/1.1\r\n\r\n");
+    defer proxy.closeFd(next);
+    try has(try r.read(next, &out, null), "HTTP/1.1 403 ");
+
+    // One that passed the gate is never closed for a newcomer.
+    r.svc.limits.per_peck = 1;
+    const running = try r.client("GET /?id=a HTTP/1.1\r\n\r\n");
+    defer proxy.closeFd(running);
+    const s1 = try r.accept(r.up.fd);
+    defer proxy.closeFd(s1);
+    const waiting = try r.client("GET /?id=a HTTP/1.1\r\n\r\n");
+    defer proxy.closeFd(waiting);
+    for (0..20) |_| r.pump();
+    for (0..4) |_| {
+        const more = try r.client("GET /no HTTP/1.1\r\n\r\n");
+        defer proxy.closeFd(more);
+        try has(try r.read(more, &out, null), "HTTP/1.1 403 ");
+    }
+    try testing.expect(!readable(waiting, 0) and !readable(running, 0));
+    try testing.expectEqual(@as(usize, 1), r.svc.live());
+}
+
+test "preview io: connections waiting for a login body are capped, oldest first" {
+    var r = try Rig.init();
+    defer r.deinit();
+    try testing.expectEqual(16, r.svc.limits.bodies);
+    r.svc.limits.bodies = 2;
+    var out: [4096]u8 = undefined;
+    const head = try r.client("G");
+    defer proxy.closeFd(head);
+    var c: [3]fd_t = undefined;
+    for (&c) |*fd| {
+        fd.* = try r.client("POST /login HTTP/1.1\r\n\r\nab");
+        for (0..5) |_| r.pump();
+    }
+    defer for (c) |fd| proxy.closeFd(fd);
+    try testing.expectEqualStrings("", try r.read(c[0], &out, null));
+    for (c[1..]) |fd| {
+        try send(fd, "cd");
+        try has(try r.read(fd, &out, null), "abcd");
+    }
+    // A head still arriving is not one of them.
+    try testing.expect(!readable(head, 0));
+}
+
+test "preview io: two pecks cannot take every stream and waiting place" {
+    // Any two stop short of both tables, whatever the order they fill in.
+    const d: Limits = .{};
+    try testing.expect(d.per_peck + d.spare_streams <= d.streams - d.spare_streams);
+    try testing.expect(d.peck_queue + d.spare_queue <= d.queue - d.spare_queue);
+
+    var r = try Rig.init();
+    defer r.deinit();
+    r.svc.limits.streams = 4;
+    r.svc.limits.per_peck = 2;
+    r.svc.limits.spare_streams = 1;
+    r.svc.limits.queue = 4;
+    r.svc.limits.peck_queue = 2;
+    r.svc.limits.spare_queue = 1;
+    var out: [4096]u8 = undefined;
+    var open: [10]fd_t = @splat(-1);
+    var up: [4]fd_t = @splat(-1);
+    defer for (open ++ up) |fd| proxy.closeFd(fd);
+    var n: usize = 0;
+    var streams: usize = 0;
+    const Want = enum { stream, wait, refused };
+    for ([_]struct { []const u8, Want }{
+        .{ "a", .stream }, .{ "a", .stream }, .{ "a", .wait },    .{ "a", .wait },   .{ "a", .refused },
+        .{ "b", .stream }, .{ "b", .wait },   .{ "b", .refused },
+        // Room is left for a third, running and waiting.
+        .{ "c", .stream }, .{ "c", .wait },
+    }) |step| {
+        var req: [64]u8 = undefined;
+        open[n] = try r.client(try std.fmt.bufPrint(&req, "GET /?id={s} HTTP/1.1\r\n\r\n", .{step[0]}));
+        switch (step[1]) {
+            .stream => {
+                up[streams] = try r.accept(r.up.fd);
+                streams += 1;
+            },
+            .wait => {
+                for (0..20) |_| r.pump();
+                try testing.expect(!readable(open[n], 0) and !readable(r.up.fd, 0));
+            },
+            .refused => try has(try r.read(open[n], &out, null), "HTTP/1.1 503 "),
+        }
+        n += 1;
+    }
 }
