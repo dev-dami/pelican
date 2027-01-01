@@ -7,8 +7,10 @@
 # setup finds a claude that is not on the service's PATH, status and config
 # set are quiet, run says how to leave, a later run says the peck's copy is
 # old, apply works twice and its second work merges on top of the first, allow
-# and rm answer, errors use public names, and ssh's "Shared connection ...
-# closed." never reaches the user.
+# and rm answer, errors use public names, ssh's "Shared connection ... closed."
+# never reaches the user, apply never moves a branch the user or a worktree is
+# using and never drops a commit Claude made in the peck, and no escape
+# sequence reaches the terminal.
 #
 # Creates: a mktemp dir under /tmp, cgroup
 # /sys/fs/cgroup/pelican-test-pecksedges-<pid> and a throwaway sshd. Removes
@@ -259,18 +261,19 @@ git branch -q -f "$branch" "$keep"
 
 # A branch a second worktree is rebasing is in use there, even though `git
 # worktree list` shows that worktree as detached. The branch itself has not
-# moved: a rebase only moves it at the end.
+# moved: a rebase only moves it at the end. The path holds a space, as a
+# worktree's path may.
 peck 'echo rebasing >>/workspace/notes.txt'
 held="$(git rev-parse "$branch")"
-git worktree add -q "$work/wt-rb" "$branch"
-GIT_SEQUENCE_EDITOR=true git -C "$work/wt-rb" rebase -i --exec false HEAD~1 >/dev/null 2>&1
-rbdir="$(git -C "$work/wt-rb" rev-parse --absolute-git-dir)"
+git worktree add -q "$work/wt rb" "$branch"
+GIT_SEQUENCE_EDITOR=true git -C "$work/wt rb" rebase -i --exec false HEAD~1 >/dev/null 2>&1
+rbdir="$(git -C "$work/wt rb" rev-parse --absolute-git-dir)"
 check "3: the second worktree is mid-rebase (control)" eval '[[ -d "$rbdir/rebase-merge" || -d "$rbdir/rebase-apply" ]]'
 out="$(C apply 2>&1)"; rc=$?
 check "3: a branch a worktree is rebasing is not moved" \
   eval '[[ $rc -eq 1 && $(git rev-parse "$branch") == "$held" ]] && has "checked out"'
-git -C "$work/wt-rb" rebase --abort >/dev/null 2>&1
-git worktree remove -f "$work/wt-rb"
+git -C "$work/wt rb" rebase --abort >/dev/null 2>&1
+git worktree remove -f "$work/wt rb"
 
 # The same for a worktree mid-bisect, which git records in BISECT_START.
 peck 'echo bisecting >>/workspace/notes.txt'
