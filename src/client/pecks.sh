@@ -541,6 +541,10 @@ note_copy() {
 			old_tree=
 			[ ! -e "$trees_file" ] || IFS= read -r old_tree <"$trees_file" || old_tree=
 			printf '%s %s\n' "$sent" "$old_tree" >>"$tmp/pending.left" || die 'cannot write a temporary file'
+			# Both are noted before the base changes: a run that ends here loses neither.
+			{ cat -- "$tmp/pending.left" && printf '%s %s\n' "$1" "$2"; } >"$tmp/pending.both" ||
+				die 'cannot write a temporary file'
+			save_text "$pending_file" "$tmp/pending.both" || die "cannot write $pending_file"
 		fi
 		save_line "$base_file" "$1" || die "cannot write $base_file"
 		# An older script noted no tree beside the commit.
@@ -703,6 +707,7 @@ cmd_run() {
 		if remote put "$id" <"$tmp/send.bundle" >/dev/null 2>"$tmp/put.err"; then
 			settle "$snap"
 		else
+			put_status=$?
 			# The server keeps two copies from mixing. If the peck now has
 			# work, another run (or this one, unanswered) finished the copy.
 			open_peck
@@ -712,7 +717,8 @@ cmd_run() {
 				exit 1
 			fi
 			settle "$peck_base"
-			[ "$peck_base" = "$snap" ] || drop_refused "$snap" "$peck_base"
+			# 255 is ssh's own: no verdict came, and the copy may still be on its way.
+			[ "$peck_base" = "$snap" ] || [ "$put_status" -eq 255 ] || drop_refused "$snap" "$peck_base"
 		fi
 	else
 		settle "$peck_base"
