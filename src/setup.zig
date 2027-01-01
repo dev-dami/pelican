@@ -23,6 +23,7 @@ const fsx = @import("daemon/fsx.zig");
 const server = @import("daemon/server.zig");
 const agents = @import("platform/agents.zig");
 const preview = @import("daemon/preview.zig");
+const platform = @import("platform/root.zig");
 
 pub const usage_text = "usage: pelican setup [--key-file PATH]";
 
@@ -90,7 +91,7 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     // The daemon turns previews off for a domain it cannot use, so say it now.
     const domain = ctx.env.get("PELICAN_PREVIEW_DOMAIN") orelse "";
     if (domain.len > 0 and !preview.validDomain(ctx.gpa, domain)) {
-        try ctx.err.print("pelican setup: PELICAN_PREVIEW_DOMAIN is not a domain name (give your base domain, such as example.com, without preview.); no key taken\n", .{});
+        try ctx.err.print("pelican setup: PELICAN_PREVIEW_DOMAIN is not a domain name (give a separate domain that hosts nothing else, not a subdomain of your site, and leave out preview.); no key taken\n", .{});
         return exit.failure;
     }
 
@@ -143,7 +144,12 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         .missing => try ctx.err.print("pelican setup: Claude Code is not installed. Run `{s}`, then `pelican setup` again\n", .{install_claude}),
     }
     try ctx.err.print("pelican setup: next: `pelican config reload` if the daemon is running, else `systemctl enable --now pelican`\n", .{});
-    try writePreviewHelp(ctx.err, domain);
+    // The daemon makes the run dir 0755 as root, 0700 otherwise, and puts the
+    // preview socket accordingly.
+    const mode = platform.detectMode();
+    const run_dir = ctx.env.get("PELICAN_RUN_DIR") orelse "";
+    const socket = try preview.socketPath(arena, if (run_dir.len > 0) run_dir else (try platform.resolvePaths(arena, mode, ctx.env)).run_dir, mode == .root);
+    try writePreviewHelp(ctx.err, domain, socket);
     return exit.ok;
 }
 
@@ -151,11 +157,19 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
 
 /// What to paste so that `pelican preview` gives an https link. Setup changes
 /// no service, DNS, certificate or web server itself. An empty `domain` prints
-/// `example.com` for the reader to replace.
-pub fn writePreviewHelp(w: *std.Io.Writer, domain: []const u8) !void {
+/// `example.com` for the reader to replace. `socket` is where the daemon
+/// listens once it has the domain.
+pub fn writePreviewHelp(w: *std.Io.Writer, domain: []const u8, socket: []const u8) !void {
     const name = if (domain.len > 0) domain else "example.com";
     try w.writeAll("\npelican setup: optional: https links for `pelican preview`, which also open on a phone\n");
-    if (domain.len == 0) try w.writeAll("Replace example.com below with your own domain.\n");
+    try w.writeAll(
+        \\Use a separate domain that hosts nothing else (for example one bought just for
+        \\this), not a subdomain of your site. A preview runs the peck's code in your
+        \\browser, and under your site's domain it could get past your sites' cookie and
+        \\SameSite protection. Setup cannot check this.
+        \\
+    );
+    if (domain.len == 0) try w.writeAll("Replace example.com below with that domain.\n");
     try w.print(
         \\
         \\1. Give the Pelican daemon this variable when it starts, then restart it
@@ -168,11 +182,15 @@ pub fn writePreviewHelp(w: *std.Io.Writer, domain: []const u8) !void {
         \\4. Add one of the two web server blocks below.
         \\5. Run `pelican preview`. Run it again for a link for another device.
         \\
+        \\With the variable set, the daemon listens on the Unix socket
+        \\{[socket]s}
+        \\as soon as it starts. The web server must run on this machine.
+        \\
         \\Caddy (Caddyfile):
         \\
         \\*.preview.{[name]s} {{
         \\    tls /path/to/fullchain.pem /path/to/privkey.pem
-        \\    reverse_proxy 127.0.0.1:{[port]d} {{
+        \\    reverse_proxy unix/{[socket]s} {{
         \\        flush_interval -1
         \\    }}
         \\}}
@@ -194,7 +212,7 @@ pub fn writePreviewHelp(w: *std.Io.Writer, domain: []const u8) !void {
         \\    access_log off;
         \\    client_max_body_size 16m;
         \\    location / {{
-        \\        proxy_pass http://127.0.0.1:{[port]d};
+        \\        proxy_pass http://unix:{[socket]s};
         \\        proxy_http_version 1.1;
         \\        proxy_set_header Host $http_host;
         \\        proxy_set_header Upgrade $http_upgrade;
@@ -205,7 +223,7 @@ pub fn writePreviewHelp(w: *std.Io.Writer, domain: []const u8) !void {
         \\    }}
         \\}}
         \\
-    , .{ .name = name, .port = preview.domain_port });
+    , .{ .name = name, .socket = socket });
 }
 
 // ---------------------------------------------------------------- host
@@ -986,18 +1004,24 @@ test "peck setup: installKey writes 0600 and refuses an unsafe existing target" 
 test "peck setup: the preview snippets use the given domain, or mark example.com for replacement" {
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writePreviewHelp(&w, "dev.test");
+    const socket = "/run/pelican/preview.sock";
+    try writePreviewHelp(&w, "dev.test", socket);
     for ([_][]const u8{
         "Environment=PELICAN_PREVIEW_DOMAIN=dev.test\n",
-        "*.preview.dev.test {\n    tls /path/to/fullchain.pem /path/to/privkey.pem\n    reverse_proxy 127.0.0.1:18787 {\n        flush_interval -1\n",
+        "*.preview.dev.test {\n    tls /path/to/fullchain.pem /path/to/privkey.pem\n    reverse_proxy unix//run/pelican/preview.sock {\n        flush_interval -1\n",
         "map $http_upgrade $pelican_connection {",
         "server_name *.preview.dev.test;",
+        "proxy_pass http://unix:/run/pelican/preview.sock;\n",
         "proxy_set_header Host $http_host;",
+        "listens on the Unix socket\n/run/pelican/preview.sock\n",
+        "Use a separate domain that hosts nothing else",
+        "not a subdomain of your site",
     }) |want| try testing.expect(std.mem.indexOf(u8, w.buffered(), want) != null);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "example.com") == null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "127.0.0.1") == null);
 
     w.end = 0;
-    try writePreviewHelp(&w, "");
+    try writePreviewHelp(&w, "", socket);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "Replace example.com") != null);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "server_name *.preview.example.com;") != null);
 }

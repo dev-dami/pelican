@@ -1,8 +1,13 @@
 //! preview: lets a peck's owner open its running dev server in a browser.
 //!
 //! `peck.preview` registers the port with `preview_auth` (who may reach it)
-//! and one daemon-owned loopback listener, carried by `preview_io`. The
-//! gate's routes are the only registry, and all of it is in memory.
+//! and one daemon-owned listener, carried by `preview_io`. The gate's routes
+//! are the only registry, and all of it is in memory.
+//!
+//! With a preview domain the listener is a Unix socket for the TLS edge, made
+//! when the daemon starts, in a directory only the daemon's user can write, so
+//! no other user can ever hold its name. Without one it is a free loopback TCP
+//! port, made at the first preview.
 //!
 //! Everything here runs on the daemon thread. Only a request the gate says to
 //! forward may wake or enter a peck, and only after its owner, marker, launch
@@ -13,6 +18,7 @@ const egress = @import("../egress/root.zig");
 const preview_io = @import("../egress/preview_io.zig");
 const client_peck = @import("../client/peck.zig");
 const fsx = @import("fsx.zig");
+const rundir = @import("rundir.zig");
 const be = @import("backend.zig");
 const protocol = @import("../protocol/root.zig");
 const net_mod = @import("net.zig");
@@ -24,9 +30,13 @@ const Modules = @import("modules.zig").Modules;
 const auth = egress.preview_auth;
 const NsId = egress.proxy.NsId;
 
-/// The listener's port when a preview domain is set: the TLS edge in front
-/// needs one it can name. Without a domain the port is any free one.
-pub const domain_port: u16 = 18787;
+/// The socket a TLS edge talks to when a preview domain is set.
+pub const socket_name = "preview.sock";
+/// What the gate records as the port of a domain's link: browsers reach the
+/// edge on 443, and the socket behind it has no port.
+const public_port: u16 = 443;
+/// The most a Unix socket's address holds, less its NUL.
+const socket_path_max = @typeInfo(@FieldType(linux.sockaddr.un, "path")).array.len - 1;
 /// Dev servers' usual ports: the tie-break when several ports listen.
 const dev_ports = [_]u16{ 3000, 4173, 5173, 8000, 8080 };
 /// Pelican's own listeners inside a peck are never previewed.
@@ -43,7 +53,7 @@ pub const State = struct {
     domain: []u8 = &.{},
     /// It was set to something that is not a domain: no previews.
     bad_domain: bool = false,
-    /// Made by the first registration.
+    /// Made at startup with a domain, else by the first registration.
     run: ?*Run = null,
     wake: WakeFn = wakePeck,
 };
@@ -52,8 +62,21 @@ const Run = struct {
     gate: auth.Gate = .{},
     service: preview_io.Service,
     port: u16,
+    /// The Unix socket the service listens on; null for a loopback port.
+    socket: ?Socket = null,
     /// Beside each gate route: when its first session runs out.
     watch: [auth.max_routes]Watch = @splat(.{}),
+};
+
+/// The directory the socket was bound in, and the inode to remove from it.
+const Socket = struct {
+    dir: i32,
+    id: rundir.Identity,
+
+    fn remove(s: Socket) void {
+        _ = rundir.unlinkIfOurs(s.dir, socket_name, s.id);
+        fsx.closeFd(s.dir);
+    }
 };
 
 const Watch = struct {
@@ -64,14 +87,19 @@ const Watch = struct {
 
 // ---- setup and teardown --------------------------------------------------------
 
-/// Take the startup environment's domain. One that is not a domain name turns
-/// previews off; the daemon runs on.
+/// Take the startup environment's domain and make its socket. A domain that is
+/// not a domain name turns previews off; either way the daemon runs on.
 pub fn configure(m: *Modules, domain: []const u8) void {
     const s = &m.net.preview;
     if (domain.len == 0) return;
     if (validDomain(m.gpa, domain)) {
         if (m.gpa.dupe(u8, domain)) |d| {
             s.domain = d;
+            var ar = std.heap.ArenaAllocator.init(m.gpa);
+            defer ar.deinit();
+            var why: []const u8 = "out of memory";
+            _ = start(m, ar.allocator(), &why) catch
+                m.say("preview: ERROR: preview links will not work: cannot listen on {s}", .{why});
             return;
         } else |_| {}
     }
@@ -79,14 +107,14 @@ pub fn configure(m: *Modules, domain: []const u8) void {
     m.say("preview: {s}; previews are off", .{bad_domain_why});
 }
 
-const bad_domain_why = "PELICAN_PREVIEW_DOMAIN is not a domain name (give your base domain, such as example.com, without preview.)";
+const bad_domain_why = "PELICAN_PREVIEW_DOMAIN is not a domain name (give a separate domain that hosts nothing else, not a subdomain of your site, and leave out preview.)";
 
 /// Asks the gate itself, with the longest peck ID there can be.
 pub fn validDomain(gpa: std.mem.Allocator, domain: []const u8) bool {
     const g = gpa.create(auth.Gate) catch return false;
     defer gpa.destroy(g);
     g.* = .{};
-    const url = g.issue(gpa, .{ .id = "a" ** 32, .owner = 0, .ns = .{ .dev = 0, .ino = 0 }, .port = 1, .family = .ip4, .domain = domain, .listener_port = domain_port }, 0) catch return false;
+    const url = g.issue(gpa, .{ .id = "a" ** 32, .owner = 0, .ns = .{ .dev = 0, .ino = 0 }, .port = 1, .family = .ip4, .domain = domain, .listener_port = public_port }, 0) catch return false;
     gpa.free(url);
     return true;
 }
@@ -95,6 +123,7 @@ pub fn deinit(m: *Modules) void {
     const s = &m.net.preview;
     if (s.run) |r| {
         r.service.deinit();
+        if (r.socket) |k| k.remove();
         m.gpa.destroy(r);
     }
     m.gpa.free(s.domain);
@@ -313,9 +342,13 @@ fn registerInner(m: *Modules, a: std.mem.Allocator, name: []const u8, want: ?u16
         .fail => |why| return refuse(protocol.code.invalid_state, why),
     };
 
-    const run = s.run orelse start(m) catch |e| {
-        m.say("preview: cannot listen on 127.0.0.1:{d}: {s}", .{ listenPort(s), @errorName(e) });
-        return refuse(protocol.code.internal, try std.fmt.allocPrint(a, "the preview listener could not be opened on 127.0.0.1:{d} ({s})", .{ listenPort(s), @errorName(e) }));
+    var why: []const u8 = "";
+    const run = s.run orelse start(m, a, &why) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Failed => {
+            m.say("preview: cannot listen on {s}", .{why});
+            return refuse(protocol.code.internal, try std.fmt.allocPrint(a, "the preview listener could not be opened on {s}", .{why}));
+        },
     };
     // The gate revokes a changed target's logins; its streams go here.
     for (&run.gate.routes) |*route| {
@@ -332,23 +365,96 @@ fn registerInner(m: *Modules, a: std.mem.Allocator, name: []const u8, want: ?u16
     return .{ .ok = url };
 }
 
-fn listenPort(s: *const State) u16 {
-    return if (s.domain.len > 0) domain_port else 0;
-}
+const Listener = struct { fd: i32, port: u16, socket: ?Socket = null };
+const ListenError = error{ Failed, OutOfMemory };
 
-/// Bind the one listener. A failure is tried again by the next registration.
-fn start(m: *Modules) !*Run {
-    var port = listenPort(&m.net.preview);
-    const fd = try net_mod.listenLoopback(&port);
+/// Make the one listener: the socket with a domain, else a free loopback port.
+/// `why` (in `a`) names what could not be listened on. A failure is tried
+/// again by the next registration.
+fn start(m: *Modules, a: std.mem.Allocator, why: *[]const u8) ListenError!*Run {
+    const l = if (m.net.preview.domain.len > 0) try openSocket(m, a, why) else try openPort(a, why);
+    errdefer if (l.socket) |k| k.remove();
     const run = m.gpa.create(Run) catch |e| {
-        fsx.closeFd(fd);
+        fsx.closeFd(l.fd);
         return e;
     };
     errdefer m.gpa.destroy(run);
     // `init` owns the fd, even on error.
-    run.* = .{ .service = try preview_io.Service.init(m.gpa, fd), .port = port };
+    run.* = .{ .service = try preview_io.Service.init(m.gpa, l.fd), .port = l.port, .socket = l.socket };
     m.net.preview.run = run;
     return run;
+}
+
+fn openPort(a: std.mem.Allocator, why: *[]const u8) ListenError!Listener {
+    var port: u16 = 0;
+    const fd = net_mod.listenLoopback(&port) catch |e| {
+        why.* = try std.fmt.allocPrint(a, "127.0.0.1: {s}", .{@errorName(e)});
+        return error.Failed;
+    };
+    return .{ .fd = fd, .port = port };
+}
+
+/// Where the socket goes. A web server runs as another user: in the daemon's
+/// run dir when others can enter that, else in a directory of its own beside it.
+pub fn socketPath(a: std.mem.Allocator, run_dir: []const u8, others_enter: bool) error{OutOfMemory}![]u8 {
+    if (others_enter) return std.fs.path.join(a, &.{ run_dir, socket_name });
+    return std.fmt.allocPrint(a, "{s}-preview/" ++ socket_name, .{std.mem.trimEnd(u8, run_dir, "/")});
+}
+
+/// Anyone may connect (the login decides who gets in); only the daemon's user
+/// can write the directory, so only it can put something at that name.
+fn openSocket(m: *Modules, a: std.mem.Allocator, why: *[]const u8) ListenError!Listener {
+    const st = fsx.fstat(m.run_fd) catch {
+        why.* = try std.fmt.allocPrint(a, "a socket: the run dir {s} cannot be checked", .{m.paths.run_dir});
+        return error.Failed;
+    };
+    const beside = st.mode & 0o001 != 0;
+    const path = try socketPath(a, m.paths.run_dir, beside);
+    var reason: []const u8 = "";
+    const bound = bindAt(m, path, beside, &reason) catch {
+        why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ path, reason });
+        return error.Failed;
+    };
+    if (closedAncestor(path)) |dir|
+        m.say("preview: WARNING: a web server running as another user cannot reach {s}: {s} is closed to it", .{ path, dir });
+    return bound;
+}
+
+fn bindAt(m: *Modules, path: []const u8, beside: bool, why: *[]const u8) error{Failed}!Listener {
+    if (path.len > socket_path_max) {
+        why.* = "longer than a Unix socket's name may be; use a shorter run directory";
+        return error.Failed;
+    }
+    const dir = if (beside) dup: {
+        const rc = linux.fcntl(m.run_fd, linux.F.DUPFD_CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) {
+            why.* = "out of file descriptors";
+            return error.Failed;
+        }
+        break :dup @as(i32, @intCast(rc));
+    } else fsx.openTrustedDir(std.fs.path.dirname(path).?, 0o755, true, why) catch return error.Failed;
+    errdefer fsx.closeFd(dir);
+    const bound = rundir.bindSocketAs(dir, socket_name, 0o666, null) catch |e| {
+        why.* = switch (e) {
+            error.SocketPathTaken => "something that is not a socket has that name; remove it",
+            error.AlreadyRunning => "another program already answers on it",
+            else => @errorName(e),
+        };
+        return error.Failed;
+    };
+    return .{ .fd = bound.listen_fd, .port = public_port, .socket = .{ .dir = dir, .id = bound.socket } };
+}
+
+/// The nearest directory above `path` that other users cannot enter, if any.
+fn closedAncestor(path: []const u8) ?[]const u8 {
+    var next = std.fs.path.dirname(path);
+    while (next) |dir| : (next = std.fs.path.dirname(dir)) {
+        var buf: [socket_path_max + 1]u8 = undefined;
+        const z = std.fmt.bufPrintZ(&buf, "{s}", .{dir}) catch return null;
+        const st = (fsx.lstatAt(linux.AT.FDCWD, z) catch return null) orelse return null;
+        if (st.mode & 0o001 == 0) return dir;
+    }
+    return null;
 }
 
 // ---- serving -------------------------------------------------------------------
@@ -530,6 +636,128 @@ test "preview daemon: a domain that is not one turns previews off" {
     for ([_][]const u8{ "a..b", "example.com.", "ex ample.com", "x:1", "a" ** 250 }) |d| try testing.expect(!validDomain(testing.allocator, d));
 }
 
+test "preview daemon: the socket goes in the run dir if others can enter it, else beside it" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try testing.expectEqualStrings("/run/pelican/preview.sock", try socketPath(a, "/run/pelican", true));
+    try testing.expectEqualStrings("/run/user/7/pelican-preview/preview.sock", try socketPath(a, "/run/user/7/pelican/", false));
+}
+
+test "preview daemon: a domain listens on a Unix socket at startup, no domain on nothing yet" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const opts: modules.Settings = .{ .probe_rung = false, .use_cgroup = false };
+    {
+        const m = try modules.testModules(a, "", opts);
+        defer modules.dropTestModules(m);
+        try testing.expect(m.net.preview.run == null);
+        try testing.expect(try statOf(try ownSocketPath(a, m)) == null);
+    }
+    var with = opts;
+    with.preview_domain = "dev.test";
+    const m = try modules.testModules(a, "", with);
+    defer modules.dropTestModules(m);
+    const run = m.net.preview.run.?;
+    try testing.expect(run.socket != null);
+    const path = try ownSocketPath(a, m);
+    const sock = (try statOf(path)).?;
+    try testing.expect(linux.S.ISSOCK(sock.mode));
+    try testing.expectEqual(@as(u32, 0o666), sock.mode & 0o7777);
+    const dir = (try statOf(try a.dupeZ(u8, std.fs.path.dirname(path).?))).?;
+    try testing.expectEqual(@as(u32, 0o755), dir.mode & 0o7777);
+    try testing.expectEqual(linux.geteuid(), dir.uid);
+
+    // It answers before any preview was asked for.
+    const c = try connectUnix(path);
+    defer fsx.closeFd(c);
+    const req = "GET / HTTP/1.1\r\nHost: x.preview.dev.test\r\n\r\n";
+    try testing.expectEqual(req.len, linux.write(c, req, req.len));
+    for (0..2000) |_| {
+        _ = pump(m, a);
+        if (readable(c, 2)) break;
+    }
+    var buf: [512]u8 = undefined;
+    const n = linux.read(c, &buf, buf.len);
+    try testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 404 "));
+
+    // A stopping daemon takes its socket with it.
+    deinit(m);
+    try testing.expect(try statOf(path) == null);
+}
+
+test "preview daemon: a run dir others can enter holds the socket itself" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmod(m.run_fd, 0o755)));
+    configure(m, "dev.test");
+    try testing.expect(m.net.preview.run.?.socket != null);
+    const path = try a.dupeZ(u8, try socketPath(a, m.paths.run_dir, true));
+    try testing.expect(linux.S.ISSOCK((try statOf(path)).?.mode));
+    try testing.expect(try statOf(try ownSocketPath(a, m)) == null);
+}
+
+test "preview daemon: a stale socket is replaced" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+    const path = try ownSocketPath(a, m);
+    const dfd = try fsx.openTrustedDir(std.fs.path.dirname(path).?, 0o755, true, null);
+    defer fsx.closeFd(dfd);
+    // What a killed daemon leaves: the name, with nothing listening.
+    fsx.closeFd((try rundir.bindSocketAs(dfd, socket_name, 0o666, null)).listen_fd);
+    try testing.expectError(error.Connect, connectUnix(path));
+    configure(m, "dev.test");
+    try testing.expect(m.net.preview.run != null);
+    fsx.closeFd(try connectUnix(path));
+}
+
+test "preview daemon: a name taken by something else, or an unsafe directory, is left alone" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+    const path = try ownSocketPath(a, m);
+    const dir = try a.dupeZ(u8, std.fs.path.dirname(path).?);
+    const dfd = try fsx.openTrustedDir(dir, 0o755, true, null);
+    defer fsx.closeFd(dfd);
+    var why: []const u8 = "";
+
+    // A file at the name: the daemon runs on and says so.
+    const file = linux.openat(dfd, socket_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+    fsx.closeFd(@intCast(file));
+    configure(m, "dev.test");
+    try testing.expect(m.net.preview.run == null);
+    try testing.expectError(error.Failed, start(m, a, &why));
+    try testing.expect(std.mem.indexOf(u8, why, path) != null);
+    try testing.expect(std.mem.indexOf(u8, why, "not a socket") != null);
+    try testing.expect(linux.S.ISREG((try statOf(path)).?.mode));
+    _ = linux.unlinkat(dfd, socket_name, 0);
+
+    // Something listening there is not replaced.
+    const other = try rundir.bindSocketAs(dfd, socket_name, 0o666, null);
+    try testing.expectError(error.Failed, start(m, a, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "already answers") != null);
+    try testing.expect(other.socket.ino == (try statOf(path)).?.ino);
+    fsx.closeFd(other.listen_fd);
+    _ = linux.unlinkat(dfd, socket_name, 0);
+
+    // A directory others can write could hand them the name.
+    _ = linux.fchmod(dfd, 0o777);
+    try testing.expectError(error.Failed, start(m, a, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "writable") != null);
+    try testing.expect(try statOf(path) == null);
+    _ = linux.fchmod(dfd, 0o755);
+    _ = try start(m, a, &why);
+}
+
 // A real peck-like namespace: needs root.
 
 var wakes: u32 = 0;
@@ -552,6 +780,32 @@ fn readable(fd: i32, ms: i32) bool {
 
 fn ok(rc: usize) bool {
     return linux.errno(rc) == .SUCCESS;
+}
+
+fn connectPort(port: u16) !i32 {
+    const fd: i32 = @intCast(linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    errdefer fsx.closeFd(fd);
+    const sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (!ok(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in)))) return error.Connect;
+    return fd;
+}
+
+fn connectUnix(path: []const u8) !i32 {
+    const fd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    errdefer fsx.closeFd(fd);
+    var sa: linux.sockaddr.un = .{ .path = @splat(0) };
+    @memcpy(sa.path[0..path.len], path);
+    if (!ok(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.un)))) return error.Connect;
+    return fd;
+}
+
+/// Where a test daemon's socket is: its run dir is 0700, so beside it.
+fn ownSocketPath(a: std.mem.Allocator, m: *Modules) ![:0]const u8 {
+    return a.dupeZ(u8, try socketPath(a, m.paths.run_dir, false));
+}
+
+fn statOf(path: [:0]const u8) !?fsx.Stat {
+    return fsx.lstatAt(linux.AT.FDCWD, path);
 }
 
 const Rig = struct {
@@ -648,10 +902,11 @@ const Rig = struct {
     }
 
     fn client(r: *Rig, data: []const u8) !i32 {
-        const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-        const fd: i32 = @intCast(rc);
-        const sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, r.m.net.preview.run.?.port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
-        if (!ok(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in)))) return error.Connect;
+        const run = r.m.net.preview.run.?;
+        const fd = if (run.socket != null)
+            try connectUnix(try ownSocketPath(r.ar.allocator(), r.m))
+        else
+            try connectPort(run.port);
         if (linux.write(fd, data.ptr, data.len) != data.len) return error.Send;
         return fd;
     }
@@ -701,8 +956,9 @@ const Rig = struct {
 
     fn login(r: *Rig, url: []const u8) !Browser {
         const a = r.ar.allocator();
-        const host_end = std.mem.indexOfPos(u8, url, "http://".len, "/").?;
-        const host = url["http://".len..host_end];
+        const start_at = std.mem.indexOf(u8, url, "://").? + "://".len;
+        const host_end = std.mem.indexOfPos(u8, url, start_at, "/").?;
+        const host = url[start_at..host_end];
         const origin = url[0..host_end];
         const token = url[std.mem.indexOfScalar(u8, url, '#').? + 1 ..];
         const c = try r.client(try std.fmt.allocPrint(a, "POST /.pelican/login HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {d}\r\n\r\n{s}", .{ host, origin, token.len, token }));
@@ -895,4 +1151,31 @@ test "preview daemon: 200 requests at once all answer 200 (real, root)" {
     for (&got, lens) |*buf, len| try testing.expect(std.mem.startsWith(u8, buf[0..len], "HTTP/1.1 200 "));
     // A queued request is judged, and wakes, once more when its turn comes.
     try testing.expect(wakes >= n);
+}
+
+test "preview daemon: a domain link signs in over the socket, and preview says why there is none (real, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var r = try Rig.init();
+    defer r.deinit();
+    const a = r.ar.allocator();
+    try r.hold(r.ns);
+    const path = try ownSocketPath(a, r.m);
+    const dfd = try fsx.openTrustedDir(std.fs.path.dirname(path).?, 0o755, true, null);
+    defer fsx.closeFd(dfd);
+    const file = linux.openat(dfd, socket_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+    fsx.closeFd(@intCast(file));
+    configure(r.m, "dev.test");
+    const why = register(r.m, a, Rig.name, null).fail.message;
+    try testing.expect(std.mem.indexOf(u8, why, path) != null);
+    try testing.expect(std.mem.indexOf(u8, why, "not a socket") != null);
+    _ = linux.unlinkat(dfd, socket_name, 0);
+
+    const url = register(r.m, a, Rig.name, null).ok;
+    try testing.expect(std.mem.startsWith(u8, url, "https://pv1.preview.dev.test/.pelican/login#"));
+    const b = try r.login(url);
+    var up: [4096]u8 = undefined;
+    var down: [4096]u8 = undefined;
+    const sent, const res = try r.exchange(try r.get(b, "/app"), plain_ok, &up, &down);
+    try testing.expect(std.mem.startsWith(u8, sent, "GET /app HTTP/1.1\r\nHost: localhost:5173\r\n"));
+    try testing.expect(std.mem.endsWith(u8, res, "hi"));
 }

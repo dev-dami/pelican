@@ -454,6 +454,10 @@ pub const commands = [_]Command{
     \\it is a localhost address: over ssh, leave the command running while
     \\you look, and press Ctrl-C to close it.
     \\
+    \\For PELICAN_PREVIEW_DOMAIN, use a separate domain that hosts nothing
+    \\else (for example one bought just for this), not a subdomain of your
+    \\site: a peck's pages there could get past your sites' cookie protection.
+    \\
     },
     .{ .name = "rm", .group = .instances, .summary = "remove this repo's peck", .usage = "rm" },
     .{ .name = "login", .group = .host, .summary = "use a pelican server over ssh", .usage = "login <destination>" },

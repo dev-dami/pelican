@@ -34,6 +34,21 @@ Run all of this as root.
 Then set up the laptop as the README says. Use an ssh key: the laptop script
 opens more than one connection.
 
+## Preview links on your own domain
+
+This is optional: without it, `pelican preview` gives a localhost link over ssh.
+With it, the link is an https address that also works on a phone.
+
+Use a separate domain that hosts nothing else (for example one bought just for
+this), not a subdomain of your site. A preview runs the peck's code in your
+browser, and under your site's domain it could get past your sites' cookie and
+SameSite protection. Nothing checks this for you.
+
+Run `PELICAN_PREVIEW_DOMAIN=<that domain> pelican setup`: it prints what to add
+to the service, the DNS record, and a Caddy or nginx block. Both send requests
+to the daemon's Unix socket, `/run/pelican/preview.sock`, which the daemon makes
+when it starts, so the web server must run on the same machine.
+
 ## A new API key
 
 Run `pelican setup` again on the server and paste the new key. It is used from
@@ -124,6 +139,10 @@ it and apply again: `git branch -m pelican/<peck> first-try`.
 
 **`branch pelican/<peck> is checked out`**
 Switch to another branch in that worktree, then `pelican apply` again.
+
+**`the preview listener could not be opened on ...`**
+The message ends with the reason. Fix it, then run `pelican preview` again. The
+daemon's log has the same line from when it started.
 
 **`this repo has no peck yet`** or **`peck not found`**
 `pelican run` makes one; then `allow` works.
