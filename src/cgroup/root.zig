@@ -883,8 +883,24 @@ pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
     };
     try verifyView(t.base);
     try verifyView(t.runtime);
-    try setHostLimits(t, host);
+    // Work an earlier daemon left running: its parent's limits are the
+    // caller's to write, after looking at it. A lower one could kill.
+    if (!try hasRunningChild(arena, t.base.fd)) try setHostLimits(t, host);
     return t;
+}
+
+/// A group under the base, other than the daemon's own, holds a process.
+fn hasRunningChild(arena: std.mem.Allocator, base_fd: i32) Error!bool {
+    for (try subdirNames(arena, base_fd)) |leaf| {
+        if (std.mem.eql(u8, leaf, runtime_child)) continue;
+        const fd = fs.openDir(base_fd, leaf) catch |e| switch (e) {
+            error.NotFound => continue,
+            else => return errE(e),
+        };
+        defer fs.close(fd);
+        if (try eventsKey(fd, "populated") != 0) return true;
+    }
+    return false;
 }
 
 /// Take the tree lock: an exclusive, non-blocking flock on a fresh open

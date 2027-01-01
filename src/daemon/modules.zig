@@ -99,7 +99,8 @@ const OomEnd = struct { signal: i32 = 0, memory_max: u64 = 0, at_ms: i64 = 0 };
 /// Marker file beneath instances/<id>/ holding an OomEnd.
 const oom_end_file = "oom_end";
 
-const CgInfo = struct { gen: u64 = 0, oom_kill: u64 = 0, oom_reported: u64 = 0 };
+/// `cap` is the memory.max in force on this generation (0 = none).
+const CgInfo = struct { gen: u64 = 0, oom_kill: u64 = 0, oom_reported: u64 = 0, cap: u64 = 0 };
 
 /// Per running instance, from the tick's sampling. `mem` is memory.current
 /// (cgroup only; `has_mem`), so list/metrics rows reuse the tick's reads
@@ -229,6 +230,9 @@ pub const Modules = struct {
     /// memory.events oom_kill read before its removal (governor).
     cg_info: std.StringHashMapUnmanaged(CgInfo) = .empty,
     cg_gen_next: u64 = 0,
+    /// Set by crash recovery until the pecks it found fit today's settings
+    /// (capacity.held): the parent's limits are unwritten and nothing starts.
+    limits_pending: bool = false,
     /// The daemon is stopping: what ends now was not ended by anyone.
     stopping: bool = false,
     /// Instances re-adopted after a daemon restart: their cgroup and
@@ -577,11 +581,11 @@ pub const Modules = struct {
         if (self.paths.cgroup_root) |r| opts.root_path = r;
         const base = switch (cgroup.probe(pa, opts)) {
             .available => |b| b,
-            .unavailable => |why| return self.degrade(try std.fmt.allocPrint(pa, "cgroup: {s}; instances run without memory limits", .{why})),
+            .unavailable => |why| return self.degrade(try std.fmt.allocPrint(pa, "cgroup: {s}; pecks cannot start until this daemon has a delegated cgroup (run it from its systemd unit, Delegate=yes)", .{why})),
         };
         var b = base;
         b.deployment = self.st.abs_dir;
-        const tree = cgroup.setup(pa, b, self.hostLimits(self.cfg)) catch |e| {
+        const tree = cgroup.setup(pa, b, self.hostLimits()) catch |e| {
             b.deinit();
             if (base.inferred and (e == error.NotOwned or e == error.NotFound)) {
                 self.say("cgroup: started inside {s}/pelican/runtime, but that tree is not marked as this deployment's (data dir {s}); refusing to adopt or move anything there. Start the daemon in its own delegated cgroup", .{ base.path, self.st.abs_dir });
@@ -593,7 +597,7 @@ pub const Modules = struct {
                 self.say("cgroup: {s} exists and is not ours to adopt ({s}): instances from a previous daemon may still run. Run `pelican daemon stop`, or kill and remove that cgroup tree, then start again", .{ base.path, @errorName(e) });
                 return error.CgroupNotOwned;
             }
-            return self.degrade(try std.fmt.allocPrint(pa, "cgroup: setup under {s} failed ({s}); instances run without memory limits", .{ base.path, @errorName(e) }));
+            return self.degrade(try std.fmt.allocPrint(pa, "cgroup: setup under {s} failed ({s}); pecks cannot start until this daemon has a delegated cgroup (run it from its systemd unit, Delegate=yes)", .{ base.path, @errorName(e) }));
         };
         b.deinit();
         self.tree = tree;
@@ -639,13 +643,17 @@ pub const Modules = struct {
             self.tree = null;
             return error.LeftoversRemain;
         }
+        var why_ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer why_ar.deinit();
+        if (capacity.recovered(self, why_ar.allocator())) |why| self.say("capacity: {s}", .{why});
         self.origin_cg = originCgroup(tree.base.path[0..tree.base.rel_start]);
         tree.moveSelfToRuntime() catch |e|
             try self.degrade(try std.fmt.allocPrint(pa, "cgroup: cannot move the daemon into {s} ({s})", .{ tree.runtime.path, @errorName(e) }));
         self.say("cgroup: {s} (instances under {s}/i-<id>)", .{ @tagName(tree.mode), tree.base.path });
     }
 
-    fn hostLimits(_: *Modules, c: config.Config) cgroup.Limits {
+    pub fn hostLimits(self: *Modules) cgroup.Limits {
+        const c = self.cfg;
         return .{ .memory_max = c.host.memory, .swap_max = c.host.swap, .cpu = c.host.cpu, .pids_max = if (c.host.pids_max == 0) null else c.host.pids_max };
     }
 
@@ -1728,6 +1736,15 @@ pub const Modules = struct {
         self.cg_gen_next += 1;
         const gop = self.cg_info.getOrPutAssumeCapacity(key);
         gop.value_ptr.* = .{ .gen = self.cg_gen_next, .oom_kill = 0, .oom_reported = if (cgroup.stats(g)) |st| st.events_oom_kill else |_| 0 };
+        const cap = readMax(g.fd, "memory.max") orelse 0;
+        if (cap != std.math.maxInt(u64)) gop.value_ptr.cap = cap;
+    }
+
+    /// The memory limit `name` runs under, else the one it would get today:
+    /// not the stored one, which instance.memory_max may since have lowered.
+    fn capInForce(self: *Modules, name: []const u8) u64 {
+        if (self.groups.contains(name)) if (self.cg_info.get(name)) |ci| if (ci.cap != 0) return ci.cap;
+        return capacity.capOf(self, self.st.get(name) catch return 0);
     }
 
     /// Kill and remove the instance cgroup. On failure the group stays
@@ -1814,7 +1831,7 @@ pub const Modules = struct {
             .state = state,
             .image = a.dupe(u8, meta.image[0..meta.image_len]) catch "",
             .memory_current = cur,
-            .memory_max = meta.memory_max,
+            .memory_max = self.capInForce(name),
             .last_active_ms = meta.last_active_ms,
             .has_program = self.hasProgram(name),
             .storage_used = if (si) |i| i.used else 0,
@@ -3153,8 +3170,7 @@ pub const Modules = struct {
     /// report already made); never guessed from its signal.
     pub fn oomNotice(self: *Modules, a: std.mem.Allocator, name: []const u8, since_ms: i64) ?[]const u8 {
         if (self.oomPeek(name) != null) {
-            const meta = self.st.get(name) catch return null;
-            return oomMessage(a, .{ .signal = 9, .memory_max = meta.memory_max });
+            return oomMessage(a, .{ .signal = 9, .memory_max = self.capInForce(name) });
         }
         const last = self.last_oom.get(name) orelse return null;
         return if (last.at_ms >= since_ms) oomMessage(a, last) else null;
@@ -3168,7 +3184,7 @@ pub const Modules = struct {
         o.str(oa, "instance", oa.dupe(u8, name) catch return) catch return;
         if (code) |c| o.int(oa, if (c.exited) "exit_code" else "signal", c.v) catch return;
         if (reason.len > 0) o.str(oa, "reason", reason) catch return;
-        if (std.mem.eql(u8, reason, "oom")) o.str(oa, "message", oomMessage(oa, .{ .signal = if (code) |c| (if (c.exited) 0 else c.v) else 0, .memory_max = if (self.st.get(name)) |mt| mt.memory_max else |_| 0 })) catch return;
+        if (std.mem.eql(u8, reason, "oom")) o.str(oa, "message", oomMessage(oa, .{ .signal = if (code) |c| (if (c.exited) 0 else c.v) else 0, .memory_max = self.capInForce(name) })) catch return;
         if (std.mem.eql(u8, reason, "oom")) self.markOom(name, if (code) |c| (if (c.exited) 0 else c.v) else 0);
         const topic = std.fmt.allocPrint(oa, "{s}.failed", .{name}) catch return;
         self.say("instance {s} -> {s}{s}{s}", .{ name, topic, if (reason.len > 0) " reason " else "", reason });
@@ -3444,8 +3460,7 @@ pub const Modules = struct {
     /// Saved in its instance dir, so a restarted daemon still says so.
     fn markOom(self: *Modules, name: []const u8, signal: i32) void {
         if (self.last_oom.contains(name)) return;
-        const mm: u64 = if (self.st.get(name)) |meta| meta.memory_max else |_| 0;
-        const e: OomEnd = .{ .signal = signal, .memory_max = mm, .at_ms = loop_mod.wallMs() };
+        const e: OomEnd = .{ .signal = signal, .memory_max = self.capInForce(name), .at_ms = loop_mod.wallMs() };
         const ia = self.instAlloc(name) catch return;
         self.last_oom.put(self.gpa, ia.dupe(u8, name) catch return, e) catch return;
         var b: [96]u8 = undefined;
@@ -3532,6 +3547,7 @@ pub const Modules = struct {
             det.append(a, pr(a, "journal: {s} ({s})", .{ @tagName(jh), self.jdiag.message() }) catch "") catch {};
         const all = capacity.pool(self) orelse 0;
         det.append(a, pr(a, "capacity: pecks may hold {d} MiB of memory in all; at most {d} run at once", .{ all >> 20, self.maxActive() }) catch "") catch {};
+        if (capacity.held(self, a)) |why| det.append(a, pr(a, "capacity: {s}", .{why}) catch why) catch {};
         if (self.reduced_note.len > 0) det.append(a, pr(a, "rung warning: {s}", .{self.reduced_note}) catch "") catch {};
         det.append(a, self.networkLine(a)) catch {};
         if (self.rung_probe.len > 0) det.append(a, pr(a, "rung probe: {s}", .{self.rung_probe}) catch "") catch {};
@@ -4251,6 +4267,7 @@ pub const Modules = struct {
         // when no further append comes (an emitted event must not wait in
         // RAM for the next one); a blocked journal retries here too.
         self.st.j.tick() catch {};
+        if (self.limits_pending) _ = capacity.held(self, a);
         self.sampleActivity(a, loop_mod.wallMs());
         self.storageTick(a);
         turn_mod.persistUsage(self, a, loop_mod.nowMs());
@@ -4346,7 +4363,7 @@ pub const Modules = struct {
             o.int(oa, if (x.exited) "exit_code" else "signal", x.code) catch {};
             if (oom) {
                 o.str(oa, "reason", "oom") catch {};
-                o.str(oa, "message", oomMessage(oa, .{ .signal = if (x.exited) 0 else x.code, .memory_max = if (self.st.get(x.name)) |mt| mt.memory_max else |_| 0 })) catch {};
+                o.str(oa, "message", oomMessage(oa, .{ .signal = if (x.exited) 0 else x.code, .memory_max = self.capInForce(x.name) })) catch {};
                 self.markOom(x.name, if (x.exited) 0 else x.code);
             }
             const topic = std.fmt.allocPrint(a, "{s}.{s}", .{ x.name, if (x.clean) "completed" else "failed" }) catch continue;
