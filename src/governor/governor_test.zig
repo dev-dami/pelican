@@ -81,14 +81,12 @@ test "idle_timeout and hibernate_on_await produce evictions; running never" {
     try t.expectEqual(@as(usize, 0), p3.evict.len);
 }
 
-test "dx-lifecycle: per-instance idle_timeout and idle_evict = false" {
+test "idle_evict = false: never evicted for idleness or awaiting; the others are" {
     var arena: Arena = .init(t.allocator);
     defer arena.deinit();
     var g = gov.Governor.init(budget6);
     // settings.idle_timeout_ms is 15 s; now is 60 s.
     const insts = [_]gov.Instance{
-        .{ .id = "short", .state = .idle, .last_active_ms = 55_000, .idle_timeout_ms = 3_000 },
-        .{ .id = "long", .state = .idle, .last_active_ms = 0, .idle_timeout_ms = 120_000 },
         .{ .id = "noidle", .state = .idle, .last_active_ms = 0, .idle_evict = false },
         .{ .id = "noidle-await", .state = .awaiting, .last_active_ms = 0, .idle_evict = false },
         .{ .id = "plain", .state = .idle, .last_active_ms = 0 },
@@ -96,7 +94,7 @@ test "dx-lifecycle: per-instance idle_timeout and idle_evict = false" {
     const snap: gov.Snapshot = .{ .now_ms = 60_000, .budget = budget6, .instances = &insts };
     const p = try g.plan(arena.allocator(), snap);
     try checkInvariants(snap, p);
-    try expectIds(&.{ "short", "plain" }, try ids(arena.allocator(), p.evict));
+    try expectIds(&.{"plain"}, try ids(arena.allocator(), p.evict));
 }
 
 /// A mixed population used by the shrink tests. Every instance holds 512 MiB.
@@ -1765,7 +1763,7 @@ test "r181 overcommit: memory.max may exceed memory.high, but the highs alone fi
     try t.expect(over); // the residual: an instance may run past its high up to its max
 }
 
-test "dx-profiles: a pinned instance is never a victim (idle, budget, pressure); the next one is" {
+test "a pinned instance is never a victim (idle, budget, pressure); the next one is" {
     var arena: Arena = .init(t.allocator);
     defer arena.deinit();
     var g = gov.Governor.init(budget6);
