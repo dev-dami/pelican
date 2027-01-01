@@ -134,6 +134,31 @@ run_ok "reconnect"
 [[ -n $pid0 && "$(claude_pid)" == "$pid0" ]] && ok "reconnect kept the same Claude (pid $pid0)" || notok "reconnect: Claude pid '$pid0' then '$(claude_pid)'"
 locked "after reconnect"
 
+# A new key, or a revoked grant, while Claude is open. The probe is a request
+# through Claude's own gateway; the mock logs which real key arrived.
+probe() { # prints "<http status> <key the model saw>"
+  local t code
+  t="$(tr '\0' '\n' <"/proc/$(claude_pid)/environ" 2>/dev/null | sed -n 's/^ANTHROPIC_AUTH_TOKEN=//p')"
+  code="$(P exec "$inst" -- curl -s -o /dev/null -w '%{http_code}' --max-time 20 --noproxy '*' -H "authorization: Bearer $t" -H 'content-type: application/json' \
+    -d '{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"key-probe"}]}' http://127.0.0.1:3129/anthropic/v1/messages 2>/dev/null)"
+  echo "$code $(grep -a 'key-probe' "$work/requests.jsonl" 2>/dev/null | tail -1 | sed 's/.*"key":"\([^"]*\)".*/\1/')"
+}
+new_key() { printf '%s\n' "$1" >"$PELICAN_CONFIG_DIR/claude.key.new"; chmod 600 "$PELICAN_CONFIG_DIR/claude.key.new"; mv "$PELICAN_CONFIG_DIR/claude.key.new" "$PELICAN_CONFIG_DIR/claude.key"; }
+old_key="sk-ant-fake-pecksorder-$$"
+got="$(probe)"; [[ $got == "200 $old_key" ]] && ok "Claude's gateway uses the key" || notok "before a new key: $got"
+new_key "sk-ant-fake-second-$$"; P config reload >/dev/null 2>&1
+got="$(probe)"; [[ $got == "200 sk-ant-fake-second-$$" ]] && ok "a new key and a reload: the live gateway uses it" || notok "after a new key and reload: $got"
+new_key "sk-ant-fake-third-$$"
+for _ in $(seq 15); do sleep 1; got="$(probe)"; [[ $got == "200 sk-ant-fake-third-$$" ]] && break; done
+[[ $got == "200 sk-ant-fake-third-$$" ]] && ok "a new key file with no reload is used within seconds" || notok "after a new key, no reload: $got"
+[[ -n $pid0 && "$(claude_pid)" == "$pid0" ]] && ok "the same Claude stayed open through both" || notok "Claude pid '$pid0' then '$(claude_pid)'"
+printf '\n[providers.anthropic]\ngrant = ["instance:0000000000000000"]\n' >>"$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >"$work/ref.out" 2>&1 || diag "$(cat "$work/ref.out")"
+sleep 1
+[[ -n $pid0 ]] && ! kill -0 "$pid0" 2>/dev/null && ok "a revoked grant ends the live Claude" || notok "Claude (pid $pid0) still runs after the grant was revoked"
+grep -q "claude ended: provider 'anthropic' is not granted" "$logf" && ok "and the log says why" || { notok "no reason in the log"; diag "$(grep -a 'peck live' "$logf" | tail -5)"; }
+cp "$work/cfg.locked" "$PELICAN_CONFIG_DIR/pelican.toml"; new_key "$old_key"; P config reload >/dev/null 2>&1
+run_ok "Claude starts again once granted"
+
 out="$(P hibernate "$inst" 2>&1)" && ok "hibernate" || { notok "hibernate"; diag "$out"; }
 run_ok "after hibernate"
 locked "after hibernate"

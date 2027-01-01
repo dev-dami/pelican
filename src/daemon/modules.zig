@@ -4165,6 +4165,7 @@ pub const Modules = struct {
         // once and a shrink is staged (pending) until the charge fits.
         self.applyLive(a) catch return oom;
         const sfail = self.storageReload(a);
+        interactive.reloaded(self);
         {
             self.holdEvents();
             defer self.releaseEvents();
