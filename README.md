@@ -67,6 +67,7 @@ pelican login root@your-vps
 | `pelican run "fix the tests"` | the same, with a first prompt |
 | `pelican diff` | show what changed in the peck |
 | `pelican apply` | bring the work back as branch `pelican/<peck>`; touches nothing else |
+| `pelican preview` | open the dev server running in this peck; add a port if there are several |
 | `pelican allow pypi.org` | let this peck reach one site; with no site, list them |
 | `pelican list` | show your pecks |
 | `pelican rm` | delete this repo's peck, with any work you did not apply |
@@ -92,6 +93,8 @@ More in [the guide](docs/GUIDE.md): a new key, upgrades, removal and errors.
 - **The network is off**, except the model and the sites you allow. Anything in
   the peck can be sent to a site you allow.
 - Claude does not stop to ask permission inside the peck.
+- **A preview link logs in the first browser that opens it**, within two minutes.
+  Don't share it. The page is Claude's code running in your browser.
 - A peck sees the server's `/usr`, read-only, but not `/root`, `/home` or the
   server's key file.
 - Read the diff before you run what Claude wrote on your laptop.

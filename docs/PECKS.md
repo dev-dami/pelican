@@ -13,6 +13,7 @@ pelican login you@vps      # once, on the laptop
 pelican run ["prompt"]     # in a git repo: copy it over, open the real Claude Code screen in its peck
 pelican diff               # what Claude changed
 pelican apply              # bring it back as git branch pelican/<peck>
+pelican preview [port]     # a one-time link to the dev server running in the peck
 pelican list | rm | allow [domain]   # no domain lists them
 pelican setup              # on the server
 ```
