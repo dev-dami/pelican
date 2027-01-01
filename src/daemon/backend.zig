@@ -181,6 +181,8 @@ pub const ProcRow = struct {
     output_bytes: u64 = 0,
     adopted: bool = false,
     tty: bool = false,
+    /// Entry.serial: which record of this name.
+    serial: u64 = 0,
 };
 
 /// dx-env: what `proc.start` asks for (the server parses the wire params).

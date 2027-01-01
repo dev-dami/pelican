@@ -1483,6 +1483,27 @@ pub const Server = struct {
         self.sendError(c, id, f.code, f.message);
     }
 
+    /// A live request names the record it means (`serial`, from proc.start
+    /// or proc.list): another process that took the name since is never
+    /// reached. Claude's name is reused by design, so there it is required.
+    /// False: refused (answered).
+    fn sameProc(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request, name: []const u8, pname: []const u8) bool {
+        const want = protocol.getU64(req.params orelse .null, "serial") orelse 0;
+        if (want == 0) {
+            if (!std.mem.eql(u8, pname, interactive.proc_name)) return true;
+            self.sendError(c, req.id, protocol.code.bad_params, "params.serial is required for 'claude' (proc.start and proc.list return it)");
+            return false;
+        }
+        const rd = self.backend.vt.proc_read orelse return true;
+        switch (rd(self.backend.ptr, a, name, pname, 0, 0, want)) {
+            .ok => return true,
+            .fail => |f| {
+                self.sendFail(c, req.id, f);
+                return false;
+            },
+        }
+    }
+
     // ---- requests ----
 
     fn onRequest(self: *Server, c: *Conn, arena: std.mem.Allocator, req: protocol.Request) void {
@@ -2037,6 +2058,11 @@ pub const Server = struct {
                         try o.str(a, "instance", name);
                         try o.str(a, "proc", pn);
                         try o.str(a, "state", "running");
+                        // What later attach, input and resize name.
+                        if (self.backend.vt.proc_read) |rd| switch (rd(self.backend.ptr, a, name, pn, 0, 0, 0)) {
+                            .ok => |ch| try o.int(a, "serial", ch.serial),
+                            .fail => {},
+                        };
                         self.sendResult(c, req.id, o.value());
                     },
                 }
@@ -2072,6 +2098,7 @@ pub const Server = struct {
                             try o.int(a, "attached", r.attached);
                             try o.int(a, "restarts", r.restarts);
                             try o.int(a, "output_bytes", r.output_bytes);
+                            if (r.serial != 0) try o.int(a, "serial", r.serial);
                             if (r.adopted) try o.boolean(a, "adopted", true);
                             if (r.tty) try o.boolean(a, "tty", true);
                             try arr.append(o.value());
@@ -2086,10 +2113,12 @@ pub const Server = struct {
                 const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
                 const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
                 // A durable exec (dx-limits) of that name first, then a named
-                // process (dx-env).
-                if (self.findDurable(name, pname) != null) return self.procAttach(c, a, req);
+                // process (dx-env). A serial names a named process only.
+                const want = protocol.getU64(p, "serial") orelse 0;
+                if (want == 0 and self.findDurable(name, pname) != null) return self.procAttach(c, a, req);
                 const rd = self.backend.vt.proc_read orelse return self.procAttach(c, a, req);
                 if (!self.requireOwner(c, req.id, name)) return;
+                if (!self.sameProc(c, a, req, name, pname)) return;
                 if (self.countFor(c.id).execs + self.attachesFor(c.id) >= self.maxExecs(c))
                     return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs/attaches on this connection (max {d})", .{self.maxExecs(c)}));
                 const since = protocol.getU64(p, "since") orelse 0;
@@ -2116,6 +2145,7 @@ pub const Server = struct {
                 const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
                 if (!self.requireOwner(c, req.id, name)) return;
                 const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+                if (!self.sameProc(c, a, req, name, pname)) return;
                 const b64 = protocol.getStr(p, "data") orelse "";
                 const data = protocol.decodeBase64(a, b64) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -2135,6 +2165,7 @@ pub const Server = struct {
                 const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
                 if (!self.requireOwner(c, req.id, name)) return;
                 const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+                if (!self.sameProc(c, a, req, name, pname)) return;
                 const rows = protocol.getU64(p, "rows") orelse 0;
                 const cols = protocol.getU64(p, "cols") orelse 0;
                 if (rows == 0 or cols == 0 or rows > 1000 or cols > 1000) return self.sendError(c, req.id, protocol.code.bad_params, "params.rows and params.cols must be 1..1000");

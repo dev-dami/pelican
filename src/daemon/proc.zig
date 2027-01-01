@@ -159,6 +159,11 @@ pub const Entry = struct {
     /// there too).
     rows: u16 = 24,
     cols: u16 = 80,
+    /// Terminal: input taken by `proc.input` that the pty had no room for
+    /// yet (from `inq_off`). The pump hands it over; a client can detach
+    /// without losing it.
+    inq: std.ArrayList(u8) = .empty,
+    inq_off: usize = 0,
     /// Daemon-wide identity of this record, never reused (an attach is bound
     /// to it: a destroyed-and-recreated instance or a re-created process of
     /// the same name is a different record, whoever owns it).
@@ -181,6 +186,7 @@ pub const Entry = struct {
         fsx.closeFd(e.pidfd);
         fsx.closeFd(e.cg_fd);
         e.ring.deinit(gpa);
+        e.inq.deinit(gpa);
         if (e.live) |l| l.destroy(gpa);
         e.arena.deinit();
     }
@@ -590,11 +596,10 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
         m.killTransient(child, inst);
         return error.NoContainment;
     }
-    e.pidfd = modules.dupFd(child.pidfd);
-    e.pid = child.pid;
-    if (e.cg_fd < 0) e.pidns_ino = modules.pidNsInoOf(child.pid);
-    e.stdin_fd = if (child.stdin) |fd| modules.dupFd(fd) else -1;
-    iso_backend.destroy(child);
+    var owned = child;
+    adopt(e, &owned);
+    if (e.cg_fd < 0) e.pidns_ino = modules.pidNsInoOf(owned.pid);
+    iso_backend.destroy(owned);
     setNonblock(e.out_fd);
     setNonblock(e.stdin_fd);
     if (e.kind != .terminal) writeRecord(m, a, inst, e);
@@ -603,6 +608,17 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
     e.signal = null;
     e.restart_at = 0;
     e.started_ms = loop_mod.wallMs();
+}
+
+/// The child's descriptors move to the entry (already close-on-exec). Not
+/// duplicated: with none left a dup fails after a successful launch, and the
+/// exit is then never collected.
+fn adopt(e: *Entry, child: *isolation.Child) void {
+    e.pidfd = child.pidfd;
+    child.pidfd = -1;
+    e.pid = child.pid;
+    e.stdin_fd = child.stdin orelse -1;
+    child.stdin = null;
 }
 
 /// `proc.start`: a named process in instance `instance`.
@@ -747,6 +763,8 @@ pub const Row = struct {
     /// Re-adopted after a daemon restart (exit status unknown, no stdin).
     adopted: bool = false,
     tty: bool = false,
+    /// Entry.serial: which record of this name.
+    serial: u64 = 0,
 };
 
 /// `proc.list`: the program or anchor (if running), then named processes.
@@ -757,7 +775,7 @@ pub fn list(m: *Modules, a: std.mem.Allocator, instance: []const u8) be.Outcome(
     if (m.holderInfo(instance)) |h| out.append(a, .{ .name = if (h.anchor) "init" else "main", .kind = if (h.anchor) "anchor" else "program", .state = "running", .pid = h.pid }) catch {};
     if (instOf(m, instance)) |inst| for (inst.list.items) |e| {
         pumpEntry(m, e);
-        out.append(a, .{ .name = e.name, .kind = @tagName(e.kind), .state = e.state(), .pid = if (e.exited) 0 else e.pid, .started_ms = e.started_ms, .exit_code = e.exit_code, .signal = e.signal, .attached = e.attached, .restarts = e.restarts, .output_bytes = e.ring.total, .adopted = e.adopted, .tty = e.kind == .terminal }) catch {};
+        out.append(a, .{ .name = e.name, .kind = @tagName(e.kind), .state = e.state(), .pid = if (e.exited) 0 else e.pid, .started_ms = e.started_ms, .exit_code = e.exit_code, .signal = e.signal, .attached = e.attached, .restarts = e.restarts, .output_bytes = e.ring.total, .adopted = e.adopted, .tty = e.kind == .terminal, .serial = e.serial }) catch {};
     };
     return .{ .ok = out.items };
 }
@@ -782,27 +800,59 @@ pub fn signal(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []c
     return .{ .ok = {} };
 }
 
-/// `proc.input`: bytes to the process's stdin (non-blocking: what the pipe
-/// takes now); `eof` closes it afterwards.
+/// Most unread input held for one terminal.
+const inq_max = 4 * 1024 * 1024;
+
+/// Bytes of `data` that `fd` takes without blocking.
+fn writeSome(fd: i32, data: []const u8) usize {
+    var off: usize = 0;
+    while (off < data.len) {
+        const r = linux.write(fd, data[off..].ptr, data.len - off);
+        switch (linux.errno(r)) {
+            .SUCCESS => off += r,
+            .INTR => continue,
+            else => break,
+        }
+    }
+    return off;
+}
+
+fn flushInput(m: *Modules, e: *Entry) void {
+    if (e.inq.items.len == 0 or e.out_fd < 0) return;
+    e.inq_off += writeSome(e.out_fd, e.inq.items[e.inq_off..]);
+    if (e.inq_off == e.inq.items.len) {
+        e.inq.clearAndFree(m.gpa);
+        e.inq_off = 0;
+    }
+}
+
+/// `proc.input`: bytes to the process's stdin, never blocking; `eof` closes
+/// it afterwards. A terminal takes all of it (up to `inq_max` unread); a
+/// pipe takes what fits now.
 pub fn input(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []const u8, data: []const u8, eof: bool) be.Outcome(usize) {
     const e = find(m, instance, proc) orelse return notFound(usize, a, instance, proc);
     if (e.exited) return be.fail(usize, protocol.code.invalid_state, std.fmt.allocPrint(a, "process '{s}' already exited", .{proc}) catch "process already exited");
     const wfd = if (e.kind == .terminal) e.out_fd else e.stdin_fd;
     if (wfd < 0) return be.fail(usize, protocol.code.invalid_state, if (e.adopted) "the process was re-adopted after a daemon restart: its stdin is gone" else "the process's stdin is closed");
-    var off: usize = 0;
-    while (off < data.len) {
-        const r = linux.write(wfd, data[off..].ptr, data.len - off);
-        switch (linux.errno(r)) {
-            .SUCCESS => off += r,
-            .INTR => continue,
-            .AGAIN => break,
-            else => break,
+    flushInput(m, e);
+    var off = if (e.inq.items.len == 0) writeSome(wfd, data) else 0;
+    if (e.kind == .terminal) {
+        const n = @min(data.len - off, inq_max -| (e.inq.items.len - e.inq_off));
+        if (n > 0) {
+            // Bytes already queued and written go before it grows.
+            e.inq.replaceRangeAssumeCapacity(0, e.inq_off, &.{});
+            e.inq_off = 0;
+            if (e.inq.appendSlice(m.gpa, data[off..][0..n])) |_| {
+                off += n;
+            } else |_| {}
         }
     }
     if (eof) {
         if (e.kind == .terminal) {
             // A terminal's end of input is its EOF character (^D).
-            _ = linux.write(wfd, "\x04", 1);
+            if (e.inq.items.len == 0) {
+                _ = linux.write(wfd, "\x04", 1);
+            } else if (off == data.len) e.inq.append(m.gpa, 0x04) catch {};
         } else {
             fsx.closeFd(e.stdin_fd);
             e.stdin_fd = -1;
@@ -887,6 +937,7 @@ fn drain(m: *Modules, e: *Entry, fdp: *i32) void {
 
 /// Drain one process's pipes and collect its exit.
 pub fn pumpEntry(m: *Modules, e: *Entry) void {
+    flushInput(m, e);
     drain(m, e, &e.out_fd);
     drain(m, e, &e.err_fd);
     drainLog(m, e);
@@ -924,6 +975,8 @@ pub fn pumpEntry(m: *Modules, e: *Entry) void {
     e.pidfd = -1;
     fsx.closeFd(e.stdin_fd);
     e.stdin_fd = -1;
+    e.inq.clearAndFree(m.gpa);
+    e.inq_off = 0;
     // Its tree goes with it (a service's stray children never outlive it).
     if (e.cg_fd >= 0) cgroup.killGroupFd(e.cg_fd) catch {};
     if (e.live) |l| l.finalize(m);
@@ -942,7 +995,7 @@ pub fn pump(m: *Modules, a: std.mem.Allocator) i64 {
         const name = kv.key_ptr.*;
         for (kv.value_ptr.*.list.items) |e| {
             pumpEntry(m, e);
-            if (!e.exited) want = @min(want, @as(i64, if (e.attached > 0) 20 else 100));
+            if (!e.exited) want = @min(want, @as(i64, if (e.attached > 0 or e.inq.items.len > 0) 20 else 100));
             if (e.exited and e.restart_at != 0) {
                 if (loop_mod.nowMs() >= e.restart_at) {
                     e.closeFds();
@@ -1165,6 +1218,88 @@ test "cwd stays under the workspace" {
     try std.testing.expectEqualStrings("/workspace/app", cwdFor(a, "app").?);
     try std.testing.expect(cwdFor(a, "../etc") == null);
     try std.testing.expect(cwdFor(a, "/etc") == null);
+}
+
+test "pecks e6: a child launched with the last descriptor is still collected" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var child = try isolation.launch(a, .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdin = .pipe, .stdout = .devnull, .stderr = .devnull });
+    const pid = child.pid;
+    defer {
+        _ = linux.kill(pid, .KILL);
+        var status: u32 = 0;
+        _ = linux.waitpid(pid, &status, 0);
+    }
+    var e: Entry = .{ .name = @constCast("claude"), .kind = .terminal, .argv = &.{}, .env = &.{}, .cwd = "/", .restart = .never, .arena = .init(std.testing.allocator) };
+    defer {
+        fsx.closeFd(e.pidfd);
+        fsx.closeFd(e.stdin_fd);
+    }
+    // No descriptor left: every slot under a lowered limit is taken.
+    var old: linux.rlimit = undefined;
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &old)));
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &.{ .cur = 128, .max = old.max })));
+    var filler: [128]i32 = undefined;
+    var n: usize = 0;
+    while (n < filler.len) : (n += 1) {
+        const r = linux.open("/dev/null", .{ .CLOEXEC = true }, 0);
+        if (linux.errno(r) != .SUCCESS) break;
+        filler[n] = @intCast(r);
+    }
+    adopt(&e, &child);
+    iso_backend.destroy(child);
+    for (filler[0..n]) |fd| _ = linux.close(fd);
+    _ = linux.setrlimit(.NOFILE, &old);
+
+    try std.testing.expect(e.pidfd >= 0);
+    try std.testing.expect(e.stdin_fd >= 0);
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.pidfd_send_signal(e.pidfd, .KILL, null, 0)));
+    var info: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.waitid(.PIDFD, e.pidfd, &info, linux.W.EXITED | linux.W.NOWAIT, null)));
+}
+
+test "pecks e6: a terminal keeps the input its process has not read yet" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+    const inst = instFor(m, "peck-x") orelse return error.OutOfMemory;
+    const e = try m.gpa.create(Entry);
+    e.* = .{ .name = @constCast("claude"), .kind = .terminal, .argv = &.{}, .env = &.{}, .cwd = "/", .restart = .never, .arena = .init(m.gpa) };
+    try inst.list.append(m.gpa, e);
+    const pty = try openPty(24, 80, 0);
+    defer fsx.closeFd(pty.slave);
+    e.out_fd = pty.master;
+    setNonblock(e.out_fd);
+    setNonblock(pty.slave);
+    var t: linux.termios = undefined;
+    _ = linux.tcgetattr(pty.slave, &t);
+    t.lflag.ICANON = false;
+    t.lflag.ECHO = false;
+    t.lflag.ISIG = false;
+    t.iflag.ICRNL = false;
+    t.iflag.IXON = false;
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.tcsetattr(pty.slave, .NOW, &t)));
+
+    const data = try a.alloc(u8, 1 << 20);
+    for (data, 0..) |*c, i| c.* = 'a' + @as(u8, @intCast((i / 7 + i) % 26));
+    // Nothing reads the terminal: all of it is still taken, in two calls.
+    const first = input(m, a, "peck-x", "claude", data[0 .. data.len / 2], false);
+    try std.testing.expectEqual(data.len / 2, first.ok);
+    const second = input(m, a, "peck-x", "claude", data[data.len / 2 ..], false);
+    try std.testing.expectEqual(data.len - data.len / 2, second.ok);
+    // The process starts reading: the pump hands it over, whole and in order.
+    var got: std.ArrayList(u8) = .empty;
+    const deadline = loop_mod.nowMs() + 20_000;
+    var buf: [4096]u8 = undefined;
+    while (got.items.len < data.len and loop_mod.nowMs() < deadline) {
+        const r = linux.read(pty.slave, &buf, buf.len);
+        if (linux.errno(r) == .SUCCESS and r > 0) try got.appendSlice(a, buf[0..r]) else pumpEntry(m, e);
+    }
+    try std.testing.expectEqualSlices(u8, data, got.items);
 }
 
 /// `pelican __anchor`: an instance's namespace anchor (ADR 0002 §1). It
