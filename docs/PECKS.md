@@ -20,6 +20,9 @@ pelican setup              # on the server
 
 With no login saved, the same commands work directly on the server.
 
+With a preview domain, any local account on the server can connect to the daemon's preview socket, and only the
+preview's login protects what is behind it.
+
 ## Two halves
 
 **Laptop:** one POSIX sh script, `src/client/pecks.sh`. It needs only `git` and `ssh`, and must work with macOS's

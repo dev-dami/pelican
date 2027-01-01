@@ -12,7 +12,8 @@
 # sibling and signed-out requests are refused; one browser can use any number
 # of links, and a spent one goes on if it is signed in; the dev server's own
 # cookies and Authorization work and never touch the session's; a WebSocket
-# echoes; a reply streams; `rm` ends access. Without a domain: the localhost link works over
+# echoes; a reply streams; signed-in requests are answered beside a flood;
+# `rm` ends access. Without a domain: the localhost link works over
 # loopback. The laptop side runs `pelican client` against a recording fake ssh.
 #
 # Login links and cookies stay in the Python client's memory: nothing here
@@ -150,7 +151,8 @@ class H(socketserver.StreamRequestHandler):
             w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n"
                     b"Set-Cookie: sid=app-session; Path=/; HttpOnly; Domain=localhost\r\n"
                     b"Set-Cookie: __Host-pelican=evil; Secure; Path=/\r\n"
-                    b"Set-Cookie: pelican-local=evil\r\n\r\n")
+                    b"Set-Cookie: pelican-local=evil\r\n"
+                    b"Set-Cookie: who=Jos\xc3\xa9\r\n\r\n")
             return
         if path == "/auth":
             body = "".join("%s=%s\n" % (k, hs.get(k, "-")) for k in ("cookie", "authorization"))
@@ -158,7 +160,8 @@ class H(socketserver.StreamRequestHandler):
             body = "".join("%s=%s\n" % (k, hs.get(k, "-")) for k in ("host", "origin", "cookie"))
         else:
             body = "peck %s port %d\n" % (name, self.server.server_address[1])
-        w.write(("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body)).encode())
+        body = body.encode()
+        w.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
 class S(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -168,7 +171,7 @@ for p in sys.argv[2:]:
 
 # ---------------------------------------------------------------- the browser
 cat >"$work/browser.py" <<'PY'
-import os, re, socket, subprocess, sys, time
+import collections, os, re, socket, subprocess, sys, threading, time
 mode, pelican, repo, ida, logf, work, domain, sock = sys.argv[1:9]
 secrets, replies = [], []
 
@@ -278,14 +281,16 @@ def many_links(site, name, *args):
 
 def app_login(site, name):
     st, head, _ = site.send("GET", "/applogin", site.same())
-    got = re.findall(r"(?im)^set-cookie: ([^\r\n]*)", head)
+    # Replies are read as latin-1 and requests sent as UTF-8.
+    got = re.findall(r"(?im)^set-cookie: ([^\r\n]*)", head.encode("latin-1").decode())
     prefix = "__Host-pk-" if site.scheme == "https" else "pk-"
     check(name + ": the app's cookies are set under the reserved prefix, without a Domain",
-          st == 200 and len(got) == 3 and all(c.startswith(prefix) and "domain=" not in c.lower() for c in got))
+          st == 200 and len(got) == 4 and all(c.startswith(prefix) and "domain=" not in c.lower() for c in got))
     jar = "; ".join([site.cookie, "theme=dark"] + [c.split(";")[0] for c in got])
     st, _, seen = site.send("GET", "/auth", site.same(cookie=jar) + [("Authorization", "Bearer app-token")])
-    check(name + ": the app gets its own cookies and Authorization back, never the session's",
-          st == 200 and seen == "cookie=sid=app-session; __Host-pelican=evil; pelican-local=evil\nauthorization=Bearer app-token\n")
+    check(name + ": the app gets its own cookies, UTF-8 too, and Authorization back, never the session's",
+          st == 200 and seen.encode("latin-1").decode() ==
+          "cookie=sid=app-session; __Host-pelican=evil; pelican-local=evil; who=Jos\u00e9\nauthorization=Bearer app-token\n")
 
 def websocket(site):
     s = site.open("GET", "/ws", site.same() + [("Connection", "Upgrade"), ("Upgrade", "websocket"),
@@ -306,6 +311,44 @@ def echo(s, text):
         if not more: break
         got += more
     return got == bytes([0x81, len(text)]) + text
+
+def flood(site):
+    """Signed-in requests beside strangers who leave their answers unread and
+    open: more at once than the daemon's table holds."""
+    stop, sent = threading.Event(), [0]
+    ask = ("GET / HTTP/1.1\r\nHost: nobody.preview.%s\r\n\r\n" % domain).encode()
+    def strangers():
+        held, start, tried = collections.deque(), time.monotonic(), 0
+        while not stop.is_set():
+            # 600 a second, in the bursts a busy machine makes of them.
+            while tried < (time.monotonic() - start) * 600:
+                tried += 1
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(1)
+                try:
+                    s.connect(sock)
+                    s.sendall(ask)
+                    sent[0] += 1
+                except OSError:
+                    pass
+                held.append(s)
+                if len(held) > 900: held.popleft().close()
+            time.sleep(0.005)
+        for s in held: s.close()
+    t = threading.Thread(target=strangers)
+    t.start()
+    time.sleep(1.5)
+    lost = 0
+    for _ in range(80):
+        try:
+            lost += site.send("GET", "/head", site.same())[0] != 200
+        except OSError:
+            lost += 1
+        time.sleep(0.025)
+    stop.set()
+    t.join()
+    check("every signed-in request is answered under a flood of strangers (%d of 80 lost, %d strangers)" % (lost, sent[0]),
+          lost == 0 and sent[0] > 600)
 
 def public():
     a = Site(link("preview"))
@@ -331,6 +374,13 @@ def public():
 
     app_login(a, "peck A")
     many_links(a, "peck A", "preview")
+    for where, away in (("cross-site", "true"), ("none", "false")):
+        st, _, page = a.send("GET", "/.pelican/login", [("Sec-Fetch-Site", where),
+            ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Dest", "document")])
+        check("a login page reached with Sec-Fetch-Site %s knows it" % where, st == 200 and "const away = %s;" % away in page)
+    st, _, body = a.send("POST", "/.pelican/login", a.same() + [("Content-Length", "64")], a.token.encode())
+    check("the page is told when a signed-in browser's link was already spent", (st, body) == (200, "spent"))
+    flood(a)
 
     r = run("preview", "4444")
     check("a port nothing listens on fails plainly", r.returncode == 1 and not r.stdout and "4444" in r.stderr)
