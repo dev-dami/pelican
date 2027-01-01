@@ -1,4 +1,4 @@
-//! Agent turns (card a2-turn): Claude Code / Codex run one headless CLI
+//! Agent turns (card a2-turn): Claude Code runs one headless CLI
 //! process per turn inside an instance, resuming the CLI's own session.
 //! Between turns the instance has no process; its agent config and the CLI
 //! session id live in `<data>/instances/<n>/agent.json` (daemon-owned), the
@@ -693,8 +693,7 @@ fn isRegularAt(dfd: i32, rel: []const u8, unsure: *bool) bool {
 }
 
 /// Whether the CLI's own record of session `id` exists in the agent home
-/// (bound at its HOME): claude `.claude/projects/<cwd-key>/<id>.jsonl`,
-/// codex `.codex/sessions/<Y>/<M>/<D>/rollout-<time>-<id>.jsonl`. A
+/// (bound at its HOME): `.claude/projects/<cwd-key>/<id>.jsonl`. A
 /// session the CLI printed but never wrote cannot be resumed ("No
 /// conversation found"). `unknown` when the scan could not finish.
 pub fn sessionPresence(home_fd: i32, id: []const u8) Presence {
@@ -937,8 +936,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const sess = req.session orelse session_mod.implicit(m, a, name) orelse session_mod.default_name;
     var am = session_mod.read(m, a, name, sess) orelse {
         if (session_mod.any(m, a, name))
-            return failMsg(a, protocol.code.not_found, "instance '{s}' has no session '{s}'; open it with: pelican session open {s} {s} --agent claude|codex (pelican session ls {s})", .{ name, sess, name, sess, name });
-        return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name});
+            return failMsg(a, protocol.code.not_found, "instance '{s}' has no session '{s}'; open it with: pelican session open {s} {s} --agent claude (pelican session ls {s})", .{ name, sess, name, sess, name });
+        return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude", .{name});
     };
     // Refused before anything is woken, written or launched.
     if (am.refused) |why| return be.fail(H, protocol.code.invalid_state, why);

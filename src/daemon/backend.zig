@@ -135,10 +135,10 @@ pub const SpawnSpec = struct {
 
 /// What `spawn --agent` records for an instance (card a2-turn).
 pub const AgentSpec = struct {
-    /// "claude" or "codex".
+    /// "claude".
     kind: []const u8,
     model: ?[]const u8 = null,
-    /// Claude `--allowedTools`; null = the adapter default.
+    /// Claude `--allowedTools`; null = claude's default list.
     tools: ?[]const []const u8 = null,
 };
 

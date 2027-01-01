@@ -1753,7 +1753,7 @@ pub const Modules = struct {
             r.iid = a.dupe(u8, d.iid) catch "";
             r.project = a.dupe(u8, d.project) catch "";
         }
-        // a2-creds: agent kind + gateway usage; a codex ChatGPT login warns.
+        // a2-creds: agent kind + gateway usage.
         // dx-env: processes, sessions, anchor.
         r.procs = @intCast(proc_mod.liveCount(self, r.name));
         r.sessions = @intCast(session_mod.list(self, a, r.name).len);
