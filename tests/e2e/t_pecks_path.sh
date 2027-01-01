@@ -214,6 +214,16 @@ if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/hold-put" ]; then
   i=0
   while [ ! -f "$standin/go" ] && [ \$i -lt 1200 ]; do sleep 0.1; i=\$((i+1)); done
 fi
+# A first run looks, and then notes nothing until the test lets it go.
+if [ "\$1 \$2" = "peck open" ] && [ -f "$standin/hold-open" ]; then
+  rm -f "$standin/hold-open"
+  "$PELICAN" "\$@"
+  rc=\$?
+  : >"$standin/held"
+  i=0
+  while [ ! -f "$standin/go" ] && [ \$i -lt 1200 ]; do sleep 0.1; i=\$((i+1)); done
+  exit \$rc
+fi
 # The connection drops as the copy finishes: the answer and the next look are lost.
 if [ "\$1 \$2" = "peck open" ] && [ -f "$standin/no-open" ]; then
   rm -f "$standin/no-open"
@@ -1000,6 +1010,44 @@ EOM
   }
   # Time for the other command to finish, if nothing makes it wait.
   a_moment() { for _ in $(seq 30); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
+
+  # Two first runs. The second copies and settles before the first has noted
+  # its own copy, which the peck then refuses.
+  lost_run() { # repo name: starts the run that will lose, then the winner; sets p1, id
+    new_repo "$work/$1"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+    claude_idle
+    printf 'loser\n' >a.txt
+    rm -f "$standin/held" "$standin/go"; : >"$standin/hold-open"
+    C run >/dev/null 2>"$work/lost.err" </dev/null & p1=$!
+    for _ in $(seq 600); do [[ -f $standin/held ]] && break; sleep 0.1; done
+    printf 'winner\n' >a.txt
+    run_ok "the run that gets its copy in first"
+    id="$(id_of .)"
+  }
+  lost_ends() { # label
+    : >"$standin/go"
+    wait "$p1"; rc=$?
+    [[ $rc -eq 0 ]] && ok "$1" || { notok "$1 (got $rc)"; diag "$(cat "$work/lost.err")"; }
+  }
+  local other="1111111111111111111111111111111111111111 2222222222222222222222222222222222222222"
+  lost_run lost
+  lost_ends "the run with the refused copy still succeeds"
+  same "a refused copy leaves nothing pending" none "$(recorded pending)"
+  printf 'loser\n' >a.txt
+  older "after a refused copy its files are called older" yes
+  C rm >/dev/null 2>&1
+
+  lost_run lost2
+  printf '%s\n' "$other" >>"$(rec pending)"
+  lost_ends "a refused copy beside another pending one"
+  same "a refused copy takes only its own line: another run's stays" "$other" "$(recorded pending)"
+  C rm >/dev/null 2>&1
+
+  lost_run lost3
+  P 'echo junk >/workspace/.git/refs/peck/base'
+  lost_ends "a refused copy when the peck names no base"
+  [[ $(wc -l <"$(rec pending)") -eq 1 ]] && ok "with no base the refused copy's line stays" || notok "with no base the pending file changed"
+  C rm >/dev/null 2>&1
 
   # A reconnect settles an unanswered copy while `diff` brings work back.
   new_repo "$work/twice"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one

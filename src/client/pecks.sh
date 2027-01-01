@@ -558,6 +558,24 @@ settle() {
 	unlock
 }
 
+# The copy sent as commit $1 was refused: the peck holds the one sent as $2. The
+# refused one's pending line goes, or it would pass for what the peck has. Only a
+# recorded copy is believed, as the peck may name any commit.
+drop_refused() {
+	lock
+	if [ -n "$2" ] && [ -e "$pending_file" ] && is_base "$2"; then
+		found=0
+		grep -v "^$1 " "$pending_file" >"$tmp/pending.left" || found=$?
+		[ "$found" -le 1 ] || die "cannot read $pending_file"
+		if [ -s "$tmp/pending.left" ]; then
+			save_text "$pending_file" "$tmp/pending.left" || die "cannot write $pending_file"
+		else
+			rm -f -- "$pending_file" || die "cannot remove $pending_file"
+		fi
+	fi
+	unlock
+}
+
 # Succeeds when commit $1 is still the recorded copy: `rm`, or another copy,
 # may have changed that since it was read. The lock is held.
 is_base() {
@@ -705,6 +723,7 @@ cmd_run() {
 				exit 1
 			fi
 			settle "$peck_base"
+			[ "$peck_base" = "$snap" ] || drop_refused "$snap" "$peck_base"
 		fi
 	elif [ ! -e "$pending_file" ] && [ ! -e "$base_file" ]; then
 		say "no record of what was sent to peck $id; diff and apply will not work from here."

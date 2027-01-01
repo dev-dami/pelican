@@ -835,9 +835,15 @@ fn flushInput(m: *Modules, e: *Entry) void {
 /// pipe takes what fits now.
 pub fn input(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []const u8, data: []const u8, eof: bool) be.Outcome(usize) {
     const e = find(m, instance, proc) orelse return notFound(usize, a, instance, proc);
-    if (e.exited) return be.fail(usize, protocol.code.invalid_state, std.fmt.allocPrint(a, "process '{s}' already exited", .{proc}) catch "process already exited");
+    // `not_found` is a refusal for good, and `pelican term` sends no more after
+    // it. `invalid_state` is one that may pass: a service about to be restarted
+    // here, a wake that failed in `Modules`.
+    if (e.exited) {
+        const code = if (e.restart_at != 0) protocol.code.invalid_state else protocol.code.not_found;
+        return be.fail(usize, code, std.fmt.allocPrint(a, "process '{s}' already exited", .{proc}) catch "process already exited");
+    }
     const wfd = if (e.kind == .terminal) e.out_fd else e.stdin_fd;
-    if (wfd < 0) return be.fail(usize, protocol.code.invalid_state, if (e.adopted) "the process was re-adopted after a daemon restart: its stdin is gone" else "the process's stdin is closed");
+    if (wfd < 0) return be.fail(usize, protocol.code.not_found, if (e.adopted) "the process was re-adopted after a daemon restart: its stdin is gone" else "the process's stdin is closed");
     flushInput(m, e);
     var off = if (e.inq.items.len == 0) writeSome(wfd, data) else 0;
     if (e.kind == .terminal) {
@@ -1277,6 +1283,39 @@ test "pecks e6: a child launched with the last descriptor is still collected" {
     try std.testing.expectEqual(.SUCCESS, linux.errno(linux.pidfd_send_signal(e.pidfd, .KILL, null, 0)));
     var info: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
     try std.testing.expectEqual(.SUCCESS, linux.errno(linux.waitid(.PIDFD, e.pidfd, &info, linux.W.EXITED | linux.W.NOWAIT, null)));
+}
+
+test "pecks x4: proc.input tells a refusal for good from one that passes" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+    const inst = instFor(m, "web") orelse return error.OutOfMemory;
+    const e = try m.gpa.create(Entry);
+    e.* = .{ .name = @constCast("svc"), .kind = .service, .argv = &.{}, .env = &.{}, .cwd = "/", .restart = .always, .arena = .init(m.gpa), .adopted = true };
+    try inst.list.append(m.gpa, e);
+    const code = struct {
+        fn of(mm: *Modules, al: std.mem.Allocator) []const u8 {
+            return switch (input(mm, al, "web", "svc", "x", false)) {
+                .fail => |f| f.code,
+                .ok => "ok",
+            };
+        }
+    }.of;
+    // Re-adopted: the stdin went with the old daemon.
+    try std.testing.expectEqualStrings(protocol.code.not_found, code(m, a));
+    // Closed by an earlier `eof`, or lost with a terminal.
+    e.adopted = false;
+    try std.testing.expectEqualStrings(protocol.code.not_found, code(m, a));
+    // Gone, and nothing will start it again.
+    e.exited = true;
+    try std.testing.expectEqualStrings(protocol.code.not_found, code(m, a));
+    // About to be restarted, with a new stdin: the same bytes may go again.
+    e.restart_at = 5;
+    try std.testing.expectEqualStrings(protocol.code.invalid_state, code(m, a));
+    e.restart_at = 0;
 }
 
 test "pecks e6: a terminal keeps the input its process has not read yet" {
