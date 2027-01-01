@@ -20,7 +20,6 @@ const actions = @import("../actions/root.zig");
 const governor = @import("../governor/root.zig");
 const isolation = @import("../isolation/root.zig");
 const iso_backend = isolation.backend;
-const ext_isolation = @import("../extensions/isolation.zig");
 const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
@@ -40,7 +39,6 @@ const profiles = @import("profiles.zig");
 const net_mod = @import("net.zig");
 const lifecycle_mod = @import("lifecycle.zig");
 const gc_mod = @import("gc.zig");
-const offload_mod = @import("offload.zig");
 const sched_mod = @import("sched.zig");
 
 pub const Paths = struct {
@@ -233,8 +231,6 @@ pub const Modules = struct {
     perm: std.heap.ArenaAllocator,
 
     rung: ?platform.Rung = null,
-    /// p6-iso: [isolation] backend every instance process starts through.
-    iso: iso_backend.Backend = .{},
     tree: ?cgroup.Tree = null,
     groups: std.StringHashMapUnmanaged(cgroup.Group) = .empty,
     st: store.Store,
@@ -249,24 +245,6 @@ pub const Modules = struct {
     stor: storage.Storage = undefined,
     /// Park ladder state (park.zig): which instances park holds frozen.
     park: park_mod.Park = .{},
-    /// p6-store: the StorageBackend (offload.zig), opened on first use.
-    plug: ?store.backend.Backend = null,
-    /// p6-store: the next offload pass (offload.tick).
-    plug_next_ms: i64 = 0,
-    /// p6-store: transfers running on worker threads (offload.Job): at
-    /// most one offload, plus resume downloads and checkpoint export /
-    /// import with a deferred reply. Their instances are `transferring`.
-    xfers: std.ArrayList(*offload_mod.Job) = .empty,
-    /// p6-store: eventfd a worker rings when its job is done (the server
-    /// polls it and asks for the deferred replies); -1 = not made yet.
-    xfer_efd: i32 = -1,
-    /// p6-store r215: host bytes running resume downloads admitted (released at job end).
-    xfer_reserved: u64 = 0,
-    /// p6-store: the token of the client request being served whose reply
-    /// may be deferred (resume of an offloaded instance); 0 = none.
-    defer_token: u64 = 0,
-    /// p6-store: offload intents left by a crash were swept (offload.zig).
-    intents_swept: bool = false,
     /// Storage write watch: where the next pass starts (storage.watchPass).
     watch_cursor: usize = 0,
     dispatcher: ?actions.Dispatcher = null,
@@ -420,9 +398,6 @@ pub const Modules = struct {
     /// Test hook (env PELICAN_TEST_CRASH_AT=spawn): SIGKILL the daemon
     /// right after a spawn created the instance, before it completes.
     crash_at_spawn: bool = false,
-    /// d5-migrate: migration backups from an earlier start remain and this
-    /// start migrated nothing; removed once the daemon listens.
-    migrate_prune: bool = false,
 
     pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable };
 
@@ -461,16 +436,6 @@ pub const Modules = struct {
                 return error.InvalidConfig;
             },
         };
-        // p6-iso-r1: extension isolation backends need a root daemon.
-        if (ext_isolation.rootlessRefusal(m.cfg.isolation.backend, linux.geteuid())) |why| {
-            m.say("config: {s}: {s}", .{ configFile(pa, paths), why });
-            return error.InvalidConfig;
-        }
-        // p6-iso-r2: no privileged helper mode.
-        if (ext_isolation.privilegedRefusal(pa, io, paths.config_dir, m.cfg.isolation.backend)) |why| {
-            m.say("config: {s}: {s}", .{ configFile(pa, paths), why });
-            return error.InvalidConfig;
-        }
         // runtime.data_dir (flag > env > config > default). Instances left
         // under the old default dir would vanish from view: refused.
         switch (pickDataDir(io, paths, m.cfg.runtime.data_dir)) {
@@ -489,50 +454,34 @@ pub const Modules = struct {
                 return error.DataDirUnsafe;
             },
         }
-        // data dir: opened once through a verified chain.
+        // data dir: opened once through a verified chain, format checked
+        // before anything in it changes.
         var why: []const u8 = "";
-        m.data_fd = fsx.openTrustedDir(paths.data_dir, 0o700, true, &why) catch |e| {
-            m.say("data dir {s}: {s} ({s})", .{ paths.data_dir, why, @errorName(e) });
-            return error.DataDirUnsafe;
-        };
+        var data: ?fsx.DataDir = null;
+        {
+            var dar = std.heap.ArenaAllocator.init(gpa);
+            defer dar.deinit();
+            data = fsx.openDataDir(dar.allocator(), io, paths.data_dir, &why) catch |e| {
+                m.say("data dir {s}: {s}", .{ paths.data_dir, why });
+                return switch (e) {
+                    error.Locked => error.StoreUnavailable,
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.DataDirUnsafe,
+                };
+            };
+        }
+        m.data_fd = data.?.fd;
         errdefer fsx.closeFd(m.data_fd);
+        // The store lock is held from the format check on: a second daemon
+        // on this data dir refuses before it touches anything. Store.open
+        // takes it over.
+        var data_lock: ?store.fsutil.Lock = data.?.lock;
+        errdefer if (data_lock) |*l| l.release();
         m.run_fd = fsx.openTrustedDir(paths.run_dir, if (mode == .root) 0o755 else 0o700, true, &why) catch |e| {
             m.say("run dir {s}: {s} ({s})", .{ paths.run_dir, why, @errorName(e) });
             return error.RunDirUnsafe;
         };
         errdefer fsx.closeFd(m.run_fd);
-        // d5-migrate: the data dir is brought to the current format (or
-        // refused) before the journal or any instance tree is opened. The
-        // store lock migrate takes before its first step is handed to
-        // Store.open: one owner from the migration on, and a second daemon
-        // on this data dir refuses before it touches anything.
-        var data_lock: ?store.fsutil.Lock = null;
-        errdefer if (data_lock) |*l| l.release();
-        {
-            var mar = std.heap.ArenaAllocator.init(gpa);
-            defer mar.deinit();
-            var mf: store.migrate.Fail = .{};
-            const rep = store.migrate.run(mar.allocator(), io, paths.data_dir, .{
-                .log = log,
-                .written_by = "pelican " ++ @import("../cli/root.zig").version,
-                .hold = &data_lock,
-                .session_max = session_mod.max_bytes,
-                .session_check = session_mod.acceptsMigrated,
-            }, &mf) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                // Another daemon holds the data dir: as when Store.open
-                // finds it locked.
-                error.Locked => {
-                    m.say("store {s}: {s}", .{ paths.data_dir, mf.msg });
-                    return error.StoreUnavailable;
-                },
-                else => {
-                    m.say("{s}", .{mf.msg});
-                    return error.DataDirUnsafe;
-                },
-            };
-            m.migrate_prune = rep.prune_after_start;
-        }
         // rung
         if (settings.probe_rung) {
             if (platform.probe(pa)) |p| {
@@ -630,7 +579,6 @@ pub const Modules = struct {
             if (m.rung == .full) try m.checkNsOwner();
         }
         if (settings.probe_rung) m.probeLaunch();
-        m.setupIsolationBackend();
         if (m.networkNote().len > 0) m.say("WARNING: {s}", .{m.networkNote()});
         return m;
     }
@@ -705,8 +653,6 @@ pub const Modules = struct {
         self.held_events.deinit(self.gpa);
         self.out_arena.deinit();
         self.degraded.deinit(self.gpa);
-        offload_mod.shutdown(self);
-        if (self.plug) |*b| b.deinit();
         fsx.closeFd(self.data_fd);
         fsx.closeFd(self.run_fd);
         self.cfg_arena.deinit();
@@ -782,47 +728,14 @@ pub const Modules = struct {
         return .{ .ok = d };
     }
 
-    /// p6-iso-r3: what an unavailable cgroup2 probe means. The namespaces
-    /// backend degrades (no memory limits); an extension backend's helpers
-    /// are confined by their cgroup, so without one the daemon refuses to
-    /// start.
-    const CgroupUnavailable = union(enum) { degrade: []const u8, refuse: []const u8 };
-    fn cgroupUnavailableOutcome(a: std.mem.Allocator, be_name: []const u8, why: []const u8) error{OutOfMemory}!CgroupUnavailable {
-        if (config.isolationExtension(be_name) != null)
-            return .{ .refuse = try std.fmt.allocPrint(a, "cgroup: {s}; [isolation] backend = \"{s}\" confines its helpers with a cgroup and cannot run without cgroup2; fix the cgroup setup or use backend = \"namespaces\"; refusing to start", .{ why, be_name }) };
-        return .{ .degrade = try std.fmt.allocPrint(a, "cgroup: {s}; instances run without memory limits", .{why}) };
-    }
-
     fn setupCgroup(self: *Modules, keep: []const []const u8) error{ OutOfMemory, CgroupNotOwned, LeftoversRemain }!void {
         const pa = self.perm.allocator();
         var opts: cgroup.Options = .{ .mode = self.settings.cgroup_mode };
         if (self.paths.cgroup_root) |r| opts.root_path = r;
         const base = switch (cgroup.probe(pa, opts)) {
             .available => |b| b,
-            .unavailable => |why| switch (try cgroupUnavailableOutcome(pa, self.cfg.isolation.backend, why)) {
-                .degrade => |note| return self.degrade(note),
-                .refuse => |msg| {
-                    self.say("{s}", .{msg});
-                    return error.CgroupNotOwned;
-                },
-            },
+            .unavailable => |why| return self.degrade(try std.fmt.allocPrint(pa, "cgroup: {s}; instances run without memory limits", .{why})),
         };
-        // p6-iso-r2: an extension backend's helpers stay in their cgroup
-        // only because the cgroup2 mount has nsdelegate (their cgroup
-        // namespace is then a delegation boundary, even for root).
-        if (config.isolationExtension(self.cfg.isolation.backend) != null) {
-            // procfs files stat as size 0: read in a loop.
-            const mi_buf = try self.gpa.alloc(u8, 1 << 20);
-            defer self.gpa.free(mi_buf);
-            const mi = @import("../platform/sys.zig").readSmall("/proc/self/mountinfo", mi_buf) orelse "";
-            switch (ext_isolation.cgroupNsdelegate(mi, base.path)) {
-                .yes => {},
-                .no, .no_mount => |r| {
-                    self.say("cgroup: [isolation] backend = \"{s}\" needs the cgroup2 mount that holds {s} to have the nsdelegate option ({s}); without it a helper could move itself out of its cgroup. Mount it with nsdelegate (systemd does by default: mount -o remount,nsdelegate /sys/fs/cgroup), or use backend = \"namespaces\"; refusing to start", .{ self.cfg.isolation.backend, base.path, if (r == .no) "not set" else "no cgroup2 mount found in /proc/self/mountinfo" });
-                    return error.CgroupNotOwned;
-                },
-            }
-        }
         var b = base;
         b.deployment = self.st.abs_dir;
         const tree = cgroup.setup(pa, b, self.hostLimits(self.cfg)) catch |e| {
@@ -1060,121 +973,9 @@ pub const Modules = struct {
         }
     }
 
-    /// p6-iso: `[isolation] backend = "extension:<name>"`: resolve the
-    /// helper and probe its caps (as the instance sandbox ids, under the
-    /// core's strictest filter). Any problem refuses every launch with it.
-    fn setupIsolationBackend(self: *Modules) void {
-        const ename = config.isolationExtension(self.cfg.isolation.backend) orelse return;
-        const pa = self.perm.allocator();
-        self.iso = .{ .kind = .extension };
-        if (linux.geteuid() == 0 and self.sandbox == null) self.sandbox = self.sandboxUser();
-        switch (ext_isolation.resolve(pa, self.io, self.paths.config_dir, ename)) {
-            .problem => |why| self.iso.probe_error = why,
-            .helper => |h| {
-                const hp = pa.create(iso_backend.ExtHelper) catch return;
-                hp.* = h;
-                self.iso.ext = hp;
-                const drop: ?HostIds = if (linux.geteuid() == 0) self.sandbox else null;
-                if (linux.geteuid() == 0 and drop == null) {
-                    self.iso.probe_error = std.fmt.allocPrint(pa, "as root the helper runs as user '{s}' (security.sandbox_user), which does not exist", .{self.sandboxName()}) catch "no sandbox user";
-                } else {
-                    const pr = iso_backend.ext.probe(pa, hp, if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null);
-                    self.iso.probe_error = pr.err;
-                    self.iso.declared = pr.declared;
-                    self.iso.verified = pr.verified;
-                }
-            },
-        }
-        if (self.iso.probe_error.len > 0) {
-            self.degrade(std.fmt.allocPrint(pa, "isolation: backend {s}: {s}; every launch is refused", .{ self.cfg.isolation.backend, self.iso.probe_error }) catch "isolation: backend unavailable") catch {};
-        } else {
-            self.say("isolation: backend {s}: caps {s}", .{ self.iso.name(), ext_isolation.describeCaps(pa, self.iso.declared, self.iso.verified) });
-        }
-    }
-
-    /// p6-iso: one status line for the isolation backend.
+    /// One status line for the isolation backend.
     pub fn isolationLine(self: *Modules, a: std.mem.Allocator) []const u8 {
-        if (self.iso.kind == .namespaces) {
-            const c = self.iso.probe(self.rung);
-            return std.fmt.allocPrint(a, "isolation backend: namespaces (rung {s}): {s}", .{ if (self.rung) |r| @tagName(r) else "unknown", ext_isolation.describeCaps(a, c, c) }) catch "";
-        }
-        if (self.iso.probe_error.len > 0) return std.fmt.allocPrint(a, "isolation backend: {s}: unavailable: {s}", .{ self.cfg.isolation.backend, self.iso.probe_error }) catch "";
-        return std.fmt.allocPrint(a, "isolation backend: {s}: caps {s}", .{ self.iso.name(), ext_isolation.describeCaps(a, self.iso.declared, self.iso.verified) }) catch "";
-    }
-
-    /// p6-iso: launch through an extension backend. The core decides from
-    /// the caps it verified (never the helper's say-so): which seccomp
-    /// filter the helper and everything it starts run under, and which
-    /// network policies can be honoured at all.
-    fn launchExt(self: *Modules, a: std.mem.Allocator, name: []const u8, cg_fd: ?i32, ls: LaunchSpec, stdin: isolation.Stdio, x: LaunchExtra) !isolation.Child {
-        const label = self.cfg.isolation.backend;
-        self.launch_diag_len = 0;
-        if (self.iso.probe_error.len > 0 or self.iso.ext == null) {
-            self.setLaunchDiag("isolation backend {s} is unavailable: {s}", .{ label, self.iso.probe_error });
-            return error.IsolationBackendUnavailable;
-        }
-        const h = self.iso.ext.?;
-        const caps = self.iso.verified;
-        const fd = cg_fd orelse {
-            self.setLaunchDiag("isolation backend {s} needs the instance cgroup (every process it starts is charged to it and killed with it); this daemon has none", .{label});
-            return error.IsolationNoCgroup;
-        };
-        const pol = net_mod.policyOf(self, name);
-        const pname = if (pol.name.len > 0) pol.name else "default";
-        if (pol.mode == .isolated or x.private_net) {
-            self.setLaunchDiag("instance {s}: network '{s}' (mode isolated: egress proxy, forwards) is not wired into extension isolation backends (backend {s}); use a network with mode = \"deny\" or \"host\"", .{ name, pname, label });
-            return error.NetworkUnsupported;
-        }
-        if (pol.unix_sockets) {
-            self.setLaunchDiag("instance {s}: network '{s}': unix_sockets = true is refused on extension isolation backends (backend {s}): the core cannot verify the helper's mount boundary before the helper runs; use backend = \"namespaces\" or a network without unix_sockets", .{ name, pname, label });
-            return error.UnixSocketsUnsupported;
-        }
-        // The network is the core's, decided before the helper exists: host
-        // = the host netns (the policy) under the no-unix filter; deny =
-        // the no-socket filter from the helper's first instruction. A
-        // helper's own netns claim is never relied on.
-        const filter: isolation.seccomp.NetFilter = if (pol.mode == .host) .no_unix else .no_sockets;
-        var expect = caps;
-        expect.own_netns = false;
-        var drop: ?HostIds = null;
-        if (linux.geteuid() == 0) {
-            const rec: ?HostIds = if (self.host_ids.get(name)) |hi| (if (hi.uid != 0 and hi.gid != 0) hi else null) else null;
-            const ids = rec orelse self.sandbox orelse {
-                const n = self.sandboxName();
-                self.setLaunchDiag("isolation ({s}): as root the helper runs as user '{s}' (security.sandbox_user), which does not exist; create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}, then restart the daemon", .{ label, n, n });
-                return error.NoSandboxUser;
-            };
-            drop = ids;
-            const wfd = self.ownInstanceDir(name, "workspace", ids.uid, ids.gid) catch |e| {
-                self.setLaunchDiag("isolation ({s}): instance dir {s}/workspace: cannot give it to the sandbox user: {s}", .{ label, name, @errorName(e) });
-                return e;
-            };
-            fsx.closeFd(wfd);
-        }
-        const ws = try std.fs.path.join(a, &.{ self.st.abs_dir, "instances", name, "workspace" });
-        var diag: isolation.Diag = .{};
-        return iso_backend.ext.launch(a, h, .{
-            .instance = name,
-            .argv = ls.argv,
-            .env = ls.env,
-            .workspace = ws,
-            .cwd = ls.cwd,
-            .cgroup_fd = fd,
-            .drop = if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null,
-            .filter = filter,
-            .rlimits = try std.mem.concat(a, isolation.Rlimit, &.{ try fsizeRlimit(a, self.fsizeLimit(name)), x.rlimits }),
-            .expect = expect,
-            .stdin = stdin,
-            .stdout = x.stdout,
-            .stderr = x.stderr,
-            .diag = &diag,
-        }) catch |e| {
-            if (diag.len > 0) {
-                self.say("isolation: launch {s}: {s}", .{ name, diag.message() });
-                self.setLaunchDiag("{s}", .{diag.message()});
-            }
-            return e;
-        };
+        return std.fmt.allocPrint(a, "isolation backend: namespaces (rung {s}): {s}", .{ if (self.rung) |r| @tagName(r) else "unknown", iso_backend.describe(self.rung) }) catch "";
     }
 
     /// "" = the probe program ran and exited 0; else why not (arena `a`).
@@ -1231,8 +1032,7 @@ pub const Modules = struct {
             chownPath(ws, sb.uid, sb.gid);
         }
         // The rung probe is the namespaces backend's, whatever [isolation] says.
-        const ns_backend: iso_backend.Backend = .{};
-        const child = ns_backend.launch(a, spec) catch |e| {
+        const child = iso_backend.launch(a, spec) catch |e| {
             // Every setup step passed; the empty layer has nothing to run.
             if (rung == .full and std.mem.endsWith(u8, diag.message(), ": exec true: NOENT")) return "";
             return if (diag.len > 0) try a.dupe(u8, diag.message()) else @errorName(e);
@@ -1894,7 +1694,6 @@ pub const Modules = struct {
     /// not broken.
     fn brokenRefusal(self: *Modules, a: std.mem.Allocator, name: []const u8) ?protocol.ErrorBody {
         // p6-store: an offload transfer holds the instance's trees.
-        if (offload_mod.transferring(self, name)) return .{ .code = protocol.code.busy, .message = offload_mod.busyMessage(a, name) };
         if (!self.broken.contains(name)) return null;
         return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance {s} is broken: its spawn was interrupted (daemon killed) and could not be rolled back at startup (see the daemon log); only `pelican destroy {s}` is accepted", .{ name, name }) catch "instance is broken (interrupted spawn not rolled back); only destroy is accepted" };
     }
@@ -2205,9 +2004,6 @@ pub const Modules = struct {
             .storage_action = if (si) |i| (if (i.evicted) "evicted" else if (i.frozen) "frozen" else if (storage.stops(i)) "refused" else "") else "",
             .cpu_usec = cpu_usec,
             .park = park_mod.stateWord(self, name) orelse "",
-            .offload = if (offload_mod.transferring(self, name)) "transferring" else if (offload_mod.isOffloaded(self, name)) "offloaded" else "",
-            .offload_bytes = if (offload_mod.readMarker(self, a, name)) |mk| mk.archive else 0,
-            .offload_backend = if (offload_mod.readMarker(self, a, name)) |mk| mk.backend else "",
             .swap_bytes = if (self.park.holds(name)) (if (self.groupFor(name)) |g| cgroup.park.swapCurrent(g.*) else 0) else 0,
         };
     }
@@ -2971,7 +2767,6 @@ pub const Modules = struct {
     }
 
     pub fn launchWith(self: *Modules, a: std.mem.Allocator, name: []const u8, image_in: []const u8, cg_fd: ?i32, ls: LaunchSpec, stdin: isolation.Stdio, x: LaunchExtra) !isolation.Child {
-        if (self.iso.kind == .extension) return self.launchExt(a, name, cg_fd, ls, stdin, x);
         const rung = self.rung orelse return error.RungUnknown;
         if (rung == .limits_only and !self.allowHostExec()) return error.HostExecOff;
         const dir = try std.fs.path.join(a, &.{ self.st.abs_dir, "instances", name });
@@ -3142,7 +2937,7 @@ pub const Modules = struct {
             },
             .limits_only => {},
         }
-        const child = self.iso.launch(a, spec) catch |e| {
+        const child = iso_backend.launch(a, spec) catch |e| {
             if (diag.len > 0) {
                 self.say("isolation: launch {s}: {s}", .{ name, diag.message() });
                 self.setLaunchDiag("{s}", .{diag.message()});
@@ -3648,8 +3443,6 @@ pub const Modules = struct {
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "upload", e);
         // p6-store: the workspace of an offloaded instance is on the
         // backend; a file written into the empty tree would be lost at resume.
-        if (offload_mod.transferring(self, name)) return be.fail(u64, protocol.code.busy, offload_mod.busyMessage(a, name));
-        if (offload_mod.isOffloaded(self, name)) return be.fail(u64, protocol.code.invalid_state, self.evictedMessage(a, name));
         const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(u64, a, "instance", "upload", e);
         defer fsx.closeFd(ws);
         const r: be.Outcome(u64) = switch (op) {
@@ -3890,10 +3683,6 @@ pub const Modules = struct {
             pol.created_ms = loop_mod.wallMs();
             lpol = pol;
         }
-        // p6-iso: agent sessions bind their CLI and home into a namespaces
-        // sandbox; an extension backend runs workloads on its own terms.
-        if (spec.agent != null and self.iso.kind == .extension)
-            return be.fail(R, protocol.code.unsupported, std.fmt.allocPrint(a, "agent sessions need [isolation] backend = \"namespaces\"; this daemon uses {s} (spawn a program instance instead)", .{self.cfg.isolation.backend}) catch "agent sessions need the namespaces isolation backend");
         if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0) orelse @import("harness.zig").checkAgent(self, a, ag.kind)) |why| return be.fail(R, protocol.code.bad_params, why);
         // Agent instance: kind, model, tools and the d5-mcp config (MCP
         // servers, hooks, settings) are recorded at birth in agent.json.
@@ -3926,7 +3715,7 @@ pub const Modules = struct {
         if (spec.image.len > 0) {
             ref = images.acquireRef(a, self.io, self.paths.data_dir, spec.image) catch
                 return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "image '{s}' not found; `pelican image ls` lists built images", .{spec.image}) catch "image not found");
-        } else if ((spec.argv.len > 0 or spec.agent != null) and self.rung == .full and self.iso.kind == .namespaces) {
+        } else if ((spec.argv.len > 0 or spec.agent != null) and self.rung == .full) {
             const img = if (spec.agent != null) images.defaultAgentImage(a, self.io, self.paths.data_dir) orelse "" else self.imageFor(a, "");
             if (img.len == 0) return be.fail(R, protocol.code.not_found, if (spec.agent != null)
                 "no agent image built; run `pelican image create agent` first (or pass --image)"
@@ -4221,7 +4010,6 @@ pub const Modules = struct {
         if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         _ = self.st.get(name) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
         // p6-store: an offloaded workspace is on the backend (r211).
-        if (offload_mod.treeRefusal(self, a, name, "read")) |e| return .{ .fail = e };
         const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
         defer fsx.closeFd(ws);
         return fsx.readIn(a, ws, path, offset, max);
@@ -4234,7 +4022,6 @@ pub const Modules = struct {
         // p6-store: a write into the empty tree of an offloaded instance
         // would be wiped by the resume (review r211): resume first. The
         // agent home stays local (`--home`).
-        if (!opts.home) if (offload_mod.treeRefusal(self, a, name, "write")) |e| return .{ .fail = e };
         // Soft quota: no growth while over, nor a write that would pass the
         // limit; an empty write (truncate) is how space comes back.
         if (data.len > 0) {
@@ -5813,7 +5600,6 @@ pub const Modules = struct {
         // c4-gc: periodic disk GC of agent session transcripts.
         gc_mod.tick(self, a);
         // p6-store: [storage] offload_after.
-        offload_mod.tick(self, a);
         const now = loop_mod.wallMs();
         if (now >= self.drift_next_ms) {
             self.drift_next_ms = now + 2000;
@@ -6736,23 +6522,6 @@ const Size = struct {
         return config.units.formatSize(w, self.b);
     }
 };
-
-test "p6-iso-r3: an unavailable cgroup2 refuses an extension isolation backend; namespaces degrades" {
-    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ab.deinit();
-    const a = ab.allocator();
-    switch (try Modules.cgroupUnavailableOutcome(a, "extension:sandbox", "no cgroup2 mount")) {
-        .refuse => |m| {
-            try std.testing.expect(std.mem.indexOf(u8, m, "no cgroup2 mount") != null);
-            try std.testing.expect(std.mem.indexOf(u8, m, "refusing to start") != null);
-        },
-        .degrade => return error.TestUnexpectedResult,
-    }
-    switch (try Modules.cgroupUnavailableOutcome(a, "namespaces", "no cgroup2 mount")) {
-        .degrade => |m| try std.testing.expect(std.mem.indexOf(u8, m, "without memory limits") != null),
-        .refuse => return error.TestUnexpectedResult,
-    }
-}
 
 test "Size formats with config units" {
     var buf: [32]u8 = undefined;
