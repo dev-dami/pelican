@@ -2,6 +2,7 @@
 //! leave the workspace (openat2 RESOLVE_BENEATH|NO_SYMLINKS), and the
 //! fd-relative helpers the run dir code uses.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const be = @import("backend.zig");
 const store = @import("../store/root.zig");
@@ -55,6 +56,15 @@ pub fn lstatAt(dirfd: i32, name: [*:0]const u8) Error!?Stat {
         .NOENT => null,
         else => error.IoFailed,
     };
+}
+
+/// Whether `path` (the last component not followed) is the dir held by `fd`.
+pub fn isDirAt(fd: i32, path: []const u8) bool {
+    var b: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const held = fstat(fd) catch return false;
+    const named = lstatAt(linux.AT.FDCWD, toZ(&b, path) catch return false) catch return false;
+    const st = named orelse return false;
+    return st.ino == held.ino and st.dev_major == held.dev_major and st.dev_minor == held.dev_minor;
 }
 
 pub fn closeFd(fd: i32) void {
@@ -247,34 +257,44 @@ const format_max = 4096;
 
 pub const DataDir = struct { fd: i32, lock: store.fsutil.Lock };
 
+/// Test hooks (unit tests only): run between the first check and the lock,
+/// and once the dir is accepted, before the caller opens anything in it.
+pub var test_before_lock: ?*const fn () void = null;
+pub var test_after_open: ?*const fn () void = null;
+
 const bad_format_msg = "invalid or unreadable FORMAT; expected format 4";
 const legacy_msg = "unversioned data directory contains existing state; expected format 4";
 
 /// Open the daemon's data dir: trusted chain, current format (or a fresh
 /// dir), store lock. A refused dir is left exactly as it was: no chmod, no
-/// lock file, no marker. On success the caller owns the fd and the lock.
+/// lock file, no marker, and an existing lock file keeps its bytes. On success the caller owns the fd and the lock.
 /// `why` is static or allocated in `a`.
 pub fn openDataDir(a: std.mem.Allocator, io: std.Io, path: []const u8, why: *[]const u8) !DataDir {
     why.* = "cannot open or check the data directory";
     const fd = try pinTrustedDir(path, 0o700, true, why);
     errdefer closeFd(fd);
     _ = try checkDataDir(a, io, fd, why);
-    try setDirMode(fd, 0o700, why);
+    if (builtin.is_test) if (test_before_lock) |f| f();
     const dir: std.Io.Dir = .{ .handle = fd };
     var diag: store.fsutil.Diag = .{};
-    var lock = store.fsutil.Lock.acquire(dir, &diag) catch |e| {
+    var lock = store.fsutil.Lock.hold(dir, &diag) catch |e| {
         why.* = try a.dupe(u8, diag.message());
         return e;
     };
     errdefer lock.release();
     // Again under the lock: another pelican may have changed it since.
-    if (try checkDataDir(a, io, fd, why) == .fresh) {
+    // Nothing is changed until this passes.
+    const state = try checkDataDir(a, io, fd, why);
+    try setDirMode(fd, 0o700, why);
+    lock.publish();
+    if (state == .fresh) {
         const text = try std.fmt.allocPrint(a, "format = {d}\nwritten_by = pelican {s}\n", .{ data_format, version });
         store.fsutil.atomicWrite(io, dir, format_file, text) catch |e| {
             why.* = try std.fmt.allocPrint(a, "cannot write FORMAT: {s}", .{@errorName(e)});
             return e;
         };
     }
+    if (builtin.is_test) if (test_after_open) |f| f();
     return .{ .fd = fd, .lock = lock };
 }
 
@@ -289,7 +309,7 @@ fn checkDataDir(a: std.mem.Allocator, io: std.Io, data_fd: i32, why: *[]const u8
             why.* = try std.fmt.allocPrint(a, "unsupported data directory format: expected {d}, found {d}", .{ data_format, v });
             return error.UnsupportedFormat;
         }
-        try refuseOffloaded(a, io, data_fd, why);
+        try refuseUnsupported(a, io, data_fd, why);
         return .current;
     }
     const d = try reopenDir(data_fd, ".", why);
@@ -361,13 +381,16 @@ fn parseFormat(text: []const u8) ?u32 {
     return version_found;
 }
 
-/// An alpha could move a hibernated instance's workspace to remote storage
-/// and leave this marker in its dir. This build cannot fetch it back.
-fn refuseOffloaded(a: std.mem.Allocator, io: std.Io, data_fd: i32, why: *[]const u8) !void {
+/// State an older build kept in an instance dir and this one would ignore:
+/// an alpha's marker of a workspace moved to remote storage (cannot be
+/// fetched back), and the `profile` and `lifecycle` records, which set an
+/// instance's limits and resume rules.
+fn refuseUnsupported(a: std.mem.Allocator, io: std.Io, data_fd: i32, why: *[]const u8) !void {
     if (try lstatAt(data_fd, "instances") == null) return;
     const d = try reopenDir(data_fd, "instances", why);
     defer d.close(io);
     var it = d.iterate();
+    var recorded: std.ArrayList([]const u8) = .empty;
     while (it.next(io) catch return unreadable(why)) |e| {
         // Dot names are half-created or half-destroyed dirs, never adopted.
         if (e.name.len == 0 or e.name[0] == '.') continue;
@@ -379,7 +402,20 @@ fn refuseOffloaded(a: std.mem.Allocator, io: std.Io, data_fd: i32, why: *[]const
             why.* = try std.fmt.allocPrint(a, "instance '{s}' has its workspace in remote storage (instances/{s}/offloaded.json), which this version cannot read", .{ e.name, e.name });
             return error.Offloaded;
         }
+        const profile = try lstatAt(d.handle, std.fmt.bufPrintZ(&b, "{s}/profile", .{e.name}) catch return unreadable(why)) != null;
+        const lifecycle = try lstatAt(d.handle, std.fmt.bufPrintZ(&b, "{s}/lifecycle", .{e.name}) catch return unreadable(why)) != null;
+        if (!profile and !lifecycle) continue;
+        const what = if (profile and lifecycle) "profile, lifecycle" else if (profile) "profile" else "lifecycle";
+        try recorded.append(a, try std.fmt.allocPrint(a, "'{s}' ({s})", .{ e.name, what }));
     }
+    if (recorded.items.len == 0) return;
+    std.mem.sort([]const u8, recorded.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    why.* = try std.fmt.allocPrint(a, "instances with profile or lifecycle records, which this version does not apply (they would get other limits and resume rules): {s}. Start the old version again and finish with them there, or destroy them there (`pelican destroy <name>`), then start this version", .{try std.mem.join(a, ", ", recorded.items)});
+    return error.UnsupportedRecords;
 }
 
 fn unreadable(why: *[]const u8) error{IoFailed} {
@@ -1123,8 +1159,16 @@ test "workspace opens from the data dir fd; a symlinked instance dir is refused"
     try testing.expectError(error.NotFound, openWorkspace(data, "missing", false));
 }
 
-/// Every entry under `path` with its mode and contents, in name order.
-fn testSnapshot(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+fn testMtime(a: std.mem.Allocator, dirfd: i32, name: []const u8) ![]const u8 {
+    var x: linux.Statx = undefined;
+    const r = linux.statx(dirfd, try a.dupeZ(u8, name), linux.AT.SYMLINK_NOFOLLOW, .{ .MTIME = true }, &x);
+    if (linux.errno(r) != .SUCCESS) return error.IoFailed;
+    return std.fmt.allocPrint(a, "{d}.{d:0>9}", .{ x.mtime.sec, x.mtime.nsec });
+}
+
+/// Every entry under `path`, and `path` itself, with mode, inode, mtime and
+/// contents, in name order.
+pub fn testSnapshot(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
     var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
     var lines: std.ArrayList([]const u8) = .empty;
@@ -1134,7 +1178,7 @@ fn testSnapshot(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 
         var b: [1024]u8 = undefined;
         const st = (try lstatAt(dir.handle, try toZ(&b, e.path))).?;
         const data = if (linux.S.ISREG(st.mode)) try dir.readFileAlloc(io, e.path, a, .limited(1 << 16)) else "";
-        try lines.append(a, try std.fmt.allocPrint(a, "{s} {o} {d} {s}", .{ e.path, st.mode, st.ino, data }));
+        try lines.append(a, try std.fmt.allocPrint(a, "{s} {o} {d} {s} {s}", .{ e.path, st.mode, st.ino, try testMtime(a, dir.handle, e.path), data }));
     }
     std.mem.sort([]const u8, lines.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
@@ -1142,7 +1186,7 @@ fn testSnapshot(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 
         }
     }.lt);
     const self = (try lstatAt(linux.AT.FDCWD, try toZ(try a.alloc(u8, path.len + 1), path))).?;
-    try lines.append(a, try std.fmt.allocPrint(a, ". {o}", .{self.mode}));
+    try lines.append(a, try std.fmt.allocPrint(a, ". {o} {d} {s}", .{ self.mode, self.ino, try testMtime(a, linux.AT.FDCWD, path) }));
     return std.mem.join(a, "\n", lines.items);
 }
 
@@ -1285,4 +1329,66 @@ test "FORMAT: a data dir another process holds is error.Locked" {
     }
     try testing.expectError(error.Locked, openDataDir(a, io, t.path, &why));
     try testing.expect(std.mem.indexOf(u8, why, "locked") != null);
+}
+
+test "finding 4: instances with profile or lifecycle records are refused by name, unchanged; without them it opens" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const root = try tmpDir(a, "fmt-records");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const t = try TestData.make(a, root, "data");
+    try t.file("FORMAT", "format = 4\n");
+    try t.file("instances/small/meta.json", "{}");
+    try t.file("instances/small/profile", "profile=restricted\npids_max=64\n");
+    try t.file("instances/hand/lifecycle", "name=manual\nmode=manual\n");
+    try t.file("instances/plain/meta.json", "{}");
+    // Half-made or half-destroyed dirs are never adopted.
+    try t.file("instances/.trash-x/profile", "p");
+    try t.refused(error.UnsupportedRecords, "instances with profile or lifecycle records, which this version does not apply (they would get other limits and resume rules): 'hand' (lifecycle), 'small' (profile). Start the old version again and finish with them there, or destroy them there (`pelican destroy <name>`), then start this version");
+    try t.dir.deleteTree(io, "instances/small");
+    try t.dir.deleteTree(io, "instances/hand");
+    try t.opened();
+}
+
+test "finding 6: a start that loses the lock changes nothing, and one that fails the check under the lock does not chmod or rewrite the lock file" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const root = try tmpDir(a, "fmt-contend");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const t = try TestData.make(a, root, "data");
+    try t.file("FORMAT", "format = 4\n");
+    try t.file("store.lock", "12345\n");
+    const held = try t.dir.openFile(io, "store.lock", .{ .mode = .read_write });
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.flock(held.handle, LOCK_EX | LOCK_NB)));
+    try t.refused(error.Locked, "store is locked by another process (advisory pid 12345); is another pelican daemon running on this data dir?");
+    held.close(io);
+}
+
+fn testNewerFormat() void {
+    std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = test_format_path, .data = "format = 5\n" }) catch unreachable;
+}
+var test_format_path: []const u8 = "";
+
+test "finding 6: a dir that turns bad before the lock keeps its mode and lock file" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const root = try tmpDir(a, "fmt-turned");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const t = try TestData.make(a, root, "data");
+    try t.file("FORMAT", "format = 4\n");
+    try t.file("store.lock", "12345\n");
+    test_format_path = try std.fs.path.join(a, &.{ t.path, "FORMAT" });
+    test_before_lock = testNewerFormat;
+    defer test_before_lock = null;
+    var why: []const u8 = "";
+    try testing.expectError(error.UnsupportedFormat, openDataDir(a, io, t.path, &why));
+    try testing.expectEqualStrings("12345\n", try t.dir.readFileAlloc(io, "store.lock", a, .limited(64)));
+    var b: [1024]u8 = undefined;
+    try testing.expectEqual(@as(u32, 0o750), (try lstatAt(linux.AT.FDCWD, try toZ(&b, t.path))).?.mode & 0o7777);
 }

@@ -97,6 +97,40 @@ fn logLine(w: *std.Io.Writer, comptime fmt: []const u8, args: anytype) void {
     w.flush() catch {};
 }
 
+/// `path` is `dir` or lies inside it. Lexical: both dirs are later walked
+/// with symlinks and ".." refused.
+fn isWithin(a: std.mem.Allocator, path: []const u8, dir: []const u8) !bool {
+    const p = try std.fs.path.resolve(a, &.{path});
+    const d = try std.fs.path.resolve(a, &.{dir});
+    if (!std.mem.startsWith(u8, p, d)) return false;
+    return p.len == d.len or std.mem.endsWith(u8, d, "/") or p[d.len] == '/';
+}
+
+/// Startup chmods the run dir and puts the lock, pid, socket and log in it
+/// before the data dir is checked, so it must not be the data dir or inside
+/// it. The data dir may be inside the run dir (the no-HOME fallback is).
+fn refuseSharedDirs(a: std.mem.Allocator, io: std.Io, paths: modules.Paths, err: *std.Io.Writer) !void {
+    var why: []const u8 = "";
+    const cfg = modules.loadConfig(a, io, paths, a, &why, null) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            logLine(err, "config: {s}: {s}", .{ modules.configFile(a, paths), why });
+            return error.InvalidConfig;
+        },
+    };
+    // The dir runtime.data_dir names, and also the old one when instances
+    // strand it there (Modules.init refuses that, but only later).
+    const dirs: [2][]const u8 = switch (modules.pickDataDir(io, paths, cfg.runtime.data_dir)) {
+        .use => |d| .{ d, d },
+        .stranded => .{ cfg.runtime.data_dir, paths.data_dir },
+        .keep, .relative => .{ paths.data_dir, paths.data_dir },
+    };
+    for (dirs) |data| if (try isWithin(a, paths.run_dir, data)) {
+        logLine(err, "run dir {s} is the data dir {s} or inside it; startup writes to the run dir before it has checked the data dir. Give them separate paths (--run-dir or PELICAN_RUN_DIR; --data-dir, PELICAN_DATA_DIR or runtime.data_dir); refusing to start", .{ paths.run_dir, data });
+        return error.RunDirUnsafe;
+    };
+}
+
 /// Run until shutdown.
 pub fn run(ctx: *Ctx, opts: Options) Error!void {
     runChecked(ctx, opts) catch |e| switch (e) {
@@ -130,6 +164,8 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     // Likewise SO_PEERPIDFD: without it no peer can be identified, so the
     // daemon would come up and then refuse every client.
     try requirePeerPidfd(ctx.err, server.peerPidfdSupported());
+    // Before the first write to the run dir: it may be the data dir.
+    try refuseSharedDirs(a, ctx.io, paths, ctx.err);
     var why: []const u8 = "";
     const dfd = rundir.openRunDir(ctx.io, paths.run_dir, if (mode == .root) 0o755 else 0o700, &why) catch |e| {
         ctx.err.print("pelican daemon: run dir {s}: {s} ({s})\n", .{ paths.run_dir, why, @errorName(e) }) catch {};
@@ -485,4 +521,146 @@ test {
     _ = @import("session.zig");
     _ = @import("proc.zig");
     _ = @import("gc.zig");
+}
+
+/// A daemon start in a forked child (single-threaded, as `runChecked`
+/// requires): the error name and the log. Killed if it is still up after 20 s.
+fn testStart(a: std.mem.Allocator, opts: Options, out_path: []const u8) ![]const u8 {
+    const io = std.testing.io;
+    const r = linux.fork();
+    if (linux.errno(r) != .SUCCESS) return error.ForkFailed;
+    if (r == 0) {
+        var log: [4096]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&log);
+        var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var env: std.process.Environ.Map = .init(ar.allocator());
+        var ctx: Ctx = .{ .gpa = std.heap.page_allocator, .arena = ar.allocator(), .io = io, .env = &env, .out = &w, .err = &w };
+        const name = if (runChecked(&ctx, opts)) |_| "started" else |e| @errorName(e);
+        w.print("result={s}\n", .{name}) catch {};
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = w.buffered() }) catch linux.exit_group(1);
+        linux.exit_group(0);
+    }
+    const pid: i32 = @intCast(r);
+    const pidfd: i32 = @intCast(linux.pidfd_open(pid, 0));
+    defer _ = linux.close(pidfd);
+    var pfd = [1]linux.pollfd{.{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 }};
+    const up = linux.poll(&pfd, 1, 20_000) == 0;
+    if (up) _ = linux.kill(pid, .KILL);
+    var status: u32 = 0;
+    _ = linux.waitpid(pid, &status, 0);
+    if (up) return "result=still running";
+    return std.Io.Dir.cwd().readFileAlloc(io, out_path, a, .limited(8192));
+}
+
+var test_swap: [3][]const u8 = undefined;
+/// Puts the dir prepared as test_swap[1] where the checked data dir was.
+fn testSwapDataDir() void {
+    const cwd = std.Io.Dir.cwd();
+    cwd.rename(test_swap[0], cwd, test_swap[2], std.testing.io) catch unreachable;
+    cwd.rename(test_swap[1], cwd, test_swap[0], std.testing.io) catch unreachable;
+}
+
+test "findings 6-8: a daemon refusing a data dir leaves every byte, mode, inode and mtime" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const root = try std.fmt.allocPrint(a, "/tmp/pelican-c6-refuse-{d}-{d}", .{ linux.getpid(), loop.nowMs() });
+    defer cwd.deleteTree(io, root) catch {};
+    const Case = struct {
+        name: []const u8,
+        files: []const [2][]const u8,
+        err: []const u8,
+        msg: []const u8,
+        run: enum { apart, same, inside } = .apart,
+        locked: bool = false,
+        swap: bool = false,
+    };
+    const old = [_][2][]const u8{ .{ "FORMAT", "format = 3\n" }, .{ "instances/a/meta.json", "{}" } };
+    const current = [_][2][]const u8{ .{ "FORMAT", "format = 4\n" }, .{ "store.lock", "12345\n" } };
+    const cases = [_]Case{
+        .{ .name = "old", .files = &old, .err = "DataDirUnsafe", .msg = "expected 4, found 3" },
+        .{ .name = "none", .files = &.{.{ "instances/a/meta.json", "{}" }}, .err = "DataDirUnsafe", .msg = "unversioned data directory" },
+        .{ .name = "newer", .files = &.{.{ "FORMAT", "format = 5\n" }}, .err = "DataDirUnsafe", .msg = "expected 4, found 5" },
+        .{ .name = "locked", .files = &current, .err = "StoreUnavailable", .msg = "locked by another process", .locked = true },
+        .{ .name = "replaced", .files = &current, .err = "DataDirUnsafe", .msg = "replaced while the daemon was starting", .swap = true },
+        .{ .name = "same-old", .files = &old, .err = "RunDirUnsafe", .msg = "is the data dir", .run = .same },
+        .{ .name = "same-fresh", .files = &.{}, .err = "RunDirUnsafe", .msg = "is the data dir", .run = .same },
+        .{ .name = "run-inside", .files = &old, .err = "RunDirUnsafe", .msg = "is the data dir", .run = .inside },
+    };
+    var bad: usize = 0;
+    for (cases) |c| {
+        const base = try std.fs.path.join(a, &.{ root, c.name });
+        const data = try std.fs.path.join(a, &.{ base, "data" });
+        // `replaced` watches the dir that takes the data dir's place.
+        const watched = if (c.swap) try std.fs.path.join(a, &.{ base, "next" }) else data;
+        try cwd.createDirPath(io, try std.fs.path.join(a, &.{ base, "cfg" }));
+        const made = [_][]const u8{ data, watched };
+        for (made[0..if (c.swap) 2 else 1]) |d| {
+            try cwd.createDirPath(io, d);
+            _ = linux.chmod((try a.dupeZ(u8, d)).ptr, 0o750);
+            for (c.files) |f| {
+                const p = try std.fs.path.join(a, &.{ d, f[0] });
+                try cwd.createDirPath(io, std.fs.path.dirname(p).?);
+                try cwd.writeFile(io, .{ .sub_path = p, .data = f[1] });
+            }
+        }
+        var held: ?std.Io.File = null;
+        defer if (held) |h| h.close(io);
+        if (c.locked) {
+            held = try cwd.openFile(io, try std.fs.path.join(a, &.{ data, "store.lock" }), .{ .mode = .read_write });
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.flock(held.?.handle, fsx.LOCK_EX | fsx.LOCK_NB)));
+        }
+        if (c.swap) {
+            test_swap = .{ data, watched, try std.fs.path.join(a, &.{ base, "was" }) };
+            fsx.test_after_open = testSwapDataDir;
+        }
+        defer fsx.test_after_open = null;
+        const before = try fsx.testSnapshot(a, io, watched);
+        const got = try testStart(a, .{
+            .config_dir = try std.fs.path.join(a, &.{ base, "cfg" }),
+            .data_dir = data,
+            .run_dir = switch (c.run) {
+                .apart => try std.fs.path.join(a, &.{ base, "run" }),
+                .same => data,
+                .inside => try std.fs.path.join(a, &.{ data, "run" }),
+            },
+            .foreground = true,
+            .settings = .{ .probe_rung = false, .use_cgroup = false },
+        }, try std.fs.path.join(a, &.{ base, "out" }));
+        const after = try fsx.testSnapshot(a, io, data);
+        const refused = std.mem.indexOf(u8, got, try std.fmt.allocPrint(a, "result={s}\n", .{c.err})) != null and std.mem.indexOf(u8, got, c.msg) != null;
+        if (!refused or !std.mem.eql(u8, before, after)) {
+            bad += 1;
+            std.debug.print("{s}: refused as expected: {}, unchanged: {}\n{s}\n", .{ c.name, refused, std.mem.eql(u8, before, after), got });
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "finding 8: a run dir that is the data dir runtime.data_dir names is refused before it is touched" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const root = try std.fmt.allocPrint(a, "/tmp/pelican-c6-overlap-{d}-{d}", .{ linux.getpid(), loop.nowMs() });
+    defer cwd.deleteTree(io, root) catch {};
+    const cfg = try std.fs.path.join(a, &.{ root, "cfg" });
+    const data = try std.fs.path.join(a, &.{ root, "data" });
+    try cwd.createDirPath(io, cfg);
+    try cwd.writeFile(io, .{
+        .sub_path = try std.fs.path.join(a, &.{ cfg, "pelican.toml" }),
+        .data = try std.fmt.allocPrint(a, "[runtime]\ndata_dir = \"{s}/\"\n", .{data}),
+    });
+    var log: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&log);
+    var paths: modules.Paths = .{ .config_dir = cfg, .data_dir = try std.fs.path.join(a, &.{ root, "default" }), .data_dir_from_default = true, .run_dir = data, .socket = "s" };
+    try std.testing.expectError(error.RunDirUnsafe, refuseSharedDirs(a, io, paths, &w));
+    // A sibling whose name only starts the same, and a data dir inside the run dir, are fine.
+    paths.run_dir = try std.fmt.allocPrint(a, "{s}-run", .{data});
+    try refuseSharedDirs(a, io, paths, &w);
+    paths.run_dir = root;
+    try refuseSharedDirs(a, io, paths, &w);
 }
