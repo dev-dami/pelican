@@ -27,7 +27,6 @@ const turn_mod = @import("turn.zig");
 const proc_mod = @import("proc.zig");
 const interactive = @import("interactive.zig");
 const session_mod = @import("session.zig");
-const admission = @import("admission.zig");
 const storage = @import("storage.zig");
 const park_mod = @import("park.zig");
 const uidpool = @import("uidpool.zig");
@@ -191,8 +190,6 @@ pub const Modules = struct {
     /// The daemon's own executable (multi-call `pelican __anchor` is the
     /// namespace anchor); "" = unknown.
     self_exe: []const u8 = "",
-    /// Turn admission measurements and learning (admission.zig, a2-admit).
-    adm: admission.State = .{},
     gpa: std.mem.Allocator,
     io: std.Io,
     paths: Paths,
@@ -462,8 +459,6 @@ pub const Modules = struct {
         // Before anything opens or recreates an instance's trees.
         try m.refuseOldCheckpoints();
         errdefer m.dropRuntimeMaps();
-        // Learned turn estimates from the last run (jf2-mem).
-        admission.loadLearner(m);
         // Restart policy: what each instance runs comes back from the
         // store; instances it marks running are re-adopted when their
         // cgroup is provably ours (processes live on), every other one is
@@ -541,7 +536,6 @@ pub const Modules = struct {
         self.host_ids.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
-        self.adm.deinit(self.gpa);
         self.limit_fails.deinit(self.gpa);
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
@@ -1919,72 +1913,12 @@ pub const Modules = struct {
 
     // ---- governor ----
 
-    /// The governor's guaranteed memory for an instance: instance.memory_min,
-    /// raised while a turn runs to the reservation that turn was admitted
-    /// with (stored on it, never repriced by later learning or by its own
-    /// growth: jf2-mem grows `reserve`, not this floor). Admission
-    /// checks that the floors fit the governor's pool (`floorsInUse`,
-    /// `floorPool`); without the floor the elastic split could hand a
-    /// claude turn (~115 MiB) a fair share like 67 MiB as memory.high, and
-    /// with no swap it stalls in reclaim for tens of seconds (a2-e2e).
-    fn turnFloor(self: *Modules, id: []const u8) u64 {
-        const base_min = self.cfg.instance.memory_min;
-        const lv = self.adm.live.get(id) orelse return base_min;
-        return @max(base_min, lv.floor);
-    }
-
     /// The governor's pool for minimums: the pool, less parent_reserve in
     /// strict mode (what planImpl splits).
     pub fn floorPool(self: *Modules) u64 {
         const s = self.govSettings();
         const pool = self.budget().pool();
         return if (s.hard_limit_mode == .strict) pool -| s.parent_reserve else pool;
-    }
-
-    /// Sum of the memory_min the governor would guarantee now (every
-    /// resident, live turns at their stored reservation). Exactly what the
-    /// next plan's snapshot holds; on error the check fails closed.
-    pub fn floorsInUse(self: *Modules, a: std.mem.Allocator) u64 {
-        return self.governorLoad(a, "").floors;
-    }
-
-    pub const GovernorLoad = struct {
-        /// Sum of memory_min of residents (`floorsInUse`).
-        floors: u64,
-        /// The same over residents that are not live turns (what stays with
-        /// no turn live; admit.zeroLiveRoom).
-        floors_other: u64 = 0,
-        /// Residents counted against max_active.
-        active: u32,
-        /// `name` is one of them.
-        resident: bool,
-        /// Idle time (ms) of the resident the governor would evict first
-        /// for a slot: its policy's eviction order over residents with no
-        /// running exec; null = none.
-        victim_idle_ms: ?u64 = null,
-    };
-
-    /// From one snapshot, what turn admission checks against the governor:
-    /// its floors in use, the residents it counts against max_active,
-    /// whether `name` is already one, and how long the first slot victim
-    /// has been idle. On error it fails closed.
-    pub fn governorLoad(self: *Modules, a: std.mem.Allocator, name: []const u8) GovernorLoad {
-        const fail: GovernorLoad = .{ .floors = std.math.maxInt(u64), .floors_other = std.math.maxInt(u64), .active = std.math.maxInt(u32), .resident = false };
-        const snap = self.snapshot(a, null) catch return fail;
-        var out: GovernorLoad = .{ .floors = 0, .active = 0, .resident = false };
-        const pol = self.gov.policy;
-        var victim: ?*const governor.Instance = null;
-        for (snap.instances) |*i| {
-            if (i.state == .evicted) continue;
-            out.floors +|= i.memory_min;
-            if (!self.adm.live.contains(i.id)) out.floors_other +|= i.memory_min;
-            out.active +|= 1;
-            if (std.mem.eql(u8, i.id, name)) out.resident = true;
-            if (i.state == .running) continue;
-            if (victim == null or pol.evictBefore(pol.ctx, i, victim.?, snap.now_ms)) victim = i;
-        }
-        if (victim) |v| out.victim_idle_ms = @intCast(@max(snap.now_ms - v.last_active_ms, 0));
-        return out;
     }
 
     fn snapshot(self: *Modules, a: std.mem.Allocator, extra: ?governor.Request) !governor.Snapshot {
@@ -2012,14 +1946,13 @@ pub const Modules = struct {
             var gi: governor.Instance = .{
                 .id = id,
                 .state = if (in_turn) .running else if (st != .evicted and self.park.holds(id)) .frozen else st,
-                .memory_min = @min(self.turnFloor(id), meta.memory_max),
+                .memory_min = @min(self.cfg.instance.memory_min, meta.memory_max),
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
                 .cpu_weight = meta.cpu_weight,
                 .priority = meta.priority,
                 .owner = self.owners.get(id),
                 .last_active_ms = meta.last_active_ms,
-                .live_since_ms = if (in_turn) (if (self.adm.live.get(id)) |lv| lv.started_ms else 0) else null,
             };
             if (self.cg_info.get(id)) |ci| {
                 // An evicted instance (cgroup gone) reports the last count
@@ -3089,7 +3022,6 @@ pub const Modules = struct {
         if (@hasField(be.Backend.VTable, "last_results")) v.last_results = lastResultsVt;
         if (@hasField(be.Backend.VTable, "has_program")) v.has_program = hasProgramVt;
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
-        if (@hasField(be.Backend.VTable, "turn_slots")) v.turn_slots = turnSlotsVt;
         if (@hasField(be.Backend.VTable, "turn_check")) v.turn_check = turnCheckVt;
         v.proc_start = procStartVt;
         v.proc_list = procListVt;
@@ -3298,13 +3230,29 @@ pub const Modules = struct {
         return turn_mod.start(me(p), a, caller, req);
     }
 
-    fn turnSlotsVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
-        return admission.slots(me(p), a, name);
+    fn turnRefusal(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
+        const meta = m.st.get(name) catch |e| return .{ .err = switch (be.lookupError(void, a, name, e)) {
+            .fail => |f| f,
+            .ok => .{ .code = protocol.code.not_found, .message = "instance not found" },
+        } };
+        var out: be.TurnCheck = .{};
+        const am = turn_mod.readMeta(m, a, name);
+        const kind: ?agents_mod.Kind = if (am) |x| agents_mod.Kind.parse(x.kind) else null;
+        if (am == null)
+            out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name}) catch "not an agent instance" }
+        else if (kind != null and !turn_mod.credsConfigured(m, kind.?))
+            // Before starting: the CLI would only say "Not logged in".
+            out.err = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage(kind.?) }
+        else if (meta.state == .evicted and turn_mod.userHibernated(m, name))
+            out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' was hibernated with `pelican hibernate`; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" }
+        else if (m.storageRefusal(a, name, "turn")) |msg|
+            out.err = .{ .code = protocol.code.limit_reached, .message = msg };
+        return out;
     }
 
     fn turnCheckVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
         if (me(p).brokenRefusal(a, name)) |e| return .{ .err = e };
-        var out = admission.check(me(p), a, name);
+        var out = turnRefusal(me(p), a, name);
         // A live Claude: no turn is started or left queued behind it.
         if (interactive.isLive(me(p), name))
             out.err = .{ .code = protocol.code.busy, .message = interactive.busy_msg };
@@ -4100,7 +4048,6 @@ pub const Modules = struct {
             st.launch_refused = self.probe_fail;
         st.details = det.items;
         st.queued = queued.items;
-        st.turns = admission.status(self);
         return .{ .ok = st };
     }
 
@@ -4793,7 +4740,6 @@ pub const Modules = struct {
         self.st.j.tick() catch {};
         self.sampleActivity(a, loop_mod.wallMs());
         self.storageTick(a);
-        admission.sample(self);
         turn_mod.persistUsage(self, a, loop_mod.nowMs());
         turn_mod.settlePending(self);
         // Park ladder before the plan: the snapshot shows what is parked.
@@ -4913,7 +4859,6 @@ pub const Modules = struct {
         const self = me(p);
         // Claude is stopped with the rest, and comes back at the next start.
         self.stopping = true;
-        if (self.adm.dirty) admission.saveLearner(self);
         var names: std.ArrayList([]const u8) = .empty;
         var it = self.procs.keyIterator();
         while (it.next()) |k| names.append(a, a.dupe(u8, k.*) catch continue) catch {};
@@ -6392,338 +6337,6 @@ test "i2: a stop that cannot be verified keeps the process tracked and charged" 
     try std.testing.expect(b.lifecycle(a, "s", .hibernate) == .ok);
     try std.testing.expect(!m.procs.contains("s"));
     try std.testing.expect(linux.errno(linux.kill(child.pid, @enumFromInt(0))) == .SRCH);
-}
-
-test "a2-e2e: turn floors are fixed at admission, fit the strict pool with residents, and are released by every end" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    // 1200 MiB, strict: the governor's pool for minimums is 1200 - 256 = 944 MiB.
-    const toml =
-        \\[host]
-        \\memory = "1200MiB"
-        \\[runtime]
-        \\max_active_instances = 16
-        \\[instance]
-        \\memory_min = "64MiB"
-        \\memory_default = "256MiB"
-        \\memory_max = "256MiB"
-        \\[scheduler]
-        \\hard_limit_mode = "strict"
-        \\[governor]
-        \\max_live_turns = 50
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    const MiB: u64 = 1 << 20;
-    try std.testing.expectEqual(944 * MiB, m.floorPool());
-
-    // A resident (a running non-agent instance) with its 64 MiB minimum.
-    try std.testing.expect(b.spawn(a, .{ .name = "res" }) == .ok);
-    _ = try m.st.resumeInstance(a, "res");
-    const pa = try m.gpa.create(std.heap.ArenaAllocator);
-    pa.* = .init(m.gpa);
-    const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
-    try m.procs.put(m.gpa, try (try m.instAlloc("res")).dupe(u8, "res"), .{ .child = child, .arena = pa });
-    defer _ = b.lifecycle(a, "res", .hibernate);
-    try std.testing.expectEqual(64 * MiB, m.floorsInUse(a));
-
-    // Agent instances, claude and codex alternating. Reservations from the
-    // priors, at least memory_min: claude 160 MiB, codex 72 MiB (a warm
-    // learner: a cold one reserves memory_max, jf2-mem).
-    m.adm.learner.turns = .{ governor.admit.cold_turns, governor.admit.cold_turns };
-    const names = [_][]const u8{ "c0", "x0", "c1", "x1", "c2", "x2", "x3", "c3", "x4", "x5" };
-    for (names) |n| {
-        try std.testing.expect(b.spawn(a, .{ .name = n }) == .ok);
-        try turn_mod.writeMeta(m, a, n, .{ .kind = if (n[0] == 'c') "claude" else "codex" });
-    }
-    defer m.turns.map.clearAndFree(m.gpa);
-    const fake: *turn_mod.Turn = @ptrFromInt(@alignOf(turn_mod.Turn));
-    var token: usize = 100;
-    const Start = struct {
-        fn go(mm: *Modules, aa: std.mem.Allocator, n: []const u8, tok: usize, f: *turn_mod.Turn) !bool {
-            const sl = admission.slots(mm, aa, n);
-            if (!sl.open) return false;
-            const claude = n[0] == 'c';
-            try mm.turns.map.put(mm.gpa, n, f);
-            admission.started(mm, n, if (claude) .claude else .codex, -1, tok, admission.reservation(mm, n, if (claude) .claude else .codex));
-            return true;
-        }
-    };
-    // 64 + 3 x 160 + 4 x 72 = 832 MiB: c0..x3 fit; c3 (160) would make 992.
-    for (names[0..7]) |n| {
-        token += 1;
-        try std.testing.expect(try Start.go(m, a, n, token, fake));
-    }
-    try std.testing.expectEqual(832 * MiB, m.floorsInUse(a));
-    const refused = admission.slots(m, a, "c3");
-    try std.testing.expect(!refused.open);
-    try std.testing.expect(std.mem.indexOf(u8, refused.why, "floors") != null);
-    try std.testing.expect(refused.kind_bound); // a smaller head may still fit
-    // Near the boundary: a codex (72 MiB) makes 904 MiB and fits ...
-    token += 1;
-    try std.testing.expect(try Start.go(m, a, "x4", token, fake));
-    try std.testing.expectEqual(904 * MiB, m.floorsInUse(a));
-    // ... and one more (976 > 944) does not.
-    try std.testing.expect(!admission.slots(m, a, "x5").open);
-
-    // The plan never squeezes the resident below its minimum.
-    const plan = try m.gov.plan(a, try m.snapshot(a, null));
-    for (plan.limits) |l| if (std.mem.eql(u8, l.id, "res")) try std.testing.expect(l.high >= 64 * MiB);
-    for (plan.evict) |e| try std.testing.expect(!std.mem.eql(u8, e.id, "res"));
-
-    // The learner moves mid-turn: running turns keep their floors and their
-    // outstanding growth (no admission decision reprices them).
-    const out0 = admission.inputs(m).outstanding;
-    for (0..20) |_| m.adm.learner.observe(admission.config(m), .{ .kind = .claude, .cpu_usec = 2_000_000, .peak = 250 * MiB, .wall_ms = 9000, .stall_ms = 0 });
-    try std.testing.expect(m.adm.learner.mLive(admission.config(m), .claude) > 200 * MiB);
-    try std.testing.expectEqual(904 * MiB, m.floorsInUse(a));
-    try std.testing.expectEqual(out0, admission.inputs(m).outstanding);
-    try std.testing.expectEqual(160 * MiB, findInstance(try m.snapshot(a, null), "c0").?.memory_min);
-
-    // A stale end token releases nothing; the right one releases floor and
-    // reservation together (failed and timed-out turns end with learn=false;
-    // a storage stop goes through the same call in turn.stopFor).
-    const tok_c0 = m.adm.live.get("c0").?.token;
-    admission.finished(m, "c0", tok_c0 + 999, -1, false);
-    try std.testing.expectEqual(904 * MiB, m.floorsInUse(a));
-    _ = m.turns.map.remove("c0");
-    admission.finished(m, "c0", tok_c0, -1, false);
-    try std.testing.expectEqual(744 * MiB, m.floorsInUse(a));
-    try std.testing.expect(m.adm.live.get("c0") == null);
-    // A replacement turn on c0 (new token, admitted at the new estimate,
-    // capped at memory_max 256 MiB) is not released by the old token.
-    token += 1;
-    const res_c0 = admission.reservation(m, "c0", .claude);
-    try std.testing.expect(res_c0 > 200 * MiB and res_c0 <= 256 * MiB);
-    try m.turns.map.put(m.gpa, "c0", fake);
-    admission.started(m, "c0", .claude, -1, token, res_c0);
-    admission.finished(m, "c0", tok_c0, -1, false);
-    try std.testing.expectEqual(744 * MiB + res_c0, m.floorsInUse(a));
-    // Every end releases: all turns finish, only the resident's minimum stays.
-    const End = struct { n: []const u8, t: usize };
-    var ends: std.ArrayList(End) = .empty;
-    var it = m.adm.live.iterator();
-    while (it.next()) |kv| try ends.append(a, .{ .n = try a.dupe(u8, kv.key_ptr.*), .t = kv.value_ptr.token });
-    for (ends.items, 0..) |e, i| {
-        _ = m.turns.map.remove(e.n);
-        admission.finished(m, e.n, e.t, -1, i % 2 == 0);
-    }
-    try std.testing.expectEqual(64 * MiB, m.floorsInUse(a));
-    try std.testing.expectEqual(@as(u64, 0), admission.inputs(m).outstanding);
-}
-
-test "r181: a cold kind with memory_max = host.memory (strict) is not blocked from its own first turn" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    // host.memory 1 GiB, strict: floor pool 1024 - 256 = 768 MiB. A cold
-    // claude reserved its memory_max (1 GiB) and could never start.
-    const toml =
-        \\[host]
-        \\memory = "1GiB"
-        \\[instance]
-        \\memory_min = "8MiB"
-        \\memory_default = "1GiB"
-        \\memory_max = "1GiB"
-        \\[scheduler]
-        \\hard_limit_mode = "strict"
-        \\[governor]
-        \\max_live_turns = 8
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    const MiB: u64 = 1 << 20;
-    try std.testing.expectEqual(768 * MiB, m.floorPool());
-    try std.testing.expect(b.spawn(a, .{ .name = "c0" }) == .ok);
-    try turn_mod.writeMeta(m, a, "c0", .{ .kind = "claude" });
-    try std.testing.expect(b.spawn(a, .{ .name = "c1" }) == .ok);
-    try turn_mod.writeMeta(m, a, "c1", .{ .kind = "claude" });
-    try std.testing.expectEqual(@as(u64, 0), m.adm.learner.turns[0]); // cold
-    // Held to what zero live turns leave: the floor pool less the 10%
-    // lend_reserve cushion (691.2 MiB), never below the prior.
-    const r = admission.reservation(m, "c0", .claude);
-    try std.testing.expect(r > 690 * MiB and r < 692 * MiB);
-    const sl = admission.slots(m, a, "c0");
-    try std.testing.expect(sl.open); // the first turn starts
-    defer m.turns.map.clearAndFree(m.gpa);
-    const fake: *turn_mod.Turn = @ptrFromInt(@alignOf(turn_mod.Turn));
-    try m.turns.map.put(m.gpa, "c0", fake);
-    admission.started(m, "c0", .claude, -1, 1, r);
-    // The next cold turn waits for it (its floor holds the pool), but its
-    // own reservation is still what zero live turns would leave.
-    try std.testing.expect(!admission.slots(m, a, "c1").open);
-    try std.testing.expectEqual(r, admission.reservation(m, "c1", .claude));
-    _ = m.turns.map.remove("c0");
-    admission.finished(m, "c0", 1, -1, false);
-    try std.testing.expect(admission.slots(m, a, "c1").open);
-}
-
-test "jf2-mem: the learner is saved beneath the data dir and loaded at start; a corrupt file falls back to the priors" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const MiB: u64 = 1 << 20;
-    const cfg = admission.config(m);
-    for (0..30) |_| m.adm.learner.observe(cfg, .{ .kind = .codex, .cpu_usec = 1_000_000, .peak = 190 * MiB, .wall_ms = 9000 });
-    m.adm.learner.observeLive(cfg, .claude, 240 * MiB, 7, 0);
-    const want = m.adm.learner;
-    m.adm.dirty = true;
-    admission.saveLearner(m);
-    try std.testing.expect(!m.adm.dirty);
-    m.adm.learner = .{};
-    admission.loadLearner(m);
-    try std.testing.expectEqual(want.m_live, m.adm.learner.m_live);
-    try std.testing.expectEqual(want.turns, m.adm.learner.turns);
-    try std.testing.expect(m.adm.learner.mLive(cfg, .codex) > 150 * MiB); // not the 72 MiB prior
-    // r181: a group/other-writable file is not trusted (nor read).
-    _ = linux.fchmodat(m.data_fd, admission.state_file, 0o666);
-    m.adm.learner = .{};
-    admission.loadLearner(m);
-    try std.testing.expectEqual([2]u64{ 0, 0 }, m.adm.learner.m_live);
-    _ = linux.fchmodat(m.data_fd, admission.state_file, 0o600);
-    // A corrupt file: ignored, priors kept.
-    const fd: i32 = @intCast(linux.openat(m.data_fd, admission.state_file, .{ .ACCMODE = .WRONLY, .TRUNC = true, .CLOEXEC = true }, 0));
-    _ = linux.write(fd, "{garbage", 8);
-    _ = linux.close(fd);
-    m.adm.learner = .{};
-    admission.loadLearner(m);
-    try std.testing.expectEqual([2]u64{ 0, 0 }, m.adm.learner.m_live);
-}
-
-test "jf2-admit2: a turn that would push residents over max_active_instances is held (active_cap), not left to evict an idle resident" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const toml =
-        \\[host]
-        \\memory = "2GiB"
-        \\[runtime]
-        \\max_active_instances = 2
-        \\[instance]
-        \\memory_min = "8MiB"
-        \\memory_default = "256MiB"
-        \\memory_max = "256MiB"
-        \\[governor]
-        \\max_live_turns = 50
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    // One idle resident (a running non-agent instance).
-    try std.testing.expect(b.spawn(a, .{ .name = "res" }) == .ok);
-    _ = try m.st.resumeInstance(a, "res");
-    const pa = try m.gpa.create(std.heap.ArenaAllocator);
-    pa.* = .init(m.gpa);
-    const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
-    try m.procs.put(m.gpa, try (try m.instAlloc("res")).dupe(u8, "res"), .{ .child = child, .arena = pa });
-    defer _ = b.lifecycle(a, "res", .hibernate);
-    for ([_][]const u8{ "x0", "x1" }) |n| {
-        try std.testing.expect(b.spawn(a, .{ .name = n }) == .ok);
-        try turn_mod.writeMeta(m, a, n, .{ .kind = "codex" });
-    }
-    defer m.turns.map.clearAndFree(m.gpa);
-    const fake: *turn_mod.Turn = @ptrFromInt(@alignOf(turn_mod.Turn));
-    try std.testing.expectEqual(@as(u32, 1), m.governorLoad(a, "x0").active);
-    try std.testing.expect(!m.governorLoad(a, "x0").resident); // agent-only, no turn: not a resident
-    // x0's turn takes the second slot.
-    try std.testing.expect(admission.slots(m, a, "x0").open);
-    try m.turns.map.put(m.gpa, "x0", fake);
-    admission.started(m, "x0", .codex, -1, 1, admission.reservation(m, "x0", .codex));
-    const load = m.governorLoad(a, "x0");
-    try std.testing.expect(load.resident and load.active == 2);
-    // x1 would be a third resident: held, and another head may still go.
-    const held = admission.slots(m, a, "x1");
-    try std.testing.expect(!held.open);
-    try std.testing.expectEqualStrings(governor.admit.Verdict.active_cap.text(), held.why);
-    try std.testing.expect(held.kind_bound);
-    // The governor is not pushed to evict the idle resident.
-    const plan = try m.gov.plan(a, try m.snapshot(a, null));
-    try std.testing.expectEqual(@as(usize, 0), plan.evict.len);
-    // x0's turn ends: its slot frees and x1 may start.
-    _ = m.turns.map.remove("x0");
-    admission.finished(m, "x0", 1, -1, false);
-    try std.testing.expect(admission.slots(m, a, "x1").open);
-}
-
-test "jf2-admit2: with no turn live, the first turn takes a slot only from a resident idle 60 s, through the governor's slot eviction" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const toml =
-        \\[host]
-        \\memory = "2GiB"
-        \\[runtime]
-        \\max_active_instances = 1
-        \\[instance]
-        \\memory_min = "8MiB"
-        \\memory_default = "256MiB"
-        \\memory_max = "256MiB"
-        \\[governor]
-        \\max_live_turns = 50
-        \\
-    ;
-    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    // The one slot: a resident program instance, active just now.
-    try std.testing.expect(b.spawn(a, .{ .name = "res" }) == .ok);
-    _ = try m.st.resumeInstance(a, "res");
-    const pa = try m.gpa.create(std.heap.ArenaAllocator);
-    pa.* = .init(m.gpa);
-    const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
-    try m.procs.put(m.gpa, try (try m.instAlloc("res")).dupe(u8, "res"), .{ .child = child, .arena = pa });
-    defer _ = b.lifecycle(a, "res", .hibernate);
-    try std.testing.expect(b.spawn(a, .{ .name = "x0" }) == .ok);
-    try turn_mod.writeMeta(m, a, "x0", .{ .kind = "codex" });
-    defer m.turns.map.clearAndFree(m.gpa);
-    const now = loop_mod.wallMs();
-    (try m.st.get("res")).last_active_ms = now - 5_000;
-    // No turn live, slot taken by a resident idle 5 s: held (damper).
-    const held = admission.slots(m, a, "x0");
-    try std.testing.expect(!held.open);
-    try std.testing.expectEqualStrings(governor.admit.Verdict.active_cap_recent.text(), held.why);
-    // Idle 61 s: the first turn may start...
-    (try m.st.get("res")).last_active_ms = now - 61_000;
-    try std.testing.expect(admission.slots(m, a, "x0").open);
-    const fake: *turn_mod.Turn = @ptrFromInt(@alignOf(turn_mod.Turn));
-    try m.turns.map.put(m.gpa, "x0", fake);
-    admission.started(m, "x0", .codex, -1, 1, admission.reservation(m, "x0", .codex));
-    defer {
-        _ = m.turns.map.remove("x0");
-        admission.finished(m, "x0", 1, -1, false);
-    }
-    // ...and the governor makes room by evicting that resident for the slot.
-    const plan = try m.gov.plan(a, try m.snapshot(a, null));
-    try std.testing.expectEqual(@as(usize, 1), plan.evict.len);
-    try std.testing.expectEqualStrings("res", plan.evict[0].id);
-    try std.testing.expectEqual(governor.EvictReason.slot, plan.evict[0].reason);
-}
-
-test "a2-e2e: an agent-only instance's memory.high is reset to max when its turn's floor is released" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
-    defer dropTestModules(m);
-    const b = m.backend();
-    const root = std.fs.path.dirname(m.paths.data_dir).?;
-    try std.testing.expect(b.spawn(a, .{ .name = "ag" }) == .ok);
-    try m.trackGroup("ag", try fakeGroup(a, root, "cg-ag", 0)); // memory.high 100000000
-    admission.started(m, "ag", .claude, -1, 7, 128 << 20);
-    admission.finished(m, "ag", 8, -1, false); // stale token: nothing changes
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("100000000", std.mem.trim(u8, try cgroup.fs.read(m.groupFor("ag").?.fd, "memory.high", &buf), " \n"));
-    admission.finished(m, "ag", 7, -1, false);
-    // (A real cgroup file is replaced whole; the fake regular file keeps old bytes past "max".)
-    try std.testing.expect(std.mem.startsWith(u8, try cgroup.fs.read(m.groupFor("ag").?.fd, "memory.high", &buf), "max"));
 }
 
 test "a2-install: a full uid pool refuses a spawn with a message naming the range" {
