@@ -436,7 +436,7 @@ pub const Modules = struct {
         if (m.stor.mode == .hard) m.say("storage: hard (project quota)", .{}) else m.say("storage: soft (daemon scan + freeze; {s})", .{m.stor.why});
         // An earlier version kept provider usage totals here. Nothing reads
         // them now, and the file stays as it is.
-        if (fsx.lstatAt(m.data_fd, "gateway-ledger.json")) |_| m.say("WARNING: {s}/gateway-ledger.json: Old provider usage totals are no longer used. The file was left untouched.", .{paths.data_dir}) else |_| {}
+        if ((fsx.lstatAt(m.data_fd, "gateway-ledger.json") catch null) != null) m.say("WARNING: {s}/gateway-ledger.json: Old provider usage totals are no longer used. The file was left untouched.", .{paths.data_dir});
         // Before anything opens or recreates an instance's trees.
         try m.refuseOldCheckpoints();
         errdefer m.dropRuntimeMaps();

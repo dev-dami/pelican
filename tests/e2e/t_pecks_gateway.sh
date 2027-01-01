@@ -150,6 +150,7 @@ out="$(P spawn web-1 --agent claude --project web 2>&1)"; rc=$?
 lf="$PELICAN_DATA_DIR/gateway-ledger.json"
 stop "$daemon_pid"; daemon_pid=""
 [[ ! -e $lf ]] && ok "no gateway-ledger.json was written" || notok "gateway-ledger.json exists"
+grep -q 'Old provider usage totals' "$logf" && notok "a warning about an old ledger that is not there" || ok "no warning about an old ledger that is not there"
 printf '{"pelican_ledger":1,"entries":[]}' >"$lf"; before="$(stat -c '%i %s %Y %a' "$lf") $(cat "$lf")"
 start_daemon && ok "the daemon starts beside an old ledger" || { notok "daemon with an old ledger"; diag "$(tail -20 "$logf")"; }
 grep -q 'Old provider usage totals are no longer used. The file was left untouched.' "$logf" && ok "and says the totals are not used" || notok "no warning about the old ledger"
