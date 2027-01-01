@@ -9,7 +9,7 @@
 # a private daemon comes up on the full rung with no `host` image yet.
 # Stage B is the journey on the server itself. Stage C is the same journey from
 # a "laptop" (its own HOME, only git and ssh) through a private sshd on
-# 127.0.0.1. Stage D is repo shapes and a peck with a hostile .git.
+# 127.0.0.1. Stage D is repo shapes, a peck with a hostile .git, and waking.
 #
 # ENGINE STAND-IN: `pelican peck live` and `pelican peck allow` belong to the
 # Engine team and are not in this tree. A `pelican` shim intercepts exactly
@@ -374,10 +374,6 @@ journey() {
   [[ $puts == 1 ]] && ok "$mode: three runs sent the repo exactly once" || notok "$mode: three runs sent the repo $puts times"
   out="$(P 'cd /workspace && cat clean.txt claude.txt committed.txt && test ! -e local-only.txt && test ! -e keep.txt && echo kept')"
   same "$mode: Claude's work survives the reconnect and no later local file was sent" $'claude edit\nclaude new\ncommitted by claude\nkept' "$out"
-  out="$(timeout 60 "$PELICAN" hibernate "peck-$id" 2>&1)" && ok "$mode: the peck hibernates" || { notok "$mode: the peck hibernates"; diag "$out"; }
-  run_ok "run wakes a hibernated peck"
-  same "$mode: the woken peck kept its files" "claude new" "$(P 'cat /workspace/claude.txt')"
-  [[ "$(calls put)" == 1 ]] && ok "$mode: waking sent nothing again" || notok "$mode: waking sent the repo again"
   same "$mode: reconnecting changed nothing of the user's" "$before" "$(snap)"
 
   if [[ $mode == ssh ]]; then
@@ -407,9 +403,9 @@ journey() {
   [[ $rc -eq 0 && $out == "git switch pelican/$id" ]] && ok "$mode: apply creates the branch and says how to switch" || { notok "$mode: apply (got $rc: $out)"; diag "$(cat "$work/apply.err")"; }
   same "$mode: apply changed nothing of the user's tree, index, HEAD or stash" "$before" "$(snap)"
   same "$mode: apply added only the branch and the fetched ref" "refs/heads/pelican/$id refs/pelican/$id" "$(new_refs "$refs0")"
-  same "$mode: the branch holds Claude's work" "claude edit" "$("$git_bin" show "pelican/$id:clean.txt" 2>&1)"
+  same "$mode: the branch holds Claude's work" "claude edit" "$("$git_bin" show "refs/heads/pelican/$id:clean.txt" 2>&1)"
   same "$mode: a 20 MB file Claude made came back intact (chunked get)" \
-    "$(P 'sha256sum /workspace/made.bin | cut -d" " -f1')" "$("$git_bin" cat-file blob "pelican/$id:made.bin" | sha256sum | cut -d' ' -f1)"
+    "$(P 'sha256sum /workspace/made.bin | cut -d" " -f1')" "$("$git_bin" cat-file blob "refs/heads/pelican/$id:made.bin" | sha256sum | cut -d' ' -f1)"
   C apply >/dev/null 2>"$work/apply.err"; rc=$?
   [[ $rc -eq 0 ]] && ok "$mode: applying the same work again is fine" || { notok "$mode: repeat apply (got $rc)"; diag "$(cat "$work/apply.err")"; }
   P 'printf "more\n" >>/workspace/claude.txt'
@@ -435,6 +431,32 @@ journey() {
   cd "$work" || exit 1
 }
 
+# ---------------------------------------------------------------- waking
+# Last on purpose: an eviction here leaves memory pressure behind for a while.
+wakes() {
+  mode=local
+  local id before out rc
+  new_repo "$work/sleeper"; printf 'one\n' >a.txt; head -c 40000000 /dev/urandom >big.bin
+  "$git_bin" add -A; "$git_bin" commit -qm one
+  : >"$standin/log/calls"; claude_idle
+  run_ok "run for the peck that will sleep"
+  id="$(id_of .)"
+  claude_does 'printf "claude new\n" >/workspace/claude.txt; head -c 20000000 /dev/urandom >/workspace/made.bin'
+  run_ok "Claude works before the peck sleeps"
+  claude_idle
+  before="$(snap)"
+  out="$(timeout 60 "$PELICAN" hibernate "peck-$id" 2>&1)" && ok "the peck hibernates" || { notok "the peck hibernates"; diag "$out"; }
+  run_ok "run wakes a hibernated peck"
+  same "the woken peck kept its files" "claude new" "$(P 'cat /workspace/claude.txt' 2>&1)"
+  [[ "$(calls put)" == 1 ]] && ok "waking sent nothing again" || notok "waking sent the repo again"
+  # 60 MB to commit and bundle in a peck that has just woken.
+  C diff >"$work/diff.out" 2>"$work/diff.err"; rc=$?
+  [[ $rc -eq 0 ]] && ok "diff of a large peck right after waking" || { notok "diff of a large peck right after waking (got $rc)"; diag "$(cat "$work/diff.err"; grep -a 'governor: evict' "$logf" | tail -2)"; }
+  same "waking changed nothing of the user's" "$before" "$(snap)"
+  C rm >/dev/null 2>&1
+  cd "$work" || exit 1
+}
+
 # ---------------------------------------------------------------- repo shapes
 shapes() {
   mode=$1
@@ -448,7 +470,7 @@ shapes() {
   run_ok "reconnect in the unborn repo"
   claude_idle
   out="$(C apply 2>&1)"; rc=$?
-  [[ $rc -eq 0 && "$("$git_bin" show "pelican/$id:b.txt" 2>&1)" == second ]] && ok "$mode: apply works from an unborn repo" || { notok "$mode: unborn apply (got $rc)"; diag "$out"; }
+  [[ $rc -eq 0 && "$("$git_bin" show "refs/heads/pelican/$id:b.txt" 2>&1)" == second ]] && ok "$mode: apply works from an unborn repo" || { notok "$mode: unborn apply (got $rc)"; diag "$out"; diag "$("$git_bin" show --stat "refs/heads/pelican/$id" 2>&1)"; }
   C rm >/dev/null 2>&1
   # Detached HEAD.
   new_repo "$work/detached-$mode"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
@@ -570,6 +592,7 @@ else
   echo "# stage D: repo shapes and a hostile peck"
   shapes local
   hostile
+  wakes
   [[ "$(cat "$logf")" != *"$KEY"* ]] && ok "the daemon log holds no key" || notok "the daemon log holds no key"
 fi
 
