@@ -1079,3 +1079,7 @@ test "listenInNetns: listener lives in a fresh net namespace, not the host's (re
     defer closeFd(skns);
     try testing.expectEqualStrings(try fdLink(nfd, &a), try fdLink(skns, &b));
 }
+
+test {
+    _ = @import("preview_io.zig");
+}

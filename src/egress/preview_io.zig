@@ -1,0 +1,1366 @@
+//! preview_io: carries one authenticated HTTP exchange, or one WebSocket,
+//! from a loopback listener to a dev server on a peck's own loopback.
+//!
+//! `Service.pump` runs on the daemon thread and never blocks: it accepts,
+//! buffers request heads, asks the caller what to do with them and hands a
+//! `forward` to one thread per stream. That thread dials inside the peck's
+//! verified net namespace, never trusts the dev server's framing, and gets
+//! no pointer into daemon state.
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const proxy = @import("proxy.zig");
+const gateway = @import("gateway.zig");
+const fd_t = linux.fd_t;
+
+pub const Family = enum { ip4, ip6 };
+
+/// One request to carry. The two fds pass to the Service, which closes them
+/// on every path. The slices are copied before `pump` returns.
+pub const Job = struct {
+    /// Bare peck ID.
+    id: []const u8,
+    netns_fd: fd_t,
+    /// -1: no user namespace to enter first.
+    userns_fd: fd_t,
+    /// Identity the caller verified for `netns_fd`.
+    ns: proxy.NsId,
+    port: u16,
+    family: Family,
+    /// The rewritten request head, ending in an empty line.
+    head: []const u8,
+    /// Length of the client's own head in the bytes given to the callback.
+    original_head_len: usize,
+    body_len: u64,
+    head_only: bool,
+    /// `Sec-WebSocket-Key` of an upgrade request.
+    ws_key: ?[]const u8,
+};
+
+pub const Decision = union(enum) {
+    /// The request is not complete yet: call again with more bytes.
+    more,
+    /// Complete HTTP response bytes; sent, then the connection is closed.
+    reply: []const u8,
+    forward: Job,
+};
+
+/// Runs on the daemon thread with every byte buffered so far.
+pub const Decide = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, bytes: []const u8) Decision;
+
+pub const Limits = struct {
+    /// Connections whose request is still being read or answered here.
+    heads: u16 = max_heads,
+    streams: u16 = max_streams,
+    per_peck: u16 = 32,
+    /// Absolute time for a client to send its request head (and login body).
+    header_ms: u32 = 5000,
+    /// Time for the dev server's response head, once the body is sent.
+    response_ms: u32 = 60_000,
+    idle_ms: u32 = 5 * 60_000,
+    connect_ms: u32 = 5000,
+};
+
+const max_heads = 64;
+const max_streams = 64;
+
+const head_max = gateway.max_head;
+/// A buffered request: the head limit plus room for the login body.
+const request_max = head_max + 1024;
+const id_max = 32;
+const reply_max = 64 * 1024;
+const accepts_per_pump = 32;
+const reply_ms = 5000;
+const linger_ms = 1000;
+const stack_size = 256 * 1024;
+const buf_len = 16 * 1024;
+const active_delay = 10;
+const stream_delay = 100;
+const idle_delay = 200;
+/// Forked namespace helpers at once, daemon-wide.
+const max_helpers = 4;
+const poll_rdhup: i16 = 0x2000;
+
+var helpers: std.atomic.Value(u32) = .init(0);
+/// Tests only: dial from the test's own namespace instead of a peck's.
+var test_host_socket = false;
+
+/// Headers on every response this module lets through or writes itself.
+const isolation_headers = "Cache-Control: no-store\r\n" ++
+    "Referrer-Policy: no-referrer\r\n" ++
+    "Cross-Origin-Resource-Policy: same-origin\r\n" ++
+    "Cross-Origin-Opener-Policy: same-origin\r\n" ++
+    "Origin-Agent-Cluster: ?1\r\n" ++
+    "Permissions-Policy: document-domain=()\r\n";
+
+fn canned(comptime status: []const u8, comptime why: []const u8) []const u8 {
+    return "HTTP/1.1 " ++ status ++ "\r\nContent-Type: text/plain\r\nContent-Length: " ++
+        std.fmt.comptimePrint("{d}", .{why.len}) ++ "\r\n" ++ isolation_headers ++ "Connection: close\r\n\r\n" ++ why;
+}
+
+const timed_out = canned("408 Request Timeout", "pelican: the request took too long\n");
+const too_large = canned("413 Content Too Large", "pelican: the request is too large\n");
+const head_too_large = canned("431 Request Header Fields Too Large", "pelican: the request head is too large\n");
+const busy = canned("503 Service Unavailable", "pelican: too many preview requests at once\n");
+const bad_gateway = canned("502 Bad Gateway", "pelican: the dev server sent no usable response\n");
+const unreachable_server = canned("502 Bad Gateway", "pelican: the dev server is not reachable\n");
+const slow_gateway = canned("504 Gateway Timeout", "pelican: the dev server did not answer in time\n");
+
+/// A connection still on the daemon thread.
+const Conn = struct {
+    fd: fd_t = -1,
+    state: enum { head, reply, drain } = .head,
+    deadline: u64 = 0,
+    /// The request so far (`head`), or the reply being written (`reply`).
+    buf: []u8 = &.{},
+    len: usize = 0,
+};
+
+/// A forwarded connection. The daemon thread fills a free slot, spawns its
+/// thread and touches only `done`, `stop_fd` and `id` until it has joined.
+const Stream = struct {
+    thread: ?std.Thread = null,
+    done: std.atomic.Value(bool) = .init(false),
+    stop_fd: fd_t = -1,
+    client: fd_t = -1,
+    netns_fd: fd_t = -1,
+    userns_fd: fd_t = -1,
+    ns: proxy.NsId = undefined,
+    port: u16 = 0,
+    family: Family = .ip4,
+    body_len: u64 = 0,
+    head_only: bool = false,
+    limits: Limits = .{},
+    /// One allocation behind `id`, `head`, `early` and `ws_key`.
+    mem: []u8 = &.{},
+    id: []const u8 = "",
+    head: []const u8 = "",
+    /// Bytes the client sent after its head, as far as they are to be sent on.
+    early: []const u8 = "",
+    ws_key: ?[]const u8 = null,
+
+    fn stop(st: *Stream) void {
+        const one: u64 = 1;
+        _ = linux.write(st.stop_fd, std.mem.asBytes(&one), 8);
+    }
+
+    fn closeNs(st: *Stream) void {
+        proxy.closeFd(st.netns_fd);
+        proxy.closeFd(st.userns_fd);
+        st.netns_fd = -1;
+        st.userns_fd = -1;
+    }
+
+    fn run(st: *Stream) void {
+        defer st.done.store(true, .release);
+        defer {
+            linger(st.client, st.stop_fd);
+            proxy.closeFd(st.client);
+        }
+        const one: i32 = 1;
+        _ = linux.setsockopt(st.client, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&one), 4);
+        const up = st.dial();
+        // Not held for the life of the stream: it would keep the namespace.
+        st.closeNs();
+        const ufd = up orelse return st.fail(unreachable_server);
+        defer proxy.closeFd(ufd);
+        st.exchange(ufd);
+    }
+
+    fn fail(st: *Stream, response: []const u8) void {
+        _ = st.write(st.client, response);
+    }
+
+    fn write(st: *Stream, fd: fd_t, data: []const u8) bool {
+        return proxy.writeAllPoll(fd, data, st.stop_fd, @intCast(st.limits.idle_ms));
+    }
+
+    /// A socket connected to the port on the peck's own loopback, or null.
+    fn dial(st: *Stream) ?fd_t {
+        const addr: std.Io.net.IpAddress = switch (st.family) {
+            .ip4 => .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = st.port } },
+            .ip6 => .{ .ip6 = .{ .bytes = [_]u8{0} ** 15 ++ [_]u8{1}, .port = st.port } },
+        };
+        const sa = proxy.SockAddr.of(addr, null);
+        const fd = st.socket(sa.family()) orelse return null;
+        var connected = false;
+        defer if (!connected) proxy.closeFd(fd);
+        switch (linux.errno(linux.connect(fd, sa.ptr(), sa.len()))) {
+            .SUCCESS => {},
+            .INPROGRESS => {
+                if (proxy.waitIo(fd, linux.POLL.OUT, st.stop_fd, @intCast(st.limits.connect_ms)) != .ready) return null;
+                var err: i32 = 0;
+                var el: linux.socklen_t = @sizeOf(i32);
+                if (!ok(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&err), &el)) or err != 0) return null;
+            },
+            else => return null,
+        }
+        connected = true;
+        return fd;
+    }
+
+    fn socket(st: *Stream, af: u32) ?fd_t {
+        if (builtin.is_test and test_host_socket) {
+            const rc = linux.socket(af, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+            return if (ok(rc)) @intCast(rc) else null;
+        }
+        const deadline = after(st.limits.connect_ms);
+        while (helpers.fetchAdd(1, .acq_rel) >= max_helpers) {
+            _ = helpers.fetchSub(1, .acq_rel);
+            if (proxy.waitStop(st.stop_fd, 5) or proxy.monoNs() >= deadline) return null;
+        }
+        defer _ = helpers.fetchSub(1, .acq_rel);
+        return proxy.dialSocketInNetns(st.netns_fd, st.userns_fd, af, st.ns) catch null;
+    }
+
+    /// One request up, one response back.
+    fn exchange(st: *Stream, ufd: fd_t) void {
+        if (!st.write(ufd, st.head)) return st.fail(bad_gateway);
+        var x: Exchange = .{ .st = st, .up = ufd, .pending = st.early, .body_left = st.body_len -| st.early.len };
+        // An upgrade has no body: what followed its head is the WebSocket's.
+        if (st.ws_key != null) x = .{ .st = st, .up = ufd, .pending = "", .body_left = 0 };
+
+        var buf: [buf_len]u8 = undefined;
+        var len: usize = 0;
+        var interim: u8 = 0;
+        var deadline: ?u64 = null;
+        var store: [gateway.max_headers]gateway.Header = undefined;
+        const rh, const headers = while (true) {
+            if (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n")) |i| {
+                const end = i + 4;
+                const headers = checkHead(buf[0..end], &store) orelse return st.fail(bad_gateway);
+                const rh = gateway.parseResponse(buf[0..end], &store, st.head_only) orelse return st.fail(bad_gateway);
+                if (rh.status >= 200 or rh.status == 101) break .{ rh, headers };
+                // An interim response (100, 103): drop it and read on.
+                if (rh.status < 100 or interim == 4) return st.fail(bad_gateway);
+                interim += 1;
+                std.mem.copyForwards(u8, buf[0 .. len - end], buf[end..len]);
+                len -= end;
+                continue;
+            }
+            if (len == buf.len) return st.fail(bad_gateway);
+            if (deadline == null and x.sent()) deadline = after(st.limits.response_ms);
+            switch (x.read(buf[len..], deadline orelse after(st.limits.idle_ms))) {
+                .n => |n| len += n,
+                .timeout => return st.fail(slow_gateway),
+                .eof, .fail => return st.fail(bad_gateway),
+            }
+        };
+        const early = buf[rh.head_len..len];
+
+        var out: [head_max + 2048]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        if (rh.status == 101) {
+            const key = st.ws_key orelse return st.fail(bad_gateway);
+            writeUpgrade(&w, headers, key) catch return st.fail(bad_gateway);
+            if (!st.write(st.client, w.buffered())) return;
+            return st.pipe(ufd, st.early, early);
+        }
+        if (rh.status < 200 or rh.status > 599) return st.fail(bad_gateway);
+        if (rh.framing == .chunked) {
+            // What is already here must decode before anything is sent.
+            var probe: gateway.Dechunk = .{};
+            var none: NullSink = .{};
+            _ = probe.feed(early, &none) catch return st.fail(bad_gateway);
+        }
+        writeResponseHead(&w, buf[0..rh.head_len], rh, headers, st.head_only) catch return st.fail(bad_gateway);
+        if (!st.write(st.client, w.buffered())) return;
+        switch (rh.framing) {
+            .none => {},
+            .length => |total| {
+                var left = total;
+                var data: []const u8 = early;
+                while (left > 0) {
+                    const take: usize = @intCast(@min(left, data.len));
+                    if (take > 0 and !st.write(st.client, data[0..take])) return;
+                    left -= take;
+                    if (left == 0) break;
+                    switch (x.read(&buf, after(st.limits.idle_ms))) {
+                        .n => |n| data = buf[0..n],
+                        else => return,
+                    }
+                }
+            },
+            // Without the last chunk the client knows the body was cut.
+            .chunked => {
+                var dec: gateway.Dechunk = .{};
+                var sink: Chunker = .{ .st = st };
+                var data: []const u8 = early;
+                while (true) {
+                    _ = dec.feed(data, &sink) catch return;
+                    if (sink.failed) return;
+                    if (dec.done()) break;
+                    switch (x.read(&buf, after(st.limits.idle_ms))) {
+                        .n => |n| data = buf[0..n],
+                        else => return,
+                    }
+                }
+                _ = st.write(st.client, "0\r\n\r\n");
+            },
+            .until_eof => {
+                var sink: Chunker = .{ .st = st };
+                var data: []const u8 = early;
+                while (true) {
+                    sink.payload(data);
+                    if (sink.failed) return;
+                    switch (x.read(&buf, after(st.limits.idle_ms))) {
+                        .n => |n| data = buf[0..n],
+                        .eof => break,
+                        else => return,
+                    }
+                }
+                _ = st.write(st.client, "0\r\n\r\n");
+            },
+        }
+    }
+
+    /// The accepted WebSocket: bytes both ways, neither direction able to
+    /// block the other, until both ends are done, a stop or the idle limit.
+    fn pipe(st: *Stream, ufd: fd_t, from_client: []const u8, from_server: []const u8) void {
+        var bufs: [2][buf_len]u8 = undefined;
+        const fds = [2]fd_t{ st.client, ufd };
+        // dir[i] carries what is read from fds[i] to the other end.
+        var dir = [2]struct { pending: []const u8, eof: bool = false, shut: bool = false }{
+            .{ .pending = from_client },
+            .{ .pending = from_server },
+        };
+        while (true) {
+            for (&dir, 0..) |*d, i| if (d.eof and !d.shut and d.pending.len == 0) {
+                _ = linux.shutdown(fds[1 - i], linux.SHUT.WR);
+                d.shut = true;
+            };
+            if (dir[0].shut and dir[1].shut) return;
+            var pfd: [3]linux.pollfd = undefined;
+            for (0..2) |i| {
+                var events: i16 = 0;
+                if (!dir[i].eof and dir[i].pending.len == 0) events |= linux.POLL.IN;
+                if (dir[1 - i].pending.len > 0) events |= linux.POLL.OUT;
+                pfd[i] = .{ .fd = if (events == 0) -1 else fds[i], .events = events, .revents = 0 };
+            }
+            pfd[2] = .{ .fd = st.stop_fd, .events = linux.POLL.IN, .revents = 0 };
+            const rc = linux.poll(&pfd, 3, @intCast(st.limits.idle_ms));
+            if (linux.errno(rc) == .INTR) continue;
+            if (!ok(rc) or rc == 0 or pfd[2].revents != 0) return;
+            for (0..2) |i| {
+                const re = pfd[i].revents;
+                if (re == 0) continue;
+                const other = &dir[1 - i];
+                if (other.pending.len > 0 and re & (linux.POLL.OUT | linux.POLL.ERR | linux.POLL.HUP) != 0) {
+                    const n = sendSome(fds[i], other.pending) orelse return;
+                    other.pending = other.pending[n..];
+                }
+                const d = &dir[i];
+                if (!d.eof and d.pending.len == 0 and re & (linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP) != 0) {
+                    switch (recvSome(fds[i], &bufs[i])) {
+                        .n => |n| d.pending = bufs[i][0..n],
+                        .again => {},
+                        .eof => d.eof = true,
+                        .fail => return,
+                    }
+                }
+            }
+        }
+    }
+};
+
+/// The response phase of one exchange. Request body still on its way up
+/// moves along inside every wait for the dev server.
+const Exchange = struct {
+    st: *Stream,
+    up: fd_t,
+    pending: []const u8,
+    /// Body bytes not yet read from the client.
+    body_left: u64,
+    cbuf: [buf_len]u8 = undefined,
+
+    fn sent(x: *const Exchange) bool {
+        return x.pending.len == 0 and x.body_left == 0;
+    }
+
+    fn read(x: *Exchange, dst: []u8, deadline: u64) union(enum) { n: usize, eof, timeout, fail } {
+        while (true) {
+            const now = proxy.monoNs();
+            if (now >= deadline) return .timeout;
+            const want_body = x.pending.len == 0 and x.body_left > 0;
+            var pfd = [3]linux.pollfd{
+                .{ .fd = x.up, .events = linux.POLL.IN | @as(i16, if (x.pending.len > 0) linux.POLL.OUT else 0), .revents = 0 },
+                // With the request complete, the client only matters if it leaves.
+                .{ .fd = x.st.client, .events = if (want_body) linux.POLL.IN else if (x.sent()) poll_rdhup else 0, .revents = 0 },
+                .{ .fd = x.st.stop_fd, .events = linux.POLL.IN, .revents = 0 },
+            };
+            const rc = linux.poll(&pfd, 3, proxy.msUntil(now, deadline));
+            if (linux.errno(rc) == .INTR) continue;
+            if (!ok(rc) or pfd[2].revents != 0) return .fail;
+            if (rc == 0) return .timeout;
+            if (x.pending.len > 0 and pfd[0].revents & linux.POLL.OUT != 0) {
+                if (sendSome(x.up, x.pending)) |n| {
+                    x.pending = x.pending[n..];
+                } else {
+                    // It answered without wanting the rest.
+                    x.pending = "";
+                    x.body_left = 0;
+                }
+            }
+            if (want_body and pfd[1].revents != 0) {
+                const max: usize = @intCast(@min(x.body_left, x.cbuf.len));
+                switch (recvSome(x.st.client, x.cbuf[0..max])) {
+                    .n => |n| {
+                        x.pending = x.cbuf[0..n];
+                        x.body_left -= n;
+                    },
+                    .again => {},
+                    .eof, .fail => return .fail,
+                }
+            } else if (pfd[1].revents != 0) return .fail;
+            if (pfd[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0) {
+                switch (recvSome(x.up, dst)) {
+                    .n => |n| return .{ .n = n },
+                    .again => {},
+                    .eof => return .eof,
+                    .fail => return .fail,
+                }
+            }
+        }
+    }
+};
+
+const NullSink = struct {
+    pub fn payload(_: *NullSink, _: []const u8) void {}
+};
+
+/// Sends each piece of body to the client as a chunk of our own.
+const Chunker = struct {
+    st: *Stream,
+    failed: bool = false,
+    buf: [buf_len + 16]u8 = undefined,
+
+    pub fn payload(c: *Chunker, data: []const u8) void {
+        var rest = data;
+        while (rest.len > 0 and !c.failed) {
+            const n = @min(rest.len, buf_len);
+            const size = std.fmt.bufPrint(&c.buf, "{x}\r\n", .{n}) catch unreachable;
+            @memcpy(c.buf[size.len..][0..n], rest[0..n]);
+            @memcpy(c.buf[size.len + n ..][0..2], "\r\n");
+            c.failed = !c.st.write(c.st.client, c.buf[0 .. size.len + n + 2]);
+            rest = rest[n..];
+        }
+    }
+};
+
+fn after(ms: u32) u64 {
+    return proxy.monoNs() + @as(u64, ms) * std.time.ns_per_ms;
+}
+
+/// Bytes sent without blocking; null when the socket is dead.
+fn sendSome(fd: fd_t, data: []const u8) ?usize {
+    const rc = linux.sendto(fd, data.ptr, data.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => rc,
+        .AGAIN, .INTR => 0,
+        else => null,
+    };
+}
+
+fn recvSome(fd: fd_t, buf: []u8) union(enum) { n: usize, again, eof, fail } {
+    const rc = linux.recvfrom(fd, buf.ptr, buf.len, linux.MSG.DONTWAIT, null, null);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => if (rc == 0) .eof else .{ .n = rc },
+        .AGAIN, .INTR => .again,
+        else => .fail,
+    };
+}
+
+/// Close our side, then take in what the client still sends for a moment:
+/// closing with unread bytes resets the connection and can lose the reply.
+fn linger(fd: fd_t, stop_fd: fd_t) void {
+    _ = linux.shutdown(fd, linux.SHUT.WR);
+    const deadline = after(linger_ms);
+    var buf: [1024]u8 = undefined;
+    while (proxy.monoNs() < deadline) {
+        if (proxy.waitIo(fd, linux.POLL.IN, stop_fd, proxy.msUntil(proxy.monoNs(), deadline)) != .ready) return;
+        switch (recvSome(fd, &buf)) {
+            .n, .again => {},
+            .eof, .fail => return,
+        }
+    }
+}
+
+fn isToken(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) == null) return false;
+    return true;
+}
+
+/// The response head's syntax, which `gateway.parseResponse` does not look
+/// at: a status line, then `token: value` lines, no control bytes.
+fn checkHead(head: []const u8, store: *[gateway.max_headers]gateway.Header) ?[]const gateway.Header {
+    var lines = std.mem.splitSequence(u8, head[0 .. head.len - 4], "\r\n");
+    var n: usize = 0;
+    var first = true;
+    while (lines.next()) |l| {
+        for (l) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return null;
+        if (first) {
+            first = false;
+            if (l.len < 12 or !(std.mem.startsWith(u8, l, "HTTP/1.1 ") or std.mem.startsWith(u8, l, "HTTP/1.0 "))) return null;
+            for (l[9..12]) |c| if (!std.ascii.isDigit(c)) return null;
+            if (l.len > 12 and l[12] != ' ') return null;
+            continue;
+        }
+        if (n == store.len) return null;
+        const colon = std.mem.indexOfScalar(u8, l, ':') orelse return null;
+        if (!isToken(l[0..colon])) return null;
+        store[n] = .{ .name = l[0..colon], .value = std.mem.trim(u8, l[colon + 1 ..], " \t") };
+        n += 1;
+    }
+    const hs = store[0..n];
+    // A length is canonical even where it frames nothing (HEAD, 304).
+    for (hs) |h| if (std.ascii.eqlIgnoreCase(h.name, "content-length") and gateway.parseLength(h.value) == null) return null;
+    // HTTP/1.0 has no chunked coding.
+    if (std.mem.startsWith(u8, head, "HTTP/1.0") and headerCount(hs, "transfer-encoding") > 0) return null;
+    return hs;
+}
+
+fn headerCount(hs: []const gateway.Header, name: []const u8) usize {
+    var n: usize = 0;
+    for (hs) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) {
+        n += 1;
+    };
+    return n;
+}
+
+fn headerValue(hs: []const gateway.Header, name: []const u8) ?[]const u8 {
+    for (hs) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+    return null;
+}
+
+/// Whether any `Connection` header lists `name`.
+fn nominated(hs: []const gateway.Header, name: []const u8) bool {
+    for (hs) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "connection")) continue;
+        var it = std.mem.splitScalar(u8, h.value, ',');
+        while (it.next()) |t| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, t, " \t"), name)) return true;
+    }
+    return false;
+}
+
+/// Response headers that never reach the browser: hop-by-hop, framing,
+/// state and grants a peck may not set, and those we set ourselves.
+const dropped = [_][]const u8{
+    "connection",                   "keep-alive",                 "proxy-connection",
+    "proxy-authenticate",           "proxy-authorization",        "proxy-authentication-info",
+    "te",                           "trailer",                    "transfer-encoding",
+    "upgrade",                      "http2-settings",             "content-length",
+    "set-cookie",                   "set-cookie2",                "clear-site-data",
+    "alt-svc",                      "strict-transport-security",  "x-accel-redirect",
+    "x-accel-expires",              "x-accel-limit-rate",         "x-accel-charset",
+    "x-sendfile",                   "report-to",                  "reporting-endpoints",
+    "nel",                          "service-worker-allowed",     "cache-control",
+    "pragma",                       "expires",                    "referrer-policy",
+    "cross-origin-resource-policy", "cross-origin-opener-policy", "origin-agent-cluster",
+    "permissions-policy",           "feature-policy",
+};
+
+fn forwarded(hs: []const gateway.Header, name: []const u8) bool {
+    for (dropped) |d| if (std.ascii.eqlIgnoreCase(name, d)) return false;
+    if (std.ascii.startsWithIgnoreCase(name, "access-control-")) return false;
+    if (std.ascii.endsWithIgnoreCase(name, "-report-only")) return false;
+    return !nominated(hs, name);
+}
+
+fn writeResponseHead(w: *std.Io.Writer, head: []const u8, rh: gateway.RespHead, hs: []const gateway.Header, head_only: bool) std.Io.Writer.Error!void {
+    const reason = head[9..std.mem.indexOf(u8, head, "\r\n").?];
+    try w.print("HTTP/1.1 {s}\r\n", .{reason});
+    for (hs) |h| if (forwarded(hs, h.name)) try w.print("{s}: {s}\r\n", .{ h.name, h.value });
+    switch (rh.framing) {
+        .length => |n| try w.print("Content-Length: {d}\r\n", .{n}),
+        .chunked, .until_eof => try w.writeAll("Transfer-Encoding: chunked\r\n"),
+        // HEAD and 304 state the length of the body they leave out.
+        .none => if (head_only or rh.status == 304) {
+            if (headerValue(hs, "content-length")) |v| try w.print("Content-Length: {s}\r\n", .{v});
+        },
+    }
+    try w.writeAll(isolation_headers ++ "Connection: close\r\n\r\n");
+}
+
+/// The 101 for the client, if the server's is a valid answer to `key`.
+fn writeUpgrade(w: *std.Io.Writer, hs: []const gateway.Header, key: []const u8) error{ BadUpgrade, WriteFailed }!void {
+    var sha = std.crypto.hash.Sha1.init(.{});
+    sha.update(key);
+    sha.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    var accept_buf: [28]u8 = undefined;
+    const accept = std.base64.standard.Encoder.encode(&accept_buf, &sha.finalResult());
+    const upgrade = headerValue(hs, "upgrade") orelse return error.BadUpgrade;
+    const got = headerValue(hs, "sec-websocket-accept") orelse return error.BadUpgrade;
+    if (headerCount(hs, "upgrade") != 1 or !std.ascii.eqlIgnoreCase(upgrade, "websocket") or
+        headerCount(hs, "sec-websocket-accept") != 1 or !std.mem.eql(u8, got, accept) or
+        !nominated(hs, "upgrade") or headerCount(hs, "content-length") != 0 or
+        headerCount(hs, "transfer-encoding") != 0) return error.BadUpgrade;
+    try w.print("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n", .{accept});
+    for (hs) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-protocol") or std.ascii.eqlIgnoreCase(h.name, "sec-websocket-extensions"))
+            try w.print("{s}: {s}\r\n", .{ h.name, h.value });
+    }
+    try w.writeAll(isolation_headers ++ "\r\n");
+}
+
+fn validId(id: []const u8) bool {
+    if (id.len == 0 or id.len > id_max) return false;
+    for (id) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-') return false;
+    return true;
+}
+
+pub const Service = struct {
+    gpa: std.mem.Allocator,
+    listen_fd: fd_t,
+    /// May be lowered before the first `pump`; never raised past the defaults' caps.
+    limits: Limits = .{},
+    conns: []Conn,
+    /// Stable for the Service's life: stream threads point into it.
+    slots: []Stream,
+    delay: i64 = active_delay,
+    /// IDs dropped while the callback ran: its answer may predate the drop.
+    deciding: bool = false,
+    dropped_ids: [4][id_max]u8 = undefined,
+    dropped_lens: [4]usize = undefined,
+    dropped_n: usize = 0,
+
+    /// `listen_fd` is a non-blocking listening socket, taken over even on error.
+    pub fn init(gpa: std.mem.Allocator, listen_fd: fd_t) error{OutOfMemory}!Service {
+        errdefer proxy.closeFd(listen_fd);
+        const conns = try gpa.alloc(Conn, max_heads);
+        errdefer gpa.free(conns);
+        const slots = try gpa.alloc(Stream, max_streams);
+        for (conns) |*c| c.* = .{};
+        for (slots) |*s| s.* = .{};
+        return .{ .gpa = gpa, .listen_fd = listen_fd, .conns = conns, .slots = slots };
+    }
+
+    /// Wake every stream, join them and close everything.
+    pub fn deinit(s: *Service) void {
+        for (s.slots) |*st| if (st.thread != null) st.stop();
+        for (s.slots) |*st| s.join(st);
+        for (s.conns) |*c| s.close(c);
+        proxy.closeFd(s.listen_fd);
+        s.gpa.free(s.conns);
+        s.gpa.free(s.slots);
+        s.* = undefined;
+    }
+
+    /// End every stream of `id`. Does not wait for them.
+    pub fn drop(s: *Service, id: []const u8) void {
+        for (s.slots) |*st| if (st.thread != null and std.mem.eql(u8, st.id, id)) st.stop();
+        if (!s.deciding) return;
+        if (s.dropped_n < s.dropped_ids.len and id.len <= id_max) {
+            @memcpy(s.dropped_ids[s.dropped_n][0..id.len], id);
+            s.dropped_lens[s.dropped_n] = id.len;
+        }
+        s.dropped_n +|= 1;
+    }
+
+    /// Streams whose thread has not finished.
+    pub fn live(s: *const Service) usize {
+        var n: usize = 0;
+        for (s.slots) |*st| if (st.thread != null and !st.done.load(.acquire)) {
+            n += 1;
+        };
+        return n;
+    }
+
+    /// Do what can be done without blocking; returns the ms until the next
+    /// call is wanted.
+    pub fn pump(s: *Service, ctx: *anyopaque, allocator: std.mem.Allocator, decide: Decide) i64 {
+        var streams = false;
+        for (s.slots) |*st| if (st.thread != null) {
+            if (st.done.load(.acquire)) s.join(st) else streams = true;
+        };
+        var active = s.accept();
+        for (s.conns) |*c| {
+            if (c.fd < 0) continue;
+            s.step(c, ctx, allocator, decide);
+            if (c.fd < 0 or c.state != .drain) active = true;
+        }
+        s.delay = if (active) active_delay else @min(s.delay * 2, @as(i64, if (streams) stream_delay else idle_delay));
+        return s.delay;
+    }
+
+    fn join(s: *Service, st: *Stream) void {
+        const t = st.thread orelse return;
+        t.join();
+        proxy.closeFd(st.stop_fd);
+        s.gpa.free(st.mem);
+        st.* = .{};
+    }
+
+    fn close(s: *Service, c: *Conn) void {
+        proxy.closeFd(c.fd);
+        s.gpa.free(c.buf);
+        c.* = .{};
+    }
+
+    fn accept(s: *Service) bool {
+        var any = false;
+        for (0..accepts_per_pump) |_| {
+            const rc = linux.accept4(s.listen_fd, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
+            // EAGAIN, or out of fds: the next pump tries again.
+            if (!ok(rc)) break;
+            const fd: fd_t = @intCast(rc);
+            any = true;
+            var held: usize = 0;
+            var free: ?*Conn = null;
+            for (s.conns) |*c| {
+                if (c.fd < 0) free = free orelse c else held += 1;
+            }
+            const conn = if (held < s.limits.heads) free else null;
+            const buf: ?[]u8 = if (conn != null) s.gpa.alloc(u8, request_max) catch null else null;
+            if (buf) |b| {
+                conn.?.* = .{ .fd = fd, .buf = b, .deadline = after(s.limits.header_ms) };
+                continue;
+            }
+            _ = sendSome(fd, busy);
+            _ = linux.shutdown(fd, linux.SHUT.WR);
+            var waste: [1024]u8 = undefined;
+            _ = recvSome(fd, &waste);
+            proxy.closeFd(fd);
+        }
+        return any;
+    }
+
+    fn step(s: *Service, c: *Conn, ctx: *anyopaque, allocator: std.mem.Allocator, decide: Decide) void {
+        const expired = proxy.monoNs() >= c.deadline;
+        switch (c.state) {
+            .head => {
+                if (expired) {
+                    // A connection opened ahead of need just goes.
+                    return if (c.len == 0) s.close(c) else s.reply(c, timed_out);
+                }
+                s.readRequest(c, ctx, allocator, decide);
+            },
+            .reply => {
+                if (expired) return s.close(c);
+                s.flush(c);
+            },
+            .drain => {
+                var waste: [4096]u8 = undefined;
+                for (0..8) |_| switch (recvSome(c.fd, &waste)) {
+                    .n => {},
+                    .again => break,
+                    .eof, .fail => return s.close(c),
+                };
+                if (expired) s.close(c);
+            },
+        }
+    }
+
+    fn readRequest(s: *Service, c: *Conn, ctx: *anyopaque, allocator: std.mem.Allocator, decide: Decide) void {
+        const had = c.len;
+        var eof = false;
+        while (c.len < c.buf.len) switch (recvSome(c.fd, c.buf[c.len..])) {
+            .n => |n| c.len += n,
+            .again => break,
+            .eof => {
+                eof = true;
+                break;
+            },
+            .fail => return s.close(c),
+        };
+        if (c.len == had) {
+            if (eof) s.close(c);
+            return;
+        }
+        const bytes = c.buf[0..c.len];
+        const end = std.mem.indexOf(u8, bytes, "\r\n\r\n");
+        if (end == null) {
+            if (c.len >= head_max) return s.reply(c, head_too_large);
+            if (eof) s.close(c);
+            return;
+        }
+        if (end.? + 4 > head_max) return s.reply(c, head_too_large);
+
+        s.dropped_n = 0;
+        s.deciding = true;
+        const decision = decide(ctx, allocator, bytes);
+        s.deciding = false;
+        switch (decision) {
+            .more => {
+                if (c.len == c.buf.len) return s.reply(c, too_large);
+                if (eof) s.close(c);
+            },
+            .reply => |r| s.reply(c, r),
+            .forward => |job| s.forward(c, job),
+        }
+    }
+
+    /// Answer here and close. `data` is copied.
+    fn reply(s: *Service, c: *Conn, data: []const u8) void {
+        if (data.len == 0 or data.len > reply_max) return s.close(c);
+        const copy = s.gpa.dupe(u8, data) catch return s.close(c);
+        s.gpa.free(c.buf);
+        c.* = .{ .fd = c.fd, .state = .reply, .buf = copy, .deadline = after(reply_ms) };
+        s.flush(c);
+    }
+
+    fn flush(s: *Service, c: *Conn) void {
+        const n = sendSome(c.fd, c.buf[c.len..]) orelse return s.close(c);
+        c.len += n;
+        if (c.len < c.buf.len) return;
+        _ = linux.shutdown(c.fd, linux.SHUT.WR);
+        c.state = .drain;
+        c.deadline = after(linger_ms);
+    }
+
+    fn dropPending(s: *const Service, id: []const u8) bool {
+        if (s.dropped_n > s.dropped_ids.len) return true;
+        for (0..s.dropped_n) |i| if (std.mem.eql(u8, s.dropped_ids[i][0..s.dropped_lens[i]], id)) return true;
+        return false;
+    }
+
+    /// Hand the connection to a stream thread. The job's fds are ours now:
+    /// the thread gets them, or they are closed here.
+    fn forward(s: *Service, c: *Conn, job: Job) void {
+        var taken = false;
+        defer if (!taken) {
+            proxy.closeFd(job.netns_fd);
+            proxy.closeFd(job.userns_fd);
+        };
+        const key_len = if (job.ws_key) |k| k.len else 0;
+        if (!validId(job.id) or job.port == 0 or job.netns_fd < 0 or job.original_head_len > c.len or
+            job.head.len > 2 * head_max or !std.mem.endsWith(u8, job.head, "\r\n\r\n") or key_len > 64 or
+            (job.ws_key != null and (job.body_len != 0 or job.head_only))) return s.reply(c, bad_gateway);
+        // Dropped while the callback ran.
+        if (s.dropPending(job.id)) return s.close(c);
+
+        var total: usize = 0;
+        var peck: usize = 0;
+        var free: ?*Stream = null;
+        for (s.slots) |*st| {
+            if (st.thread == null) {
+                free = free orelse st;
+                continue;
+            }
+            if (st.done.load(.acquire)) continue;
+            total += 1;
+            if (std.mem.eql(u8, st.id, job.id)) peck += 1;
+        }
+        const st = free orelse return s.reply(c, busy);
+        if (total >= s.limits.streams or peck >= s.limits.per_peck) return s.reply(c, busy);
+
+        // Past the head: the declared body and no more, or for an upgrade
+        // everything the client already sent.
+        const rest = c.buf[job.original_head_len..c.len];
+        const early = if (job.ws_key != null) rest else rest[0..@intCast(@min(job.body_len, rest.len))];
+        const mem = s.gpa.alloc(u8, job.id.len + job.head.len + early.len + key_len) catch return s.reply(c, busy);
+        var w: std.Io.Writer = .fixed(mem);
+        w.writeAll(job.id) catch unreachable;
+        w.writeAll(job.head) catch unreachable;
+        w.writeAll(early) catch unreachable;
+        w.writeAll(job.ws_key orelse "") catch unreachable;
+        const efd = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (!ok(efd)) {
+            s.gpa.free(mem);
+            return s.reply(c, busy);
+        }
+        const head_at = job.id.len;
+        const early_at = head_at + job.head.len;
+        const key_at = early_at + early.len;
+        st.* = .{
+            .stop_fd = @intCast(efd),
+            .client = c.fd,
+            .netns_fd = job.netns_fd,
+            .userns_fd = job.userns_fd,
+            .ns = job.ns,
+            .port = job.port,
+            .family = job.family,
+            .body_len = job.body_len,
+            .head_only = job.head_only,
+            .limits = s.limits,
+            .mem = mem,
+            .id = mem[0..head_at],
+            .head = mem[head_at..early_at],
+            .early = mem[early_at..key_at],
+            .ws_key = if (job.ws_key != null) mem[key_at..] else null,
+        };
+        st.thread = std.Thread.spawn(.{ .stack_size = stack_size }, Stream.run, .{st}) catch {
+            proxy.closeFd(st.stop_fd);
+            s.gpa.free(mem);
+            st.* = .{};
+            return s.reply(c, busy);
+        };
+        taken = true;
+        s.gpa.free(c.buf);
+        c.* = .{};
+    }
+};
+
+fn ok(rc: usize) bool {
+    return linux.errno(rc) == .SUCCESS;
+}
+
+// ------------------------------------------------------------------ tests
+const testing = std.testing;
+
+fn openFds() usize {
+    var n: usize = 0;
+    var buf: [64]u8 = undefined;
+    var link: [256]u8 = undefined;
+    for (0..4096) |i| {
+        const p = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{i}) catch unreachable;
+        if (ok(linux.readlink(p, &link, link.len))) n += 1;
+    }
+    return n;
+}
+
+fn readable(fd: fd_t, ms: i32) bool {
+    var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    return linux.poll(&pfd, 1, ms) == 1;
+}
+
+const Listener = struct { fd: fd_t, port: u16 };
+
+fn testListen() !Listener {
+    const fd: fd_t = @intCast(linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0));
+    var sa: linux.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (!ok(linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in)))) return error.Bind;
+    if (!ok(linux.listen(fd, 64))) return error.Listen;
+    var sl: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    _ = linux.getsockname(fd, @ptrCast(&sa), &sl);
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, sa.port) };
+}
+
+fn send(fd: fd_t, data: []const u8) !void {
+    if (!proxy.writeAllPoll(fd, data, -1, 2000)) return error.Send;
+}
+
+/// The callback: "/login" wants 4 body bytes and replies, "/no" replies,
+/// everything else is forwarded to `port` under the ID in "?id=".
+const Fake = struct {
+    port: u16,
+    family: Family = .ip4,
+    netns_path: [*:0]const u8 = "/proc/self/ns/net",
+    ns: ?proxy.NsId = null,
+
+    fn decide(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8) Decision {
+        const f: *Fake = @ptrCast(@alignCast(ctx));
+        const end = (std.mem.indexOf(u8, bytes, "\r\n\r\n") orelse return .more) + 4;
+        var lines = std.mem.splitSequence(u8, bytes[0 .. end - 4], "\r\n");
+        var first = std.mem.splitScalar(u8, lines.next().?, ' ');
+        const method = first.next().?;
+        const path = first.next().?;
+        if (std.mem.eql(u8, path, "/no")) return .{ .reply = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" };
+        var body: u64 = 0;
+        var key: ?[]const u8 = null;
+        while (lines.next()) |l| {
+            if (std.mem.startsWith(u8, l, "Content-Length: ")) body = std.fmt.parseInt(u64, l[16..], 10) catch 0;
+            if (std.mem.startsWith(u8, l, "Sec-WebSocket-Key: ")) key = l[19..];
+        }
+        if (std.mem.eql(u8, path, "/login")) {
+            if (bytes.len - end < 4) return .more;
+            return .{ .reply = std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{s}", .{bytes[end..][0..4]}) catch return .more };
+        }
+        const nfd: fd_t = @intCast(linux.open(f.netns_path, .{ .CLOEXEC = true }, 0));
+        const id = if (std.mem.indexOf(u8, path, "?id=")) |i| path[i + 4 ..] else "demo";
+        return .{ .forward = .{
+            .id = a.dupe(u8, id) catch unreachable,
+            .netns_fd = nfd,
+            .userns_fd = -1,
+            .ns = f.ns orelse proxy.NsId.ofFd(nfd).?,
+            .port = f.port,
+            .family = f.family,
+            .head = std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: localhost:{d}\r\n\r\n", .{ method, path, f.port }) catch unreachable,
+            .original_head_len = end,
+            .body_len = body,
+            .head_only = std.mem.eql(u8, method, "HEAD"),
+            .ws_key = key,
+        } };
+    }
+};
+
+/// A Service on a loopback listener plus a loopback "dev server".
+const Rig = struct {
+    svc: Service,
+    fake: Fake,
+    up: Listener,
+    port: u16,
+    arena: std.heap.ArenaAllocator,
+
+    fn init() !Rig {
+        const l = try testListen();
+        const up = try testListen();
+        test_host_socket = true;
+        return .{ .svc = try Service.init(testing.allocator, l.fd), .fake = .{ .port = up.port }, .up = up, .port = l.port, .arena = .init(testing.allocator) };
+    }
+
+    fn deinit(r: *Rig) void {
+        r.svc.deinit();
+        proxy.closeFd(r.up.fd);
+        r.arena.deinit();
+        test_host_socket = false;
+    }
+
+    fn pump(r: *Rig) void {
+        _ = r.svc.pump(&r.fake, r.arena.allocator(), Fake.decide);
+        _ = r.arena.reset(.retain_capacity);
+    }
+
+    fn client(r: *Rig, data: []const u8) !fd_t {
+        const fd: fd_t = @intCast(linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+        const sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, r.port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+        if (!ok(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in)))) return error.Connect;
+        try send(fd, data);
+        return fd;
+    }
+
+    /// Pump until `fd` has something to read.
+    fn wait(r: *Rig, fd: fd_t) !void {
+        for (0..1000) |_| {
+            r.pump();
+            if (readable(fd, 5)) return;
+        }
+        return error.TestTimeout;
+    }
+
+    fn accept(r: *Rig, lfd: fd_t) !fd_t {
+        try r.wait(lfd);
+        const rc = linux.accept4(lfd, null, null, linux.SOCK.CLOEXEC);
+        if (!ok(rc)) return error.Accept;
+        return @intCast(rc);
+    }
+
+    /// Read until `needle` has arrived, or with null until EOF.
+    fn read(r: *Rig, fd: fd_t, buf: []u8, needle: ?[]const u8) ![]u8 {
+        var n: usize = 0;
+        while (n < buf.len) {
+            try r.wait(fd);
+            const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
+            if (!ok(rc) or rc == 0) {
+                if (needle != null) return error.TestEarlyEof;
+                return buf[0..n];
+            }
+            n += rc;
+            if (needle) |want| if (std.mem.indexOf(u8, buf[0..n], want) != null) return buf[0..n];
+        }
+        return buf[0..n];
+    }
+
+    /// One GET answered by `response`; returns all the client received.
+    fn exchange(r: *Rig, method: []const u8, response: []const u8, out: []u8) ![]u8 {
+        var req: [128]u8 = undefined;
+        const c = try r.client(try std.fmt.bufPrint(&req, "{s} / HTTP/1.1\r\n\r\n", .{method}));
+        defer proxy.closeFd(c);
+        const s = try r.accept(r.up.fd);
+        var in: [1024]u8 = undefined;
+        _ = try r.read(s, &in, "\r\n\r\n");
+        try send(s, response);
+        _ = linux.shutdown(s, linux.SHUT.WR);
+        defer proxy.closeFd(s);
+        return r.read(c, out, null);
+    }
+};
+
+fn has(hay: []const u8, needle: []const u8) !void {
+    if (std.ascii.indexOfIgnoreCase(hay, needle) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ needle, hay });
+        return error.TestMissing;
+    }
+}
+
+fn lacks(hay: []const u8, needle: []const u8) !void {
+    if (std.ascii.indexOfIgnoreCase(hay, needle) != null) {
+        std.debug.print("unexpected {s} in:\n{s}\n", .{ needle, hay });
+        return error.TestUnexpected;
+    }
+}
+
+test "preview io: the declared body goes up exactly, a pipelined request never does" {
+    var r = try Rig.init();
+    defer r.deinit();
+    const c = try r.client("POST /x HTTP/1.1\r\nContent-Length: 10\r\n\r\nhell");
+    defer proxy.closeFd(c);
+    const s = try r.accept(r.up.fd);
+    defer proxy.closeFd(s);
+    var in: [1024]u8 = undefined;
+    _ = try r.read(s, &in, "hell");
+    try send(c, "oworldGET /second HTTP/1.1\r\n\r\n");
+    var got: [1024]u8 = undefined;
+    var n: usize = 0;
+    while (n < 6) n += (try r.read(s, got[n..], "d")).len;
+    try testing.expectEqualStrings("oworld", got[0..n]);
+    try testing.expect(!readable(s, 50));
+    try send(s, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nETag: \"a\"\r\n" ++
+        "Set-Cookie: a=1\r\nAccess-Control-Allow-Origin: *\r\nConnection: close, X-Nominated\r\nX-Nominated: 1\r\n" ++
+        "Clear-Site-Data: \"*\"\r\nAlt-Svc: h3=\":1\"\r\nX-Accel-Redirect: /etc\r\nService-Worker-Allowed: /\r\n" ++
+        "Report-To: {}\r\nCache-Control: public\r\nX-Powered-By: vite\r\n\r\nokEXTRA");
+    var out: [4096]u8 = undefined;
+    const res = try r.read(c, &out, null);
+    try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.endsWith(u8, res, "\r\n\r\nok"));
+    for ([_][]const u8{ "Content-Type: text/plain", "Content-Length: 2\r\n", "ETag: \"a\"", "X-Powered-By: vite", "Cache-Control: no-store", "Referrer-Policy: no-referrer", "Cross-Origin-Resource-Policy: same-origin", "Cross-Origin-Opener-Policy: same-origin", "Origin-Agent-Cluster: ?1", "document-domain=()", "Connection: close" }) |want| try has(res, want);
+    for ([_][]const u8{ "Set-Cookie", "Access-Control", "X-Nominated", "Clear-Site-Data", "Alt-Svc", "X-Accel-Redirect", "Service-Worker", "Report-To", "public", "EXTRA" }) |bad| try lacks(res, bad);
+    // The upstream connection is closed, with nothing more sent on it.
+    try testing.expectEqualStrings("", try r.read(s, &in, null));
+}
+
+test "preview io: hostile responses are answered 502, nothing of them relayed" {
+    var r = try Rig.init();
+    defer r.deinit();
+    const ok_head = "HTTP/1.1 200 OK\r\n";
+    const hostile = [_][]const u8{
+        "ICY 200 OK\r\n\r\nPWN",
+        "HTTP/1.1 2000 OK\r\n\r\nPWN",
+        "HTTP/1.1 099 no\r\n\r\nPWN",
+        "HTTP/1.1 200 O\x01K\r\n\r\nPWN",
+        ok_head ++ "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\nPWN",
+        ok_head ++ "Content-Length: 3\r\nContent-Length: 4\r\n\r\nPWN",
+        ok_head ++ "Content-Length: 3, 3\r\n\r\nPWN",
+        ok_head ++ "Transfer-Encoding: gzip\r\n\r\nPWN",
+        ok_head ++ "X-A : b\r\n\r\nPWN",
+        ok_head ++ "X-A: b\r\n folded\r\n\r\nPWN",
+        ok_head ++ "X-A: b\nSet-Cookie: x\r\n\r\nPWN",
+        ok_head ++ "X-A: b\rc\r\n\r\nPWN",
+        ok_head ++ "X-A: b\x00\r\n\r\nPWN",
+        ok_head ++ "no-colon\r\n\r\nPWN",
+        ok_head ++ "Transfer-Encoding: chunked\r\n\r\nzz\r\nPWN",
+        ok_head ++ "X: " ++ "a" ** (17 * 1024) ++ "\r\n\r\nPWN",
+        ok_head ++ "X: 1\r\n" ** 101 ++ "\r\nPWN",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nPWN",
+        "HTTP/1.1 200 OK\r\n",
+    };
+    var out: [4096]u8 = undefined;
+    for (hostile) |h| {
+        const res = try r.exchange("GET", h, &out);
+        try has(res, "HTTP/1.1 502 ");
+        try lacks(res, "PWN");
+        try lacks(res, "Set-Cookie");
+    }
+}
+
+test "preview io: chunked is reframed, EOF bodies too, HEAD 204 304 carry none" {
+    var r = try Rig.init();
+    defer r.deinit();
+    var out: [4096]u8 = undefined;
+    var res = try r.exchange("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: Set-Cookie\r\n\r\n3;x=y\r\nabc\r\n2\r\nde\r\n0\r\nSet-Cookie: t=1\r\n\r\njunk", &out);
+    try has(res, "Transfer-Encoding: chunked\r\n");
+    try testing.expect(std.mem.endsWith(u8, res, "\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"));
+    try lacks(res, "Set-Cookie");
+    res = try r.exchange("GET", "HTTP/1.0 200 OK\r\n\r\nplain", &out);
+    try testing.expect(std.mem.endsWith(u8, res, "\r\n\r\n5\r\nplain\r\n0\r\n\r\n"));
+    // A body cut short is not passed off as complete.
+    res = try r.exchange("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", &out);
+    try testing.expect(std.mem.endsWith(u8, res, "3\r\nabc\r\n"));
+    res = try r.exchange("HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nbody", &out);
+    try has(res, "Content-Length: 9\r\n");
+    try testing.expect(std.mem.endsWith(u8, res, "\r\n\r\n"));
+    for ([_][]const u8{ "204 No Content", "304 Not Modified" }) |status| {
+        var in: [128]u8 = undefined;
+        res = try r.exchange("GET", try std.fmt.bufPrint(&in, "HTTP/1.1 {s}\r\n\r\nbody", .{status}), &out);
+        try has(res, status);
+        try testing.expect(std.mem.endsWith(u8, res, "\r\n\r\n"));
+        try lacks(res, "Transfer-Encoding");
+    }
+    // An interim response is skipped.
+    res = try r.exchange("GET", "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nz", &out);
+    try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 200 "));
+}
+
+test "preview io: server-sent events arrive before EOF, and drop ends the stream" {
+    var r = try Rig.init();
+    defer r.deinit();
+    const c = try r.client("GET /events HTTP/1.1\r\n\r\n");
+    defer proxy.closeFd(c);
+    const s = try r.accept(r.up.fd);
+    defer proxy.closeFd(s);
+    var in: [1024]u8 = undefined;
+    _ = try r.read(s, &in, "\r\n\r\n");
+    try send(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: 1\n\n\r\n");
+    var out: [4096]u8 = undefined;
+    _ = try r.read(c, &out, "data: 1\n\n\r\n");
+    try send(s, "9\r\ndata: 2\n\n\r\n");
+    _ = try r.read(c, &out, "data: 2\n\n\r\n");
+    r.svc.drop("other");
+    try testing.expect(!readable(c, 50));
+    r.svc.drop("demo");
+    try testing.expectEqualStrings("", try r.read(c, &out, null));
+}
+
+const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+const ws_request = "GET /ws HTTP/1.1\r\nSec-WebSocket-Key: " ++ ws_key ++ "\r\n\r\n";
+const ws_accept = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+
+test "preview io: websocket pipes both ways, coalesced bytes kept" {
+    var r = try Rig.init();
+    defer r.deinit();
+    const c = try r.client(ws_request ++ "early-frame");
+    defer proxy.closeFd(c);
+    const s = try r.accept(r.up.fd);
+    defer proxy.closeFd(s);
+    var in: [1024]u8 = undefined;
+    const head = try r.read(s, &in, "\r\n\r\n");
+    // Read-ahead waits for the 101.
+    try lacks(head, "early-frame");
+    try send(s, ws_accept ++ "Sec-WebSocket-Protocol: vite-hmr\r\nSec-WebSocket-Extensions: permessage-deflate\r\nSet-Cookie: a=1\r\n\r\nhello");
+    var out: [4096]u8 = undefined;
+    const res = try r.read(c, &out, "hello");
+    try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 101 "));
+    try has(res, "Sec-WebSocket-Protocol: vite-hmr");
+    try has(res, "Sec-WebSocket-Extensions: permessage-deflate");
+    try has(res, "Upgrade: websocket");
+    try lacks(res, "Set-Cookie");
+    _ = try r.read(s, &in, "early-frame");
+    try send(c, "ping");
+    _ = try r.read(s, &in, "ping");
+    try send(s, "pong");
+    _ = try r.read(c, &out, "pong");
+    _ = linux.shutdown(c, linux.SHUT.WR);
+    try testing.expectEqualStrings("", try r.read(s, &in, null));
+    try send(s, "last");
+    _ = linux.shutdown(s, linux.SHUT.WR);
+    try testing.expectEqualStrings("last", try r.read(c, &out, null));
+}
+
+test "preview io: a websocket upgrade with the wrong accept is refused" {
+    var r = try Rig.init();
+    defer r.deinit();
+    const bad = [_][]const u8{
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAA\r\n\r\nPWN",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\nPWN",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\nPWN",
+    };
+    var out: [4096]u8 = undefined;
+    for (bad) |response| {
+        const c = try r.client(ws_request);
+        defer proxy.closeFd(c);
+        const s = try r.accept(r.up.fd);
+        defer proxy.closeFd(s);
+        var in: [1024]u8 = undefined;
+        _ = try r.read(s, &in, "\r\n\r\n");
+        try send(s, response);
+        const res = try r.read(c, &out, null);
+        try has(res, "HTTP/1.1 502 ");
+        try lacks(res, "PWN");
+    }
+}
+
+test "preview io: slow, oversized and surplus clients are bounded; deinit leaks no fd" {
+    const before = openFds();
+    {
+        var r = try Rig.init();
+        defer r.deinit();
+        r.svc.limits.header_ms = 300;
+        var out: [4096]u8 = undefined;
+        {
+            const c = try r.client("GET / HT");
+            defer proxy.closeFd(c);
+            const t0 = proxy.monoNs();
+            try has(try r.read(c, &out, null), "HTTP/1.1 408 ");
+            try testing.expect(proxy.monoNs() - t0 < 3 * std.time.ns_per_s);
+        }
+        {
+            const c = try r.client("GET / HTTP/1.1\r\nX: " ++ "a" ** (16 * 1024));
+            defer proxy.closeFd(c);
+            try has(try r.read(c, &out, null), "HTTP/1.1 431 ");
+        }
+        {
+            const c = try r.client("POST /login HTTP/1.1\r\n\r\nab");
+            defer proxy.closeFd(c);
+            r.pump();
+            try send(c, "cd");
+            try testing.expect(std.mem.endsWith(u8, try r.read(c, &out, null), "abcd"));
+        }
+        {
+            const c = try r.client("GET /no HTTP/1.1\r\n\r\n");
+            defer proxy.closeFd(c);
+            try has(try r.read(c, &out, null), "HTTP/1.1 403 ");
+        }
+        // One stream per peck: the second is refused, another peck is not.
+        r.svc.limits.per_peck = 1;
+        const c1 = try r.client("GET /?id=a HTTP/1.1\r\n\r\n");
+        defer proxy.closeFd(c1);
+        const s1 = try r.accept(r.up.fd);
+        defer proxy.closeFd(s1);
+        const c2 = try r.client("GET /?id=a HTTP/1.1\r\n\r\n");
+        defer proxy.closeFd(c2);
+        try has(try r.read(c2, &out, null), "HTTP/1.1 503 ");
+        const c3 = try r.client("GET /?id=b HTTP/1.1\r\n\r\n");
+        defer proxy.closeFd(c3);
+        const s3 = try r.accept(r.up.fd);
+        defer proxy.closeFd(s3);
+        // The head cap refuses at once.
+        r.svc.limits.heads = 1;
+        r.svc.limits.header_ms = 5000;
+        const idle = try r.client("G");
+        defer proxy.closeFd(idle);
+        r.pump();
+        const c4 = try r.client("G");
+        defer proxy.closeFd(c4);
+        try has(try r.read(c4, &out, null), "HTTP/1.1 503 ");
+        // Streams blocked on the dev server and a half-sent head are all
+        // ended by deinit.
+        try testing.expectEqual(@as(usize, 2), r.svc.live());
+    }
+    try testing.expectEqual(before, openFds());
+}
+
+test "preview io: dials the peck namespace's own loopback, IPv4 and IPv6 (real, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ready: [2]i32 = undefined;
+    if (!ok(linux.pipe2(&ready, .{ .CLOEXEC = true }))) return error.Pipe;
+    const pid_rc = linux.fork();
+    if (pid_rc == 0) {
+        if (!ok(linux.unshare(linux.CLONE.NEWNET))) linux.exit_group(1);
+        _ = linux.write(ready[1], "k", 1);
+        _ = linux.nanosleep(&.{ .sec = 30, .nsec = 0 }, null);
+        linux.exit_group(0);
+    }
+    const pid: linux.pid_t = @intCast(pid_rc);
+    proxy.closeFd(ready[1]);
+    defer {
+        proxy.closeFd(ready[0]);
+        _ = linux.kill(pid, linux.SIG.KILL);
+        var st: u32 = 0;
+        _ = linux.waitpid(pid, &st, 0);
+    }
+    var byte: [1]u8 = undefined;
+    if (linux.read(ready[0], &byte, 1) != 1) return error.NoNamespace;
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "/proc/{d}/ns/net", .{pid});
+    const ns = proxy.NsId.ofPath(path).?;
+    const nfd: fd_t = @intCast(linux.open(path, .{ .CLOEXEC = true }, 0));
+    defer proxy.closeFd(nfd);
+    var r = try Rig.init();
+    defer r.deinit();
+    test_host_socket = false;
+    r.fake.netns_path = path;
+    r.fake.ns = ns;
+
+    const v4 = try proxy.socketInNetns(nfd, -1, .{ 127, 0, 0, 1 }, 5173, ns, true);
+    defer proxy.closeFd(v4);
+    const v6 = try proxy.dialSocketInNetns(nfd, -1, linux.AF.INET6, ns);
+    defer proxy.closeFd(v6);
+    var sa6: linux.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, 5174), .flowinfo = 0, .addr = [_]u8{0} ** 15 ++ [_]u8{1}, .scope_id = 0 };
+    try testing.expect(ok(linux.bind(v6, @ptrCast(&sa6), @sizeOf(linux.sockaddr.in6))));
+    try testing.expect(ok(linux.listen(v6, 4)));
+
+    var out: [4096]u8 = undefined;
+    for ([_]struct { fd: fd_t, port: u16, family: Family }{ .{ .fd = v4, .port = 5173, .family = .ip4 }, .{ .fd = v6, .port = 5174, .family = .ip6 } }) |t| {
+        r.fake.port = t.port;
+        r.fake.family = t.family;
+        const c = try r.client("GET / HTTP/1.1\r\n\r\n");
+        defer proxy.closeFd(c);
+        const s = try r.accept(t.fd);
+        defer proxy.closeFd(s);
+        var in: [512]u8 = undefined;
+        _ = try r.read(s, &in, "\r\n\r\n");
+        try send(s, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ninside");
+        try testing.expect(std.mem.endsWith(u8, try r.read(c, &out, null), "inside"));
+    }
+    // A namespace that is not the verified one is never dialled; and with no
+    // listener inside, the host's own port is not a fallback.
+    for ([_]?proxy.NsId{ proxy.NsId.ofPath("/proc/self/ns/net").?, ns }) |want| {
+        r.fake.ns = want;
+        r.fake.port = r.up.port;
+        r.fake.family = .ip4;
+        const c = try r.client("GET / HTTP/1.1\r\n\r\n");
+        defer proxy.closeFd(c);
+        try has(try r.read(c, &out, null), "HTTP/1.1 502 ");
+        try testing.expect(!readable(r.up.fd, 0));
+    }
+}
