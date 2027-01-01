@@ -994,10 +994,11 @@ receipts() {
   out="$(C run 2>"$work/during.err" </dev/null)"; claude_idle
   same "the next run never starts Claude on half a copy" whole "$out"
   same "every file is there" 4000 "$(P 'ls /workspace/many | wc -l' 2>&1)"
-  # The cut copy was never answered, so its note stays beside the record until `rm`.
+  # The next run finishes the cut copy or sends its own. In the second case the
+  # cut one, never answered, stays noted beside the record until `rm`.
   tree="$(P 'git -C /workspace rev-parse "refs/peck/base^{tree}"' 2>&1)"
   same "after a cut checkout: the record is the copy the peck holds" "$(sent_commit)|$tree" "$(recorded base)|$(recorded trees)"
-  [[ $(wc -l <"$(rec pending)") -eq 1 && "$(recorded pending)" != "$(sent_commit) "* ]] && ok "after a cut checkout: only the unanswered copy is still noted" \
+  [[ $(recorded pending | wc -l) -eq 1 && "$(recorded pending)" != "$(sent_commit) "* ]] && ok "after a cut checkout: at most the unanswered copy is still noted" \
     || { notok "after a cut checkout: what is still noted"; diag "$(recorded pending)"; }
   C rm >/dev/null 2>&1
   cd "$work" || exit 1
@@ -1340,7 +1341,27 @@ forgetting() {
     cd "$work" || exit 1
   done
 
-  # e. A plain rm forgets everything, settled or not.
+  # e. The same copy, but the `rm` is answered and forgets its note before it
+  # lands in the peck made after it.
+  new_repo "$work/forget-landed"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
+  claude_idle; id="$(id_of .)"
+  rm -f "$standin/held" "$standin/go"; : >"$standin/hold-put"
+  C run >/dev/null 2>"$work/early.err" </dev/null & pa=$!
+  for _ in $(seq 600); do [[ -f $standin/held ]] && break; sleep 0.05; done
+  C rm >/dev/null 2>"$work/rm.err" </dev/null; rc=$?
+  [[ $rc -eq 0 && ! -e $(rec pending) ]] && ok "rm forgets a copy that is held before it is sent" || { notok "rm beside a held copy (got $rc)"; diag "$(cat "$work/rm.err")"; }
+  "$PELICAN" peck open "$id" >/dev/null 2>"$work/open.err" </dev/null || diag "$(cat "$work/open.err")"
+  : >"$standin/go"; wait "$pa"; pc=$?
+  [[ $pc -eq 0 ]] && ok "the held copy fills the peck made after the rm" || { notok "the held copy (got $pc)"; diag "$(cat "$work/early.err")"; }
+  settled "after a copy outlived an rm"
+  P 'echo late work >/workspace/n.txt'
+  out="$(C apply 2>&1)"; rc=$?
+  [[ $rc -eq 0 && "$("$git_bin" show "refs/heads/pelican/$id:n.txt" 2>&1)" == "late work" ]] \
+    && ok "apply brings back the work on it" || { notok "apply after a copy outlived an rm (got $rc)"; diag "$out"; }
+  C rm >/dev/null 2>&1
+  cd "$work" || exit 1
+
+  # f. A plain rm forgets everything, settled or not.
   new_repo "$work/forget-c"; printf 'one\n' >a.txt; "$git_bin" add a.txt; "$git_bin" commit -qm one
   claude_idle; run_ok "run for the peck a plain rm removes"
   id="$(id_of .)"

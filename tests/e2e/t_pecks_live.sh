@@ -920,9 +920,10 @@ unset PELICAN_TEST_CRASH_AT
 check "idle (mid-freeze): peck open wakes the peck" wake_peck
 driver_start idleE 24 80 "$(plan_next "pecks-idle-midfreeze-$$")"
 daemon_dead() { [[ ! -e /proc/$daemon_pid ]] || grep -q '^State:.Z' "/proc/$daemon_pid/status" 2>/dev/null; }
-check "idle (mid-freeze): the daemon dies at the freeze" poll 90 daemon_dead || { driver_diag idleE; kill -TERM "$daemon_pid"; }
+died=yes
+check "idle (mid-freeze): the daemon dies at the freeze" poll 90 daemon_dead || { driver_diag idleE; died=no; kill -KILL "$daemon_pid"; }
 wait "$daemon_pid" 2>/dev/null; rc=$?
-check "idle (mid-freeze): it was killed" test "$rc" = 137
+check "idle (mid-freeze): it was killed" test "$died $rc" = "yes 137"
 check "idle (mid-freeze): the daemon is up again" start_daemon || diag "$(tail -20 "$logf" | redact)"
 sleep 4
 check "idle (mid-freeze): an idle Claude does not come back by itself" no_claude || diag "$(grep -a 'peck live' "$logf" | tail -5 | redact)"
@@ -946,22 +947,42 @@ mock_usage() { # urls.log offset, requests.jsonl offset
     '[.[] | select(.url | test("/v1/messages")) | .body | fromjson] | "\(map(select(.stream == true)) | length) \(map(select(.stream != true)) | length)"')"
   echo "$((streamed * 150 + whole * 11 + counts * 100)) $calls"
 }
+# True once all the mock answered since a start is saved on top of what was saved
+# then. Leaves the saved figures, and the offsets they were read at.
+caught_up() { # urls.log offset, requests.jsonl offset, tokens and requests saved then
+  local tokens calls
+  now_uoff="$(urloff)" now_moff="$(reqoff)"
+  read -r tokens calls <<<"$(mock_usage "$1" "$2")"
+  read -r now_day now_tokens <<<"$(day_usage)"
+  now_requests="$(sess_requests)"
+  [[ $now_tokens -eq $(($3 + tokens)) && $now_requests -eq $(($4 + calls)) ]]
+}
 logged() { tail -n "+$((mark + 1))" "$logf" | grep -aq "$1"; }
 # One pass. False when the UTC day changed before the last daily figure was
 # read: the count starts over then, so nothing daily is judged.
 rotate() { # pass number
   local q="$work/rot-q$1" t="rot$1" msg="pecks-rotate$1-$$"
   local off day before rbefore after_day after rafter later_day later rlater
-  local uoff moff cut tokens calls
+  local uoff moff cut tokens calls caught
   rm -f "$q"
+  # The peck sleeps: all it used is saved.
+  uoff="$(urloff)" moff="$(reqoff)"
+  read -r day before <<<"$(day_usage)"
+  rbefore="$(sess_requests)"
   check "rotate: peck open wakes the peck" wake_peck
   driver_start "$t" 24 80 "$(jq -cn --arg q "$q" '{argv:[], steps:['"$ready_step"', {op:"sendfile", path:$q, secs:120, settle:1.0},
       {op:"linger", secs:180}]}')"
   check "rotate: Claude is live with a client" driver_step_ok "$t" 0 150 || driver_diag "$t"
-  sleep 8
-  uoff="$(urloff)" moff="$(reqoff)" cut="$(aborted)"
-  read -r day before <<<"$(day_usage)"
-  rbefore="$(sess_requests)" mark="$(wc -l <"$logf")"
+  caught=yes
+  poll 60 caught_up "$uoff" "$moff" "$before" "$rbefore" || caught=no
+  if [[ $caught == no && $now_day != "$day" ]]; then
+    kill_client "$t"
+    driver_done "$t" 60
+    return 1
+  fi
+  check "rotate: what the start used is saved" test "$caught" = yes
+  day="$now_day" before="$now_tokens" rbefore="$now_requests" uoff="$now_uoff" moff="$now_moff"
+  cut="$(aborted)" mark="$(wc -l <"$logf")"
   mkdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
   off="$(reqoff)"; printf '%s\n' "$msg" >"$q"
   check "rotate: a request is made while usage cannot be saved" poll 60 reqs_since_have "$off" "$msg" || driver_diag "$t"
@@ -970,9 +991,9 @@ rotate() { # pass number
   printf '%s-next\n' "$KEY" >"$work/etc/claude.key"
   check "rotate: the gateway is replaced for the new key" poll 30 logged 'the key or grants changed'
   rmdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
-  sleep 8
-  read -r after_day after <<<"$(day_usage)"
-  rafter="$(sess_requests)"
+  # If it never adds up, the checks below say so.
+  poll 60 caught_up "$uoff" "$moff" "$before" "$rbefore"
+  after_day="$now_day" after="$now_tokens" rafter="$now_requests"
   read -r tokens calls <<<"$(mock_usage "$uoff" "$moff")"
   check "rotate: the mock completed every answer it began" test "$(aborted)" = "$cut"
   sleep 6
