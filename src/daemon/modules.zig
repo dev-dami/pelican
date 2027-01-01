@@ -1227,6 +1227,12 @@ pub const Modules = struct {
         const text = reload_mod.encodeLaunch(ar.allocator(), h) catch return h;
         var d = self.st.openInstance(name) catch return h;
         defer d.close(self.io);
+        // The same bytes are already on disk (a peck is born with them):
+        // rewriting them on each anchor start costs two syncs for nothing.
+        var buf: [4096]u8 = undefined;
+        if (d.readFile(self.io, launch_record, &buf)) |cur| {
+            if (std.mem.eql(u8, cur, text)) return h;
+        } else |_| {}
         store.fsutil.atomicWrite(self.io, d, launch_record, text) catch |e|
             self.say("instance {s}: cannot save its launch policy record: {s}", .{ name, @errorName(e) });
         return h;
@@ -1272,13 +1278,54 @@ pub const Modules = struct {
         return .{ .argv = try dupeArgv(a, argv), .env = env, .cwd = "/workspace" };
     }
 
+    fn specBlob(a: std.mem.Allocator, ls: LaunchSpec, owner: u32, ids: HostIds, net_fallback: bool, iid: ?[]const u8, project: []const u8) ![]u8 {
+        return std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid, .net_fallback = if (net_fallback) true else null, .iid = iid, .project = if (project.len > 0) project else null }, .{ .emit_null_optional_fields = false });
+    }
+
+    /// What `pelican peck open` spawns: a Claude agent on the host image with
+    /// no program, named session, project or agent settings of its own.
+    fn isPlainPeck(spec: be.SpawnSpec) bool {
+        const ag = spec.agent orelse return false;
+        return std.mem.startsWith(u8, spec.name, "peck-") and std.mem.eql(u8, spec.image, "host") and
+            std.mem.eql(u8, ag.kind, "claude") and ag.model == null and ag.tools == null and ag.mcp == null and
+            ag.hooks == null and ag.settings == null and spec.argv.len == 0 and spec.session == null and spec.project == null;
+    }
+
+    /// A plain peck is born with its launch spec (session.1, as a first
+    /// checkpoint cut short would leave it: checkpoint.zig reads it and
+    /// carries it forward) and launch policy, so no checkpoint of an empty
+    /// workspace is written. `files` are the other birth files. Nothing is
+    /// recorded in memory unless the instance was created.
+    fn birthPeck(self: *Modules, a: std.mem.Allocator, meta: instance.Metadata, files: []const store.Store.NewFile, owner: u32, iid: []const u8) !void {
+        if (self.fail_persist) return error.InjectedFailure;
+        const name = meta.idSlice();
+        const ids = try self.instanceIds(name);
+        const ls = try self.defaultSpec(a, name, &.{});
+        const blob = try specBlob(a, ls, owner, ids, false, iid, "");
+        const policy = try reload_mod.encodeLaunch(a, reload_mod.launchRecord(&self.cfg, null));
+        const all = try std.mem.concat(a, store.Store.NewFile, &.{ files, &.{
+            .{ .name = "session.1", .data = blob },
+            .{ .name = launch_record, .data = policy },
+        } });
+        _ = try self.st.createBirth(meta, all);
+        errdefer {
+            _ = self.st.destroy(name, .{ .processes_stopped = true }) catch {};
+            self.forget(name);
+        }
+        const ia = try self.instAlloc(name);
+        const key = try ia.dupe(u8, name);
+        try self.owners.put(self.gpa, key, owner);
+        try self.idents.put(self.gpa, key, .{ .iid = try ia.dupe(u8, iid), .project = "" });
+        try self.host_ids.put(self.gpa, key, ids);
+    }
+
     /// Store the launch spec and owner in the instance's session blob
     /// (durable: the store fsyncs the checkpoint).
     fn persistSpec(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec, owner: u32) !void {
         if (self.fail_persist) return error.InjectedFailure;
         const ids = try self.instanceIds(name);
         const idn = self.idents.get(name);
-        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid, .net_fallback = if (self.net_fallback.contains(name)) true else null, .iid = if (idn) |d| d.iid else null, .project = if (idn) |d| (if (d.project.len > 0) d.project else null) else null }, .{ .emit_null_optional_fields = false });
+        const blob = try specBlob(a, ls, owner, ids, self.net_fallback.contains(name), if (idn) |d| d.iid else null, if (idn) |d| d.project else "");
         _ = try self.st.checkpoint(name, blob, null);
         const ia = try self.instAlloc(name);
         if (!self.host_ids.contains(name)) try self.host_ids.put(self.gpa, try ia.dupe(u8, name), ids) else self.host_ids.getPtr(name).?.* = ids;
@@ -3482,7 +3529,18 @@ pub const Modules = struct {
             born[nborn] = .{ .name = "agent.json", .data = turn_mod.metaJson(a, am) catch return be.fail(R, protocol.code.internal, "out of memory") };
             nborn += 1;
         }
-        _ = self.st.createWith(meta, born[0..nborn]) catch |e| return be.fromError(R, a, "store", "create", e);
+        // A fresh unique id per spawn: a destroyed-then-reused name never
+        // inherits an instance: grant or an instance budget count.
+        var raw: [8]u8 = undefined;
+        egress.gateway.fillEntropy(&raw);
+        const iid = std.fmt.bytesToHex(raw, .lower);
+        const plain_peck = isPlainPeck(spec);
+        if (plain_peck) {
+            self.birthPeck(a, meta, born[0..nborn], caller_uid, &iid) catch |e| return switch (e) {
+                error.UidRangeFull => be.fail(R, protocol.code.limit_reached, a.dupe(u8, self.launchDiag()) catch "no free instance uid; widen security.uid_range"),
+                else => be.fromError(R, a, "store", "create", e),
+            };
+        } else _ = self.st.createWith(meta, born[0..nborn]) catch |e| return be.fromError(R, a, "store", "create", e);
         // dx-env: a first session not named `default` (spawn.session).
         if (agent_meta) |am| if (spec.session) |sn| if (!std.mem.eql(u8, sn, session_mod.default_name)) {
             session_mod.write(self, a, spec.name, sn, am) catch |e| {
@@ -3515,22 +3573,17 @@ pub const Modules = struct {
         };
         const pa = self.instAlloc(spec.name) catch return be.fail(R, protocol.code.internal, "out of memory");
         const key = pa.dupe(u8, spec.name) catch return be.fail(R, protocol.code.internal, "out of memory");
-        self.owners.put(self.gpa, key, if (spec.caller) |c| c.uid else linux.geteuid()) catch return be.fail(R, protocol.code.internal, "out of memory");
-        // A fresh unique id per spawn: a destroyed-then-reused name never
-        // inherits an instance: grant or an instance budget count.
-        {
-            var raw: [8]u8 = undefined;
-            egress.gateway.fillEntropy(&raw);
-            const hex = std.fmt.bytesToHex(raw, .lower);
-            self.idents.put(self.gpa, key, .{ .iid = pa.dupe(u8, &hex) catch return be.fail(R, protocol.code.internal, "out of memory"), .project = pa.dupe(u8, project) catch return be.fail(R, protocol.code.internal, "out of memory") }) catch return be.fail(R, protocol.code.internal, "out of memory");
-        }
-        // What it runs (and who owns it) is durable before it ever runs: a
-        // resume after a daemon restart relaunches the same program.
         const ls = self.defaultSpec(pa, spec.name, spec.argv) catch return be.fail(R, protocol.code.internal, "out of memory");
-        self.persistSpec(a, spec.name, ls, if (spec.caller) |c| c.uid else linux.geteuid()) catch |e| return switch (e) {
-            error.UidRangeFull => be.fail(R, protocol.code.limit_reached, a.dupe(u8, self.launchDiag()) catch "no free instance uid; widen security.uid_range"),
-            else => be.fromError(R, a, "store", "persist launch spec", e),
-        };
+        if (!plain_peck) {
+            self.owners.put(self.gpa, key, caller_uid) catch return be.fail(R, protocol.code.internal, "out of memory");
+            self.idents.put(self.gpa, key, .{ .iid = pa.dupe(u8, &iid) catch return be.fail(R, protocol.code.internal, "out of memory"), .project = pa.dupe(u8, project) catch return be.fail(R, protocol.code.internal, "out of memory") }) catch return be.fail(R, protocol.code.internal, "out of memory");
+            // What it runs (and who owns it) is durable before it ever runs: a
+            // resume after a daemon restart relaunches the same program.
+            self.persistSpec(a, spec.name, ls, caller_uid) catch |e| return switch (e) {
+                error.UidRangeFull => be.fail(R, protocol.code.limit_reached, a.dupe(u8, self.launchDiag()) catch "no free instance uid; widen security.uid_range"),
+                else => be.fromError(R, a, "store", "persist launch spec", e),
+            };
+        }
         if (spec.argv.len > 0) {
             self.specs.put(self.gpa, key, ls) catch return be.fail(R, protocol.code.internal, "out of memory");
             if (queued) |why| {
@@ -6535,6 +6588,70 @@ test "jf2-chaos2: a completed spawn has no marker; an interrupted one is rolled 
     try std.testing.expect(std.mem.indexOf(u8, b.turnCheck(a, "ok1").?.err.?.message, msg) != null);
     try std.testing.expect(b.lifecycle(a, "ok1", .destroy) == .ok);
     try std.testing.expect(!m.broken.contains("ok1"));
+}
+
+test "speed birth: a plain peck reopens with its launch identity and no initial checkpoint; an interrupted birth is rolled back" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const settings: Settings = .{ .probe_rung = false, .use_cgroup = false };
+    var m = try testModules(a, "", settings);
+    const paths = m.paths;
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, std.fs.path.dirname(paths.data_dir).?) catch {};
+    const marker = [_]store.Store.NewFile{ .{ .name = spawn_incomplete_file, .data = "" }, .{ .name = net_mod.record_file, .data = "deny" } };
+    const meta = makeMeta("peck-a", "host", 64 << 20, 100).?;
+
+    // A persistence failure leaves nothing behind.
+    m.fail_persist = true;
+    try std.testing.expectError(error.InjectedFailure, m.birthPeck(a, meta, &marker, 4242, "0011223344556677"));
+    try std.testing.expect(if (m.st.get("peck-a")) |_| false else |_| true);
+    try std.testing.expect(!m.host_ids.contains("peck-a"));
+    m.fail_persist = false;
+
+    // One completed birth, one the daemon died in.
+    try m.birthPeck(a, meta, &marker, 4242, "0011223344556677");
+    try std.testing.expect(turn_mod.setMarkerDurable(m, "peck-a", spawn_incomplete_file, false));
+    try m.birthPeck(a, makeMeta("peck-b", "host", 64 << 20, 100).?, &marker, 4242, "8899aabbccddeeff");
+    const ids = m.host_ids.get("peck-a").?;
+    for ([_][]const u8{ "checkpoint.json", "manifest.1" }) |f| {
+        var d = try m.st.openInstance("peck-a");
+        defer d.close(std.testing.io);
+        try std.testing.expectError(error.FileNotFound, d.statFile(std.testing.io, f, .{}));
+    }
+    {
+        var d = try m.st.openInstance("peck-a");
+        defer d.close(std.testing.io);
+        // A lost empty dir is put back by the next open.
+        try d.deleteDir(std.testing.io, "work");
+    }
+    // A birth interrupted while still staged.
+    try m.st.inst.createDirPath(std.testing.io, ".new-peck-c/workspace");
+    m.deinit();
+    m = try Modules.init(std.testing.allocator, std.testing.io, paths, .rootless, null, settings);
+    defer m.deinit();
+    try std.testing.expectEqual(@as(?u32, 4242), m.owners.get("peck-a"));
+    try std.testing.expectEqualStrings("0011223344556677", m.idents.get("peck-a").?.iid);
+    try std.testing.expectEqual(ids, m.host_ids.get("peck-a").?);
+    {
+        var d = try m.st.openInstance("peck-a");
+        defer d.close(std.testing.io);
+        _ = try d.statFile(std.testing.io, "work", .{});
+        var nb: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("deny", try d.readFile(std.testing.io, net_mod.record_file, &nb));
+    }
+    try std.testing.expectError(error.FileNotFound, m.st.inst.statFile(std.testing.io, ".new-peck-c", .{}));
+    _ = m.rollbackIncompleteSpawn("peck-b");
+    try std.testing.expect(if (m.st.get("peck-b")) |_| false else |_| true);
+
+    // A later checkpoint carries the birth's launch spec forward.
+    _ = try m.st.checkpoint("peck-a", null, null);
+    try std.testing.expectEqual(@as(?u32, 4242), decodeSpec(a, try m.st.readSession(a, "peck-a")).?.owner);
+
+    // Destroyed and born again under the same name: a new identity.
+    try std.testing.expect(m.backend().lifecycle(a, "peck-a", .destroy) == .ok);
+    try m.birthPeck(a, meta, &.{}, 7, "ffffffffffffffff");
+    try std.testing.expectEqualStrings("ffffffffffffffff", m.idents.get("peck-a").?.iid);
+    try std.testing.expectEqual(@as(?u32, 7), m.owners.get("peck-a"));
 }
 
 fn markerAlive(marker: []const u8) bool {
