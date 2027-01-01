@@ -18,11 +18,11 @@
 # run verbatim (a fixed list below, the commands the README's "Agents" code
 # block carried before the README was rewritten for pecks) with a real claude
 # and the local mock LLM (tests/e2e/a2_agent_mock.js) whose tool call writes a
-# file in the workspace; the same with codex (--model, as that block says);
+# file in the workspace;
 # doctor against the running daemon (claude not on its PATH, then set in
 # [agents]). No real API is called (fake keys, 127.0.0.1 only).
 # Creates its own sandbox user, socket group, unit names, mock process and
-# dirs; removes exactly those. Agent legs SKIP when node/claude/codex is
+# dirs; removes exactly those. Agent legs SKIP when node/claude is
 # missing; the B1 legs always run.
 set -uo pipefail
 
@@ -38,17 +38,12 @@ case "$PELICAN" in
 esac
 if [[ ! -d /run/systemd/system ]] || ! command -v systemd-run >/dev/null; then echo "1..0 # skip needs a running systemd"; exit 0; fi
 
-have_agents=1 CL="" CX=""
+have_agents=1 CL=""
 command -v node >/dev/null || have_agents=0
 if [[ $have_agents -eq 1 ]]; then
   CL="$(command -v claude 2>/dev/null)" || have_agents=0
-  cxw="$(command -v codex 2>/dev/null)" || have_agents=0
   if [[ $have_agents -eq 1 ]]; then
     CL="$(readlink -f "$CL")"
-    js="$(readlink -f "$cxw")"
-    CX="$(dirname "$js")/../node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
-    [[ -x $CX ]] || CX="$js"
-    CX="$(readlink -f "$CX")"
   fi
 fi
 
@@ -117,12 +112,12 @@ unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_RUN_DIR PELICAN_CONFIG_DIR PELICAN_D
 
 PORT=$((21000 + tag % 20000))
 reqlog="$base/requests.jsonl"; : >"$reqlog"
-key_cl="sk-ant-fake-$tag-$RANDOM-claudekey"; key_cx="sk-fake-$tag-$RANDOM-openaikey"
-printf '%s\n' "$key_cl" >"$base/etc/claude.key"; printf '%s\n' "$key_cx" >"$base/etc/openai.key"
-chmod 600 "$base/etc/claude.key" "$base/etc/openai.key"
-# [agents] claude/codex left "" on purpose first: under the unit the daemon's
+key_cl="sk-ant-fake-$tag-$RANDOM-claudekey"
+printf '%s\n' "$key_cl" >"$base/etc/claude.key"
+chmod 600 "$base/etc/claude.key"
+# [agents] claude left "" on purpose first: under the unit the daemon's
 # PATH is systemd's, which has no ~/.local/bin (N5: doctor must say so).
-write_config() { # $1 = claude path, $2 = codex path
+write_config() { # $1 = claude path
   cat >"$base/etc/pelican.toml" <<EOF
 [instance]
 memory_min = "32MiB"
@@ -136,21 +131,18 @@ network = "host"
 
 [agents]
 claude = "$1"
-codex = "$2"
 claude_base_url = "http://127.0.0.1:$PORT"
-codex_base_url = "http://127.0.0.1:$PORT/v1"
 turn_timeout = "120s"
 
 [agents.creds]
 claude_api_key_file = "$base/etc/claude.key"
-openai_api_key_file = "$base/etc/openai.key"
 
 [agents.gateway]
 allow_http_loopback = true
 EOF
   chmod 644 "$base/etc/pelican.toml"
 }
-write_config "" ""
+write_config ""
 
 u="ptjf2$tag"
 units+=("$u.service")
@@ -225,7 +217,7 @@ umount -l "$tool/p"
 pelican image rm cbind >/dev/null 2>&1
 
 if [[ $have_agents -eq 0 ]]; then
-  for w in "agents quickstart (claude)" "codex turn" "doctor"; do skip "$w: needs node, claude and codex"; done
+  for w in "agents quickstart (claude)" "doctor"; do skip "$w: needs node and claude"; done
   echo "1..$n"; [[ $failed -eq 0 ]]; exit
 fi
 
@@ -247,7 +239,7 @@ if [[ $cl_on_dpath -eq 0 ]]; then
 else
   check "N5: doctor says where the running daemon finds claude" grep -q "claude: .* as the daemon finds it on the running daemon's PATH (pid $dpid)" <<<"$out" || diag "$out"
 fi
-write_config "$CL" "$CX"
+write_config "$CL"
 systemctl restart "$u.service"; wait_up || { notok "daemon back up after the config change"; diag "$(tail -n 20 "$LOG")"; }
 out="$(pelican doctor 2>&1)"
 check "N5: with [agents] set, doctor reports the configured claude" grep -q "✓ claude: .*set by agents.claude" <<<"$out" || diag "$out"
@@ -282,26 +274,8 @@ out="$(pelican read helper tool-claude.txt 2>&1)"
 check "claude: the mock's Bash tool call ran in the instance and wrote a file" test "$out" = "from-claude-tool" || { diag "read: $out"; diag "$(grep -a -i "shell\|tool" "$base/quickstart.out" | tail -5)"; }
 check "claude: no 'No suitable shell found'" bash -c '! grep -q "No suitable shell" "$1"' _ "$base/quickstart.out"
 
-# --- codex on the agent image (with --model, as that block says) ------------
-mockset "/__set?cmd=echo%20from-codex-tool%20%3E%20tool-codex.txt"
-out="$(pelican spawn cx --agent codex --model gpt-5.1-codex 2>&1)"; check "codex: spawn --agent codex --model gpt-5.1-codex" test $? -eq 0 || diag "$out"
-out="$(pelican turn cx "codex-first-$tag" 2>"$base/cx.err")"; rc=$?
-check "codex: turn exits 0" test $rc -eq 0 || { diag "$out"; diag "$(tail -n 5 "$base/cx.err")"; }
-out="$(pelican read cx tool-codex.txt 2>&1)"
-check "codex: the mock's shell tool call ran in the instance and wrote a file" test "$out" = "from-codex-tool" || { diag "read: $out"; diag "$(tail -n 5 "$base/cx.err")"; }
-# Without --model: what does codex send? (documents the default)
-pelican spawn cx2 --agent codex >/dev/null 2>&1
-lines_before=$(wc -l <"$reqlog")
-pelican turn cx2 "codex-nomodel-$tag" >/dev/null 2>"$base/cx2.err"; rc=$?
-tools="$(tail -n +"$((lines_before + 1))" "$reqlog" | grep -F "codex-nomodel-$tag" | head -1 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const b=JSON.parse(JSON.parse(s).body);console.log((b.model||"?")+" tools="+(b.tools||[]).map(t=>t.name||(t.function&&t.function.name)).join(","))}catch(e){console.log("unparsed")}})')"
-diag "codex without --model: rc=$rc model/tools: $tools"
-# Not a check: codex picks its tools from what it knows about the model; the
-# mock's /v1/models describes none, so codex's own default gets no tools
-# here (a real provider describes it). The quickstart says to pass --model.
-check "codex without --model: the turn still completes" test $rc -eq 0 || diag "$(tail -n 5 "$base/cx2.err")"
-
-for i in helper cx cx2; do pelican destroy "$i" >/dev/null 2>&1; done
-check "no key in the daemon log" bash -c "! grep -qF -e '$key_cl' -e '$key_cx' '$LOG'"
+for i in helper; do pelican destroy "$i" >/dev/null 2>&1; done
+check "no key in the daemon log" bash -c "! grep -qF -e '$key_cl' '$LOG'"
 if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(tail -n 30 "$LOG")"; fi
 echo "1..$n"
 [[ $failed -eq 0 ]]

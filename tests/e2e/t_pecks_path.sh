@@ -91,12 +91,11 @@ cfg="$PELICAN_CONFIG_DIR/pelican.toml"
 out="$("$PELICAN" config init 2>&1)" && ok "config init writes a config" || { notok "config init writes a config"; diag "$out"; }
 # Settings the operator already has: setup must keep them. The uid range is
 # this test's own, so its pecks never share ids with another daemon.
-printf 'sk-fake-openai-%s\n' "$$" >"$PELICAN_CONFIG_DIR/openai.key"; chmod 600 "$PELICAN_CONFIG_DIR/openai.key"
 set_cfg() { out="$("$PELICAN" config set "$1" "$2" 2>&1)" || { notok "config set $1"; diag "$out"; }; }
 set_cfg host.cpu 2
 set_cfg security.uid_range 1900000000:65536
-set_cfg agents.codex /usr/bin/codex
-set_cfg agents.creds.openai_api_key_file "$PELICAN_CONFIG_DIR/openai.key"
+set_cfg agents.max_tokens_per_day 50000000
+set_cfg agents.turn_timeout 900s
 # The model is the local mock: Claude never talks to anything else.
 mock_port=$((20000 + ($$ * 7919) % 20000))
 REQLOG="$work/requests.jsonl" PORT="$mock_port" node "$repo/tests/e2e/a2_agent_mock.js" >"$work/mock.log" 2>&1 </dev/null &
