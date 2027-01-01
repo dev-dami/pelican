@@ -479,6 +479,20 @@ done
 open_peck "$id" A 5173 9123
 open_peck sib B 5173
 browse public
+
+# A daemon killed outright leaves the socket's name behind, and peck sib
+# running: nothing of it may still hold the socket, or the next one cannot.
+kill -KILL "$daemon_pid"; wait "$daemon_pid" 2>/dev/null; daemon_pid=""
+check "a killed daemon leaves the socket behind" test -S "$sock"
+check "the daemon starts again over it" start_daemon "$DOMAIN" || diag "$(tail -20 "$logf")"
+check "and listens there again" timeout 30 python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(20)
+s.connect(sys.argv[1])
+s.sendall(b"GET / HTTP/1.1\r\nHost: nobody.preview." + sys.argv[2].encode() + b"\r\n\r\n")
+sys.exit(0 if s.recv(100).startswith(b"HTTP/1.1 404 ") else 1)
+' "$sock" "$DOMAIN" || diag "$(grep 'preview:' "$logf" | tail -5)"
 "$PELICAN" peck rm sib >/dev/null 2>&1
 "$PELICAN" peck rm "$id" >/dev/null 2>&1
 
