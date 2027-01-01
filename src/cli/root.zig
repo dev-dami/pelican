@@ -272,7 +272,8 @@ test "help with no args lists every command grouped" {
     defer t.deinit();
     try std.testing.expectEqual(@as(u8, 0), try cmdHelp(&t.ctx, &.{}));
     const o = t.out.buffered();
-    for (help.commands) |c| try std.testing.expect(contains(o, c.name));
+    for (help.commands) |c| if (!c.hidden) try std.testing.expect(contains(o, c.name));
+    try std.testing.expect(!contains(o, "  peck "));
     try std.testing.expect(contains(o, "Instances:"));
     try std.testing.expect(contains(o, "pelican <command> --help"));
 }

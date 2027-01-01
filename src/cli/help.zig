@@ -14,6 +14,8 @@ pub const Command = struct {
     usage: []const u8,
     /// Longer text: arguments, flags, examples. Ends with '\n' or is empty.
     body: []const u8 = "",
+    /// Plumbing: `help <cmd>` answers, the overview does not list it.
+    hidden: bool = false,
 };
 
 pub const commands = [_]Command{
@@ -474,6 +476,17 @@ pub const commands = [_]Command{
     \\  --data-dir DIR, --config-dir DIR   as for `pelican daemon`
     \\
     },
+    // Pecks (docs/PECKS.md).
+    .{ .name = "run", .group = .instances, .summary = "run Claude Code on this repo, in its own peck", .usage = "run [\"prompt\"]" },
+    .{ .name = "diff", .group = .instances, .summary = "show what Claude changed in this repo's peck", .usage = "diff" },
+    .{ .name = "apply", .group = .instances, .summary = "bring the peck's work back as branch pelican/<peck>", .usage = "apply" },
+    .{ .name = "allow", .group = .instances, .summary = "let this repo's peck reach one domain", .usage = "allow <domain>" },
+    .{ .name = "rm", .group = .instances, .summary = "remove this repo's peck", .usage = "rm" },
+    .{ .name = "login", .group = .host, .summary = "use a pelican server over ssh", .usage = "login <destination>" },
+    .{ .name = "logout", .group = .host, .summary = "forget the saved server", .usage = "logout" },
+    .{ .name = "client", .group = .host, .summary = "print the laptop script", .usage = "client" },
+    .{ .name = "setup", .group = .host, .summary = "check this server and install the Claude key", .usage = "setup [--key-file PATH]" },
+    .{ .name = "peck", .group = .host, .summary = "server verbs the laptop script calls", .usage = "peck open|put|get|list|rm|live|allow <id>", .hidden = true },
     // Info.
     .{ .name = "version", .group = .info, .summary = "print the version", .usage = "version [--verbose]", .body =
     \\  -v, --verbose   also print commit, target and build mode
@@ -526,7 +539,7 @@ pub fn writeOverview(w: *std.Io.Writer, version: []const u8) !void {
     for (group_titles) |g| {
         try w.print("\n{s}:\n", .{g[1]});
         for (commands) |c| {
-            if (c.group != g[0]) continue;
+            if (c.group != g[0] or c.hidden) continue;
             try w.print("  {s}", .{c.name});
             try w.splatByteAll(' ', 16 -| c.name.len);
             try w.print("{s}\n", .{c.summary});
