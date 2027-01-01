@@ -646,7 +646,8 @@ const max_grants_bytes = max_grants * (egress.policy.max_host + 1);
 /// (wildcard, IP literal, URL, port, single label, localhost, bad labels).
 pub fn peckDomain(a: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]const u8 {
     const h = if (std.mem.endsWith(u8, raw, ".")) raw[0 .. raw.len - 1] else raw;
-    if (std.mem.endsWith(u8, h, ".") or !egress.policy.validHostName(h)) return null;
+    // A `_` is no DNS host name, though the proxy's matcher takes it.
+    if (std.mem.endsWith(u8, h, ".") or std.mem.indexOfScalar(u8, h, '_') != null or !egress.policy.validHostName(h)) return null;
     const dot = std.mem.lastIndexOfScalar(u8, h, '.') orelse return null;
     // A top-level domain starts with a letter: no IPv4 spelling does.
     const tld = h[dot + 1 ..];
@@ -725,9 +726,18 @@ fn writeGrants(m: *Modules, a: std.mem.Allocator, name: []const u8, list: []cons
     try @import("turn.zig").writeFileAtomic(m, tmp, fin, out.items);
 }
 
-fn isClaudePeck(m: *Modules, a: std.mem.Allocator, name: []const u8) bool {
-    const s = @import("session.zig").read(m, a, name, @import("session.zig").default_name) orelse return false;
-    return std.mem.eql(u8, s.kind, "claude");
+/// Marks a peck, in the daemon-owned `instances/<n>/`. Written once, at spawn.
+pub const peck_file = "peck";
+
+/// Whether an instance spawned like this is a peck (what `peck open` asks for).
+pub fn spawnsPeck(name: []const u8, image: []const u8, agent: ?[]const u8) bool {
+    return std.mem.startsWith(u8, name, "peck-") and std.mem.eql(u8, image, "host") and std.mem.eql(u8, agent orelse "", "claude");
+}
+
+/// The one answer to "is this a peck": fixed at spawn, so nothing done to its
+/// sessions later changes it.
+pub fn isPeck(m: *Modules, name: []const u8) bool {
+    return @import("turn.zig").hasMarker(m, name, peck_file);
 }
 
 /// Never `allow` without `public_only`: an empty list would be "any host".
@@ -763,7 +773,7 @@ fn restorePeck(m: *Modules, name: []const u8) void {
         m.say("net: {s}: its allowed domains were not restored ({s}); it reaches none", .{ name, @errorName(e) });
         return;
     };
-    if (list.len == 0 or !isClaudePeck(m, a, name)) return;
+    if (list.len == 0 or !isPeck(m, name)) return;
     holder.egress = startGrantProxy(m, name, holder.child.pid, holder.net_id, list, ports) catch |e| {
         m.say("net: {s}: proxy for its allowed domains not started ({s}); it reaches none", .{ name, @errorName(e) });
         return;
@@ -780,7 +790,7 @@ fn restoreAdopted(m: *Modules, name: []const u8, netns_fd: i32) void {
     var ar = std.heap.ArenaAllocator.init(m.gpa);
     defer ar.deinit();
     const a = ar.allocator();
-    if (!isClaudePeck(m, a, name)) return;
+    if (!isPeck(m, name)) return;
     const list: []const []const u8 = readGrants(m.data_fd, a, name) catch |e| blk: {
         m.say("net: {s}: its allowed domains were not restored ({s}); it reaches none", .{ name, @errorName(e) });
         break :blk &.{};
@@ -805,10 +815,8 @@ fn restoreAdopted(m: *Modules, name: []const u8, netns_fd: i32) void {
 /// Why nothing may run in the peck `name` now; null = it may, or `name` is no
 /// peck. A peck has no network of its own beyond `peck allow`: what a launch
 /// would get now and what a running one already has must both say so.
-pub fn peckRefusal(m: *Modules, a: std.mem.Allocator, name: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, name, "peck-")) return null;
-    const meta = m.st.get(name) catch return null;
-    if (!std.mem.eql(u8, meta.imageSlice(), "host") or !isClaudePeck(m, a, name)) return null;
+pub fn peckRefusal(m: *Modules, name: []const u8) ?[]const u8 {
+    if (!isPeck(m, name)) return null;
     if (policyOf(m, name).mode != .deny) return peck_open_network;
     if (m.rung == .limits_only or m.net_fallback.contains(name)) return peck_host_network;
     // A peck launched under another config keeps that network until it stops.
@@ -835,7 +843,8 @@ pub fn allowPeck(m: *Modules, a: std.mem.Allocator, name: []const u8, domain: []
     const oom = be.fail(R, protocol.code.internal, "out of memory");
     const d = (peckDomain(a, domain) catch return oom) orelse return be.fail(R, protocol.code.bad_params, "expected one DNS domain");
     _ = m.st.get(name) catch return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "no instance '{s}'", .{name}) catch "no such instance");
-    if (!isClaudePeck(m, a, name)) return be.fail(R, protocol.code.invalid_state, std.fmt.allocPrint(a, "'{s}' is not a Claude peck", .{name}) catch "not a Claude peck");
+    if (!isPeck(m, name)) return be.fail(R, protocol.code.invalid_state, std.fmt.allocPrint(a, "'{s}' is not a Claude peck", .{name}) catch "not a Claude peck");
+    if (peckRefusal(m, name)) |why| return be.fail(R, protocol.code.invalid_state, why);
     const owner = m.owners.get(name) orelse linux.geteuid();
     const n = netName(m, name);
     const ports = grantPorts(&m.cfg, n, owner) orelse {
@@ -1398,4 +1407,59 @@ test "pecks live: only the default deny network takes grants" {
     cfg.security.egress_allow = &.{"github.com"};
     try std.testing.expect(alreadyReaches(&cfg, "", 1000, "github.com"));
     try std.testing.expect(!alreadyReaches(&cfg, "", 1000, "example.com"));
+}
+
+test "pecks: one answer to 'is a peck', and one network check on every way in" {
+    const modules = @import("modules.zig");
+    const turn = @import("turn.zig");
+    const session = @import("session.zig");
+    const proc = @import("proc.zig");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try modules.testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer modules.dropTestModules(m);
+
+    // Only what `peck open` spawns is born a peck.
+    try testing.expect(spawnsPeck("peck-x", "host", "claude"));
+    try testing.expect(!spawnsPeck("web", "host", "claude"));
+    try testing.expect(!spawnsPeck("peck-x", "agent", "claude"));
+    try testing.expect(!spawnsPeck("peck-x", "host", null));
+
+    for ([_][]const u8{ "peck-x", "plain" }) |n| {
+        try testing.expect(m.backend().spawn(a, .{ .name = n }) == .ok);
+        try session.write(m, a, n, "default", .{ .kind = "claude" });
+    }
+    try testing.expect(turn.writeMarker(m, "peck-x", peck_file, "", true));
+    m.cfg.security.network = .deny;
+    m.rung = .full;
+    // A plain Claude instance on the locked network takes no peck grants.
+    try testing.expectEqualStrings("'plain' is not a Claude peck", allowPeck(m, a, "plain", "example.com").fail.message);
+    // Closing its sessions does not make a peck stop being one.
+    try testing.expect(try session.remove(m, "peck-x", "default"));
+    try testing.expect(isPeck(m, "peck-x"));
+    try m.peckGate("peck-x");
+
+    m.cfg.security.network = .host;
+    try m.peckGate("plain");
+    try testing.expectError(error.PeckRefused, m.peckGate("peck-x"));
+    try testing.expectError(error.PeckRefused, m.ensureHolder(a, "peck-x"));
+    try testing.expectError(error.PeckRefused, m.launchWith(a, "peck-x", "host", null, .{ .argv = &.{"/bin/true"}, .env = &.{}, .cwd = "/" }, .devnull, .{}));
+    try testing.expectEqualStrings(peck_open_network, allowPeck(m, a, "peck-x", "example.com").fail.message);
+    // A turn, as the queue dispatches it.
+    const b = m.backend();
+    const who: be.Caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() };
+    try testing.expectEqualStrings(peck_open_network, b.turn(a, who, .{ .name = "peck-x", .prompt = "hi" }).fail.message);
+    // `peck live`, which may only reconnect and so start nothing.
+    const live = b.vt.proc_start.?(b.ptr, a, who, "peck-x", .{ .name = "claude", .argv = &.{}, .pty = .{ .rows = 24, .cols = 80 }, .agent = true });
+    try testing.expectEqualStrings(peck_open_network, live.fail.message);
+    // An automatic restart: refused once, then it stays stopped.
+    const inst = proc.instFor(m, "peck-x").?;
+    const e = try m.gpa.create(proc.Entry);
+    e.* = .{ .name = undefined, .kind = .service, .argv = &.{}, .env = &.{}, .cwd = "/workspace", .restart = .always, .arena = .init(m.gpa), .exited = true, .restart_at = 1 };
+    e.name = try e.arena.allocator().dupe(u8, "web");
+    try inst.list.append(m.gpa, e);
+    _ = proc.pump(m, a);
+    try testing.expectEqual(@as(i64, 0), e.restart_at);
+    try testing.expect(e.exited);
 }

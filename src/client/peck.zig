@@ -53,12 +53,11 @@ pub fn publicId(name: []const u8) ?[]const u8 {
     return if (validId(id)) id else null;
 }
 
-/// The one shape a peck has. The name alone proves nothing: an unrelated
-/// instance may be called `peck-web`, and no verb may touch it.
+/// The daemon says which rows are pecks (net.isPeck). The name alone proves
+/// nothing: an unrelated instance may be called `peck-web`, and no verb may
+/// touch it.
 fn isPeck(row: std.json.Value) bool {
-    return publicId(protocol.getStr(row, "name") orelse "") != null and
-        std.mem.eql(u8, protocol.getStr(row, "image") orelse "", host_image) and
-        std.mem.eql(u8, protocol.getStr(row, "agent") orelse "", agent_kind);
+    return publicId(protocol.getStr(row, "name") orelse "") != null and protocol.getBool(row, "peck") orelse false;
 }
 
 /// Rows of pecks only, from a `list` result. Plumbing JSON never shows
@@ -870,7 +869,7 @@ test "peck: list --json shows pecks only, and [] when there are none" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"image\":\"host\",\"agent\":\"claude\",\"state\":\"active\"},{\"name\":\"build\",\"image\":\"host\",\"agent\":\"claude\",\"state\":\"idle\"},{\"name\":\"peck-legacy\",\"image\":\"host\",\"state\":\"idle\"},{\"name\":\"peck-other\",\"image\":\"agent\",\"agent\":\"claude\",\"state\":\"idle\"},{\"name\":\"peck-api\",\"image\":\"host\",\"agent\":\"claude\",\"state\":\"evicted\"}]", .{});
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"peck\":true,\"image\":\"host\",\"agent\":\"claude\",\"state\":\"active\"},{\"name\":\"build\",\"image\":\"host\",\"agent\":\"claude\",\"state\":\"idle\"},{\"name\":\"peck-legacy\",\"image\":\"host\",\"state\":\"idle\"},{\"name\":\"peck-other\",\"image\":\"agent\",\"agent\":\"claude\",\"state\":\"idle\"},{\"name\":\"peck-api\",\"peck\":true,\"image\":\"host\",\"agent\":\"claude\",\"state\":\"evicted\"}]", .{});
     const rows = try peckRows(a, v.array.items);
     try testing.expectEqual(@as(usize, 2), rows.len);
     var buf: [512]u8 = undefined;
@@ -886,7 +885,7 @@ test "peck: the human table keeps its columns and shows public ids" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"image\":\"host\",\"state\":\"active\",\"agent\":\"claude\",\"memory_current\":1048576,\"memory_max\":268435456,\"last_active_ms\":1000}]", .{});
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"peck\":true,\"image\":\"host\",\"state\":\"active\",\"agent\":\"claude\",\"memory_current\":1048576,\"memory_max\":268435456,\"last_active_ms\":1000}]", .{});
     var buf: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeListTable(a, &w, v.array.items, 6000);
@@ -902,7 +901,7 @@ test "peck: the human table shows every instance, and only pecks by public id" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"image\":\"host\",\"agent\":\"claude\",\"state\":\"active\"},{\"name\":\"w1\",\"image\":\"minimal\",\"state\":\"idle\"},{\"name\":\"peck-legacy\",\"image\":\"host\",\"state\":\"evicted\"}]", .{});
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"peck-web\",\"peck\":true,\"image\":\"host\",\"agent\":\"claude\",\"state\":\"active\"},{\"name\":\"w1\",\"image\":\"minimal\",\"state\":\"idle\"},{\"name\":\"peck-legacy\",\"image\":\"host\",\"state\":\"evicted\"}]", .{});
     var buf: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeList(a, &w, v.array.items, false, 0);

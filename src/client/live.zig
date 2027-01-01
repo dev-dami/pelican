@@ -168,15 +168,10 @@ pub fn cmdAllow(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         try ctx.err.print("usage: {s}\n", .{allow_usage});
         return 64;
     }
-    // Looked up by wire name so this builds with or without the method.
-    const method = protocol.Method.fromWire("peck.allow") orelse {
-        try ctx.err.print("pelican peck allow: this build of pelican cannot allow domains yet\n", .{});
-        return 1;
-    };
     const params = try allowParams(a, try instanceName(a, args[0]), args[1]);
     var c = (try term.connect(ctx, a)) orelse return 1;
     defer c.close();
-    const r = c.call(a, method, params) catch |e| {
+    const r = c.call(a, .peck_allow, params) catch |e| {
         try ctx.err.print("pelican peck allow: {s}\n", .{@errorName(e)});
         return 1;
     };

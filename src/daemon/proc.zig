@@ -571,7 +571,7 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
         slave = pp.slave;
     } else try openLog(m, inst, e);
     const io: [3]isolation.Stdio = if (slave >= 0) .{ .{ .fd = slave }, .{ .fd = slave }, .{ .fd = slave } } else .{ .pipe, .{ .fd = e.log_wfd }, .{ .fd = e.log_wfd } };
-    const child = iso_backend.join(a, holder, .{
+    const child = m.joinHolder(a, inst, holder, .{
         .argv = e.argv,
         .env = env,
         .cwd = e.cwd,
@@ -948,8 +948,10 @@ pub fn pump(m: *Modules, a: std.mem.Allocator) i64 {
                     e.closeFds();
                     e.restarts += 1;
                     launch(m, a, name, e) catch |err| {
-                        m.say("proc: {s}/{s}: restart failed: {s}", .{ name, e.name, @errorName(err) });
-                        e.restart_at = loop_mod.nowMs() + restart_delay_ms * 5;
+                        const refused = err == error.PeckRefused;
+                        m.say("proc: {s}/{s}: restart failed: {s}", .{ name, e.name, if (refused) m.launchDiag() else @errorName(err) });
+                        // A refused peck stays stopped.
+                        e.restart_at = if (refused) 0 else loop_mod.nowMs() + restart_delay_ms * 5;
                     };
                 } else want = @min(want, e.restart_at - loop_mod.nowMs());
             }

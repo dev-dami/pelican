@@ -29,6 +29,7 @@ const be = @import("backend.zig");
 const fsx = @import("fsx.zig");
 const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
+const net_mod = @import("net.zig");
 const park_mod = @import("park.zig");
 const proc_mod = @import("proc.zig");
 const session_mod = @import("session.zig");
@@ -194,22 +195,6 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, instance: []const u8) ?[]const u8
     return park_mod.ensureLaunchable(m, a, instance, "peck live");
 }
 
-/// `peck.allow`'s argument: one DNS name (no wildcard, port, scheme or IP).
-pub fn validDomain(d: []const u8) bool {
-    if (d.len == 0 or d.len > 253) return false;
-    var it = std.mem.splitScalar(u8, d, '.');
-    var labels: usize = 0;
-    var last: []const u8 = "";
-    while (it.next()) |l| {
-        if (l.len == 0 or l.len > 63 or l[0] == '-' or l[l.len - 1] == '-') return false;
-        for (l) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-')) return false;
-        labels += 1;
-        last = l;
-    }
-    // A numeric last label would be an address.
-    return labels >= 2 and std.ascii.isAlphabetic(last[0]);
-}
-
 // ---- start ---------------------------------------------------------------------
 
 /// Why an `agent: true` start is malformed, or null. `argv` holds extra CLI
@@ -234,6 +219,7 @@ fn refuse(a: std.mem.Allocator, c: []const u8, comptime fmt: []const u8, args: a
 /// `proc.start` with `agent: true`.
 pub fn start(m: *Modules, a: std.mem.Allocator, instance: []const u8, spec: proc_mod.ProcSpec) be.Outcome(R) {
     if (shapeRefusal(spec)) |why| return be.fail(R, protocol.code.bad_params, why);
+    if (net_mod.peckRefusal(m, instance)) |why| return be.fail(R, protocol.code.invalid_state, why);
     if (proc_mod.find(m, instance, proc_name)) |e| {
         proc_mod.pumpEntry(m, e);
         if (!e.exited or e.restart_at != 0) {
@@ -730,12 +716,6 @@ test "pecks interactive: empty argv is allowed only for an agent start; malforme
     try p.int(a, "domain", 1);
     try testing.expect(try protocol.checkParams(a, .peck_allow, p.value()) != null);
     try testing.expectEqual(protocol.Method.peck_allow, protocol.Method.fromWire("peck.allow").?);
-}
-
-test "pecks interactive: one DNS domain for peck.allow" {
-    for ([_][]const u8{ "example.com", "a.b.example.co.uk", "xn--bcher-kva.example", "Registry.NPMJS.org" }) |d| try testing.expect(validDomain(d));
-    for ([_][]const u8{ "", "localhost", "example.com.", ".example.com", "*.example.com", "example.com:443", "https://example.com", "a b.com", "-a.com", "a-.com", "1.2.3.4", "0x7f.1", "::1", "a..com", "a_b.com", ("a" ** 64) ++ ".com" }) |d|
-        try testing.expect(!validDomain(d));
 }
 
 test "pecks interactive: ordinary processes are unchanged, also one named claude" {
