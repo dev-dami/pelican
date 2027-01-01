@@ -1756,6 +1756,8 @@ pub const Modules = struct {
         _ = self.idents.remove(name);
         _ = self.host_ids.remove(name); // frees its pool slot
         _ = self.net_fallback.remove(name);
+        // A later spawn of this name must read its own network record.
+        net_mod.forget(self, name);
         _ = self.cg_info.remove(name);
         _ = self.limit_fails.remove(name);
         _ = self.dropAdopted(name);
@@ -2509,6 +2511,8 @@ pub const Modules = struct {
     /// Launch the instance's program inside its cgroup with the given limits.
     fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8, ad: ?governor.Admit) !void {
         self.launch_diag_len = 0;
+        // Before the first network decision below, not only in `launchWith`.
+        try self.peckGate(name);
         // Queued launches too: a stopped instance never starts.
         if (self.storageRefusal(a, name, "launch")) |msg| {
             self.setLaunchDiag("{s}", .{msg});
@@ -2876,8 +2880,8 @@ pub const Modules = struct {
 
     // ---- environment (dx-env) ----
 
-    /// The one network check of a peck. Everything that starts a process goes
-    /// through here: a new namespace (`launchWith`), the holder
+    /// The one network check before a launch (`peckRefusal`). Everything that
+    /// starts a process goes through here: a new namespace (`launchWith`), the holder
     /// (`ensureHolder`, before any listener goes into it) and a join of it
     /// (`joinHolder`). So no request, queued turn, restart or resume can skip it.
     pub fn peckGate(self: *Modules, name: []const u8) error{PeckRefused}!void {
@@ -3211,14 +3215,14 @@ pub const Modules = struct {
         };
     }
 
-    fn procAttachedVt(p: *anyopaque, instance_name: []const u8, proc_name: []const u8, serial: u64, up: bool) void {
+    fn procAttachedVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, serial: u64, up: bool) ?[]const u8 {
         const self = me(p);
-        if (up and std.mem.eql(u8, proc_name, interactive.proc_name)) {
-            var ar = std.heap.ArenaAllocator.init(self.gpa);
-            defer ar.deinit();
-            if (interactive.wake(self, ar.allocator(), instance_name)) |why| self.say("peck live {s}: {s}", .{ instance_name, why });
-        }
+        if (up and std.mem.eql(u8, proc_name, interactive.proc_name)) if (interactive.wake(self, a, instance_name)) |why| {
+            self.say("peck live {s}: {s}", .{ instance_name, why });
+            return why;
+        };
         proc_mod.attachDelta(self, instance_name, proc_name, serial, up);
+        return null;
     }
 
     fn procAgentLiveVt(p: *anyopaque, instance_name: []const u8) bool {
@@ -3983,7 +3987,6 @@ pub const Modules = struct {
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: the instance cgroup could not be emptied and removed; processes may remain. The instance is kept; retry destroy", .{name}) catch "destroy: cgroup not removed; retry");
                 self.st.destroy(name, .{ .processes_stopped = true }) catch |e| return be.fromError(S, a, "store", "destroy", e);
                 self.forget(name);
-                net_mod.forget(self, name);
                 return .{ .ok = "destroyed" };
             },
         }

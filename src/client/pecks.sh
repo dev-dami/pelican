@@ -14,8 +14,14 @@ base_file=
 pending_file=
 trees_file=
 applied_file=
+lock_path=
+lock_file=
+claim_file=
+breaking=
 checked=
 format=
+control=
+probed=
 
 # Repository redirects from the environment would point us at another repo.
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
@@ -44,7 +50,7 @@ cleanup() {
 	[ -z "$tmp" ] || rm -rf -- "$tmp"
 	tmp=
 }
-trap cleanup EXIT
+trap 'unlock; cleanup' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -151,6 +157,29 @@ control_dir() {
 	printf '%s' "$dir"
 }
 
+# OpenSSH prints what it has to ask, such as "Confirm user presence for key
+# ...", only when its stderr is a terminal, and `remote` pipes ssh's stderr
+# through `relay`. So on a terminal, with a control directory and no shared
+# connection yet, one plain connect is made first with ssh's stderr left where
+# it is; the call after it reuses that connection. Without a control directory
+# nothing is shared, so a second connection would ask for a touch of its own:
+# ssh's request stays unseen, and we say it for ssh.
+# It is tried once per run: ssh's own error is on screen already when it fails,
+# and that status is the call's, so it is not tried again. `put` holds the
+# bundle on stdin, so the connect reads /dev/null; a prompt reads /dev/tty.
+preconnect() {
+	[ -z "$probed" ] || return 0
+	probed=yes
+	[ -t 2 ] || return 0
+	if [ -z "$control" ]; then
+		say 'if your ssh key needs a touch, touch it whenever this waits (ssh cannot ask: its folder in /tmp is not usable).'
+		return 0
+	fi
+	ssh -O check -o "ControlPath=$control" -- "$dest" </dev/null >/dev/null 2>&1 && return 0
+	# Nothing of it may reach the caller's stdout, which carries answers.
+	ssh -T "$@" -- "$dest" true </dev/null >/dev/null
+}
+
 # remote <verb> [args]: run `pelican peck ...` on the server, or here.
 remote() {
 	if [ -z "$dest" ]; then
@@ -159,29 +188,75 @@ remote() {
 		"$bin" peck "$@"
 		return
 	fi
+	call=$1
 	tty=-T
-	[ "$1" != live ] || tty=-t
+	[ "$call" != live ] || tty=-t
 	line=pelican
 	for arg in peck "$@"; do
 		line="$line $(quote_arg "$arg")"
 	done
+	control=
 	if sockets=$(control_dir); then
-		set -- -o ControlMaster=auto -o "ControlPath=$sockets/%C" -o ControlPersist=60
+		control=$sockets/%C
+		set -- -o ControlMaster=auto -o "ControlPath=$control" -o ControlPersist=60
 	else
 		set -- -o ControlMaster=no -o ControlPath=none
 	fi
-	if [ "$tty" != -t ]; then
-		ssh "$tty" "$@" -- "$dest" "$line"
-		return
-	fi
-	# A terminal session ends with "... to <host> closed." on stderr even when
-	# all is well. Everything else ssh says there is passed on.
+	preconnect "$@" || return $?
+	# ssh's stderr is passed on as it comes, because it may be asking for a
+	# touch. The reader stops at the end mark and not at end of file, which a
+	# child ssh leaves behind could hold off for as long as it lives.
 	make_tmp
-	ssh "$tty" "$@" -- "$dest" "$line" 2>"$tmp/ssh.err"
-	status=$?
-	LC_ALL=C grep -v -e '^Shared connection to .* closed\.' -e '^Connection to .* closed\.' "$tmp/ssh.err" >&2
+	end=${tmp##*/}.end-of-ssh
+	: >"$tmp/ssh.status" || die 'cannot write a temporary file'
+	{
+		{
+			ssh "$tty" "$@" -- "$dest" "$line" 2>&1 1>&3 3>&- 4>&-
+			echo $? >"$tmp/ssh.status"
+			printf '\n%s\n' "$end"
+		} | relay "$end" "$tty" "$call"
+	} 3>&1
+	IFS= read -r status <"$tmp/ssh.status" || status=255
 	return "$status"
 }
+
+# relay <end mark> <-t or -T> <verb>: stdin to stderr line by line, up to the
+# end mark. It can hold text the server took from the peck, so it is made
+# harmless before it reaches a terminal.
+relay() (
+	LC_ALL=C
+	export LC_ALL
+	# The screen's terminal is raw while ssh runs: a bare newline would not
+	# return to the left edge.
+	eol=
+	[ "$2" != -t ] || [ ! -t 2 ] || eol=$(printf '\r')
+	# One empty line is held back: the end mark brings one of its own.
+	blank=
+	while IFS= read -r said; do
+		[ "$said" != "$1" ] || break
+		[ -z "$blank" ] || printf '%s\n' "$eol" >&2
+		blank=
+		[ -n "$said" ] || {
+			blank=1
+			continue
+		}
+		# A terminal session ends with "... to <host> closed." even when all is
+		# well.
+		if [ "$2" = -t ]; then
+			case $said in
+			'Shared connection to '*' closed.'* | 'Connection to '*' closed.'*) continue ;;
+			esac
+		fi
+		said=$(printf '%s\n' "$said" | plain)$eol
+		case $3:$said in
+		# The server's verdict on a copy goes where cmd_run collects it; what
+		# else is said goes to the user now, on the descriptor cmd_run kept.
+		'put:pelican: '*) printf '%s\n' "$said" >&2 ;;
+		put:*) printf '%s\n' "$said" >&4 ;;
+		*) printf '%s\n' "$said" >&2 ;;
+		esac
+	done
+)
 
 # Exits with the contract's status (64 usage, 1 failure) after a failed remote.
 remote_failed() {
@@ -253,6 +328,57 @@ repo_id() {
 	# Every tree the peck is known to have held, and what `apply` last made.
 	trees_file=$state_dir/$key-$id.trees
 	applied_file=$state_dir/$key-$id.applied
+	lock_path=$state_dir/$key-$id.lock
+}
+
+# Runs overlap, so each step that reads a peck's records here and then writes or
+# deletes them holds the peck's lock. It is never held across ssh, a fetch or
+# Claude's screen. The lock is a file with its owner's pid, linked into place:
+# a link fails if the name is taken, and is never seen without the pid.
+lock() {
+	mkdir -p -- "$state_dir" && claim_file=$(mktemp "$state_dir/.new.XXXXXX") &&
+		printf '%s\n' "$$" >"$claim_file" || die "cannot write in $state_dir"
+	# Named before it is taken, so that a signal between the two leaves nothing.
+	lock_file=$lock_path
+	tries=0
+	until [ ! -d "$lock_file" ] && ln -- "$claim_file" "$lock_file" 2>/dev/null; do
+		# Only one waiter at a time may remove a dead owner's lock, and it looks
+		# again once it is that one: another may have taken the lock since.
+		if owner_gone && mkdir -- "$lock_file.break" 2>/dev/null; then
+			breaking=$lock_file.break
+			! owner_gone || rm -f -- "$lock_file"
+			rmdir -- "$breaking"
+			breaking=
+		fi
+		tries=$((tries + 1))
+		[ "$tries" -lt 300 ] ||
+			die "another pelican command is still using this peck's records. If none is running, remove $lock_file and $lock_file.break"
+		sleep 0.1 2>/dev/null || sleep 1
+	done
+	rm -f -- "$claim_file"
+	claim_file=
+}
+
+# Succeeds when the lock names a process that has ended.
+owner_gone() {
+	{ IFS= read -r owner <"$lock_file"; } 2>/dev/null || return 1
+	! kill -0 "$owner" 2>/dev/null || return 1
+	# It may have let go just before it ended: the lock must still name it.
+	{ IFS= read -r again <"$lock_file"; } 2>/dev/null && [ "$again" = "$owner" ]
+}
+
+# Removes the lock only if it is ours.
+unlock() {
+	[ -z "$breaking" ] || rmdir -- "$breaking" 2>/dev/null
+	breaking=
+	if [ -n "$lock_file" ]; then
+		owner=
+		{ IFS= read -r owner <"$lock_file"; } 2>/dev/null
+		[ "$owner" != "$$" ] || rm -f -- "$lock_file"
+		lock_file=
+	fi
+	[ -z "$claim_file" ] || rm -f -- "$claim_file"
+	claim_file=
 }
 
 # Writes one line to a file atomically.
@@ -261,6 +387,18 @@ save_line() {
 	[ ! -d "$1" ] || return 1
 	new_file=$(mktemp "${1%/*}/.new.XXXXXX") || return 1
 	if printf '%s\n' "$2" >"$new_file" && chmod 600 "$new_file" && mv -f -- "$new_file" "$1"; then
+		return 0
+	fi
+	rm -f -- "$new_file"
+	return 1
+}
+
+# Writes the content of file $2 as file $1, atomically.
+save_text() {
+	mkdir -p -- "${1%/*}" || return 1
+	[ ! -d "$1" ] || return 1
+	new_file=$(mktemp "${1%/*}/.new.XXXXXX") || return 1
+	if cat -- "$2" >"$new_file" && chmod 600 "$new_file" && mv -f -- "$new_file" "$1"; then
 		return 0
 	fi
 	rm -f -- "$new_file"
@@ -351,7 +489,9 @@ snapshot() {
 	(
 		GIT_OBJECT_DIRECTORY=$bare/objects
 		export GIT_OBJECT_DIRECTORY
-		set -- "$tree" -m 'pelican: snapshot of the working tree'
+		# Each copy gets an ID of its own, also of the same files in the same
+		# second: the records tell one copy from another by it.
+		set -- "$tree" -m 'pelican: snapshot of the working tree' -m "copy ${tmp##*.}"
 		[ -z "$parent" ] || set -- "$@" -p "$parent"
 		# The peck takes its commit identity from this commit.
 		GIT_AUTHOR_NAME=$who GIT_AUTHOR_EMAIL=$mail GIT_COMMITTER_NAME=$who GIT_COMMITTER_EMAIL=$mail
@@ -371,14 +511,135 @@ snapshot() {
 # One line when the files here are neither what the peck was given nor a result
 # since brought back from it. Says nothing if that cannot be worked out.
 note_older_copy() {
-	[ -s "$trees_file" ] || return 0
+	[ -s "$pending_file" ] || [ -s "$trees_file" ] || return 0
 	(work_tree) >/dev/null 2>&1 || return 0
 	IFS= read -r tree <"$tmp/tree" || return 0
-	! grep -qxF "$tree" "$trees_file" || return 0
+	# Unless the recorded copy is the peck's, an unsettled one may be. Looked at
+	# first: a copy settled meanwhile is in the trees before it leaves this file.
+	{ [ -n "$peck_base" ] && is_base "$peck_base"; } ||
+		! grep -q " $tree\$" "$pending_file" 2>/dev/null || return 0
+	! grep -qxF "$tree" "$trees_file" 2>/dev/null || return 0
 	say 'this peck still has the older copy of your files. For a fresh one: `pelican apply`, merge what you want, `pelican rm`, `pelican run`.'
 }
 
-# Sets is_new from the one-line answer of `peck open`, or fails.
+# Adds tree $1 to those the peck is known to have held. The lock is held.
+note_tree() {
+	grep -qxF "$1" "$trees_file" 2>/dev/null || printf '%s\n' "$1" >>"$trees_file" ||
+		die "cannot write $trees_file"
+}
+
+# The peck has the copy sent as commit $1 with tree $2. $tmp/pending.left holds
+# every other noted copy. They stay, and so does the base this one replaces:
+# answers come in any order, and after an `rm` whose answer was lost one of them
+# may be what a new peck of this name holds. The lock is held.
+note_copy() {
+	sent=
+	[ ! -e "$base_file" ] || IFS= read -r sent <"$base_file" || sent=
+	if [ "$sent" != "$1" ]; then
+		if [ -n "$sent" ]; then
+			old_tree=
+			[ ! -e "$trees_file" ] || IFS= read -r old_tree <"$trees_file" || old_tree=
+			printf '%s %s\n' "$sent" "$old_tree" >>"$tmp/pending.left" || die 'cannot write a temporary file'
+			# Both are noted before the base changes: a run that ends here loses neither.
+			{ cat -- "$tmp/pending.left" && printf '%s %s\n' "$1" "$2"; } >"$tmp/pending.both" ||
+				die 'cannot write a temporary file'
+			save_text "$pending_file" "$tmp/pending.both" || die "cannot write $pending_file"
+		fi
+		save_line "$base_file" "$1" || die "cannot write $base_file"
+		# An older script noted no tree beside the commit.
+		[ -z "$2" ] || save_line "$trees_file" "$2" || die "cannot write $trees_file"
+	else
+		# The same copy: trees brought back from it since stay.
+		[ -z "$2" ] || note_tree "$2"
+	fi
+	save_pending
+}
+
+# $tmp/pending.left becomes the pending file. The lock is held.
+save_pending() {
+	if [ -s "$tmp/pending.left" ]; then
+		save_text "$pending_file" "$tmp/pending.left" || die "cannot write $pending_file"
+	else
+		rm -f -- "$pending_file" || die "cannot remove $pending_file"
+	fi
+}
+
+# The peck's work builds on commit $1. If that is a copy noted as unanswered, it
+# arrived. The lock is held.
+settle_locked() {
+	[ -n "$1" ] && [ -e "$pending_file" ] || return 0
+	found=
+	sent_tree=
+	: >"$tmp/pending.left" || die 'cannot write a temporary file'
+	while IFS=' ' read -r sent tree_sent; do
+		if [ "$sent" = "$1" ]; then
+			found=true sent_tree=$tree_sent
+		else
+			printf '%s %s\n' "$sent" "$tree_sent" >>"$tmp/pending.left" || die 'cannot write a temporary file'
+		fi
+	done <"$pending_file"
+	[ -z "$found" ] || note_copy "$1" "$sent_tree"
+}
+
+settle() {
+	[ -n "$1" ] || return 0
+	lock
+	settle_locked "$1"
+	unlock
+}
+
+# The copy sent as commit $1 was refused: the peck holds the one sent as $2. The
+# refused one's pending line goes, or it would pass for what the peck has. Only a
+# recorded copy is believed, as the peck may name any commit.
+drop_refused() {
+	lock
+	if [ -n "$2" ] && [ -e "$pending_file" ] && is_base "$2"; then
+		drop_note "$1"
+	fi
+	unlock
+}
+
+# Takes the note of commit $1 out of the pending file. The lock is held.
+drop_note() {
+	found=0
+	grep -v "^$1 " "$pending_file" >"$tmp/pending.left" || found=$?
+	[ "$found" -le 1 ] || die "cannot read $pending_file"
+	save_pending
+}
+
+# Succeeds when commit $1 is still the recorded copy: `rm`, or another copy,
+# may have changed that since it was read. The lock is held.
+is_base() {
+	sent=
+	[ ! -e "$base_file" ] || IFS= read -r sent <"$base_file" || sent=
+	[ "$sent" = "$1" ]
+}
+
+# `rm` deletes the peck on the server first and the records here after, with no
+# lock across the ssh. A `run` that starts meanwhile makes another peck and
+# settles a base of its own, so only the base this `rm` saw goes. The notes of
+# unanswered copies stay: one still on its way can reach the next peck of this
+# name, and for a peck that is gone a note does no harm.
+forget_records() {
+	make_tmp
+	lock
+	saw=
+	[ ! -e "$base_file" ] || IFS= read -r saw <"$base_file" || die "cannot read $base_file"
+	unlock
+
+	remote rm "$id" </dev/null || remote_failed $?
+
+	lock
+	if [ -n "$saw" ] && [ -e "$pending_file" ]; then
+		drop_note "$saw"
+	fi
+	if is_base "$saw"; then
+		rm -f -- "$base_file" "$trees_file" "$applied_file" || die "cannot remove $base_file"
+	fi
+	unlock
+}
+
+# Sets is_new and peck_base from the one-line answer of `peck open`, or fails.
 parse_open() {
 	lines=$(wc -l <"$1") || return 1
 	[ "$((lines))" -eq 1 ] || return 1
@@ -400,12 +661,23 @@ parse_open() {
 	*) return 1 ;;
 	esac
 	state=${state%'"}'}
+	# A server from before receipts sends no base.
+	peck_base=
+	case $state in
+	*'","base":"'*)
+		peck_base=${state#*'","base":"'}
+		state=${state%%'","base":"'*}
+		;;
+	esac
+	case $peck_base in
+	*[!0-9a-f]*) return 1 ;;
+	esac
 	case $state in
 	'' | *[\"\\]* | *[[:cntrl:]]*) return 1 ;;
 	esac
 }
 
-# Opens the peck. Sets is_new: it still needs a copy of the repo.
+# Opens the peck. Sets is_new (it still needs a copy of the repo) and peck_base.
 open_peck() {
 	remote open "$id" </dev/null >"$tmp/open" || remote_failed $?
 	parse_open "$tmp/open" || die 'unexpected answer from the server to peck open'
@@ -421,29 +693,38 @@ cmd_run() {
 	open_peck
 	if [ "$is_new" = true ]; then
 		snapshot
-		# Every commit we try to send is noted, so that the record survives a
-		# copy that arrives while the answer is lost.
-		mkdir -p -- "$state_dir" && printf '%s\n' "$snap" >>"$pending_file" &&
-			printf '%s\n' "$tree" >>"$trees_file" || die "cannot write $pending_file"
+		# Every commit we try to send is noted with its tree, so that the record
+		# survives a copy that arrives while the answer is lost.
+		lock
+		printf '%s %s\n' "$snap" "$tree" >>"$pending_file" || die "cannot write $pending_file"
 		# A new peck holds none of what an earlier one of this name was given.
 		rm -f -- "$applied_file" || die "cannot remove $applied_file"
+		unlock
+		# The server's verdict is shown only if the peck ends up empty. Anything
+		# ssh itself says is shown at once, on the user's stderr kept as 4.
+		exec 4>&2
 		if remote put "$id" <"$tmp/send.bundle" >/dev/null 2>"$tmp/put.err"; then
-			save_line "$base_file" "$snap" || die "cannot write $base_file"
-			save_line "$trees_file" "$tree" || die "cannot write $trees_file"
-			rm -f -- "$pending_file" || die "cannot remove $pending_file"
+			settle "$snap"
 		else
+			put_status=$?
 			# The server keeps two copies from mixing. If the peck now has
 			# work, another run (or this one, unanswered) finished the copy.
 			open_peck
 			if [ "$is_new" = true ]; then
-				cat "$tmp/put.err" >&2
+				plain <"$tmp/put.err" >&2
 				say 'copying the repo failed, so Claude was not started. Run `pelican run` to try again.'
 				exit 1
 			fi
+			settle "$peck_base"
+			# 255 is ssh's own: no verdict came, and the copy may still be on its way.
+			[ "$peck_base" = "$snap" ] || [ "$put_status" -eq 255 ] || drop_refused "$snap" "$peck_base"
 		fi
-	elif [ ! -e "$base_file" ] && [ ! -e "$pending_file" ]; then
-		say "no record of what was sent to peck $id; diff and apply will not work from here."
 	else
+		settle "$peck_base"
+		if [ ! -e "$pending_file" ] && [ ! -e "$base_file" ] ||
+			{ [ -n "$peck_base" ] && ! is_base "$peck_base"; }; then
+			say "no record of what was sent to peck $id; diff and apply will not work from here."
+		fi
 		note_older_copy
 	fi
 	cleanup
@@ -468,7 +749,7 @@ cmd_run() {
 # repo first; only then fetched into the user's.
 fetch_result() {
 	repo_id
-	[ -e "$base_file" ] || [ -e "$pending_file" ] ||
+	[ -e "$pending_file" ] || [ -e "$base_file" ] ||
 		die 'nothing was sent from this repo to this server; run `pelican run` first'
 	make_tmp
 	got=$tmp/result.bundle
@@ -486,7 +767,7 @@ fetch_result() {
 	format=$(g rev-parse --show-object-format) || die 'cannot read the object format'
 	quarantine=$tmp/quarantine.git
 	git init -q --bare --template= "--object-format=$format" "$quarantine" || die 'cannot create a temporary repository'
-	g --git-dir="$quarantine" bundle list-heads "$got" >"$tmp/heads" || die "$bad"
+	quiet_git --git-dir="$quarantine" bundle list-heads "$got" >"$tmp/heads" || die "$bad"
 	lines=$(wc -l <"$tmp/heads") || die "$bad"
 	[ "$((lines))" -eq 1 ] || die "$bad: unexpected refs"
 	IFS=' ' read -r tip ref <"$tmp/heads" || die "$bad"
@@ -496,12 +777,14 @@ fetch_result() {
 	esac
 	quiet_git --git-dir="$quarantine" fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
 		--no-auto-maintenance "$got" refs/heads/pelican:refs/heads/pelican || die "$bad"
-	kind=$(safe_git --git-dir="$quarantine" cat-file -t "$tip") || die "$bad"
+	kind=$(quiet_git --git-dir="$quarantine" cat-file -t "$tip") || die "$bad"
 	[ "$kind" = commit ] || die "$bad: not a commit"
 	# The recorded base, or else whichever unanswered copy the work builds on.
+	lock
 	cat -- "$base_file" "$pending_file" >"$tmp/bases" 2>/dev/null
+	unlock
 	base=
-	while IFS= read -r sent; do
+	while IFS=' ' read -r sent _; do
 		case $sent in
 		'' | *[!0-9a-f]*) die "the record of what was sent is damaged; see $base_file" ;;
 		esac
@@ -520,11 +803,14 @@ fetch_result() {
 		die 'could not fetch the returned work'
 	fetched=$(g rev-parse -q --verify "refs/peck/$id") || die 'could not fetch the returned work'
 	[ "$fetched" = "$tip" ] || die 'could not fetch the returned work'
-	if [ -s "$trees_file" ]; then
-		tree=$(g rev-parse -q --verify "$tip^{tree}") || die 'could not fetch the returned work'
-		grep -qxF "$tree" "$trees_file" || printf '%s\n' "$tree" >>"$trees_file" ||
-			die "cannot write $trees_file"
+	returned=$(g rev-parse -q --verify "$tip^{tree}") || die 'could not fetch the returned work'
+	lock
+	settle_locked "$base"
+	# The tree belongs to the records only while they are still of this copy.
+	if [ -s "$trees_file" ] && is_base "$base"; then
+		note_tree "$returned"
 	fi
+	unlock
 }
 
 # A terminal gets the diff with control characters replaced, in the user's
@@ -532,8 +818,8 @@ fetch_result() {
 show_diff() {
 	fetch_result
 	if [ ! -t 1 ]; then
+		quiet_git diff --no-ext-diff --no-textconv --submodule=short "$base" "$tip" -- || exit 1
 		cleanup
-		safe_git diff --no-ext-diff --no-textconv --submodule=short "$base" "$tip" -- || exit 1
 		return
 	fi
 	quiet_git diff --no-color --no-ext-diff --no-textconv --submodule=short "$base" "$tip" -- >"$tmp/diff" ||
@@ -560,29 +846,63 @@ work_to_apply() {
 	[ "$last" != "$tip" ] || return 0
 	g merge-base --is-ancestor "$last" "$tip" 2>/dev/null && return 0
 	tree=$(g rev-parse -q --verify "$tip^{tree}") || die 'could not read the returned work'
-	# Nothing new: the peck holds what the last apply has, or a fresh copy of
-	# the work the last join was made from.
+	# Nothing new: the last apply already holds the work the peck returns.
+	# Only ancestry decides this. A commit that merely matches an earlier
+	# snapshot in tree and parents is Claude's own commit, and dropping it
+	# would drop work from the branch.
 	if g merge-base --is-ancestor "$tip" "$last" 2>/dev/null &&
 		[ "$(g rev-parse -q --verify "$last^{tree}")" = "$tree" ]; then
-		apply=$last
-		return 0
-	fi
-	parents=$(g log -1 --format=%P "$last") || parents=
-	first=${parents%% *}
-	if [ "$first" != "$parents" ] && [ "$(g rev-parse -q --verify "$first^{tree}")" = "$tree" ] &&
-		[ "$(g log -1 --format=%P "$first")" = "$(g log -1 --format=%P "$tip")" ]; then
 		apply=$last
 		return 0
 	fi
 	# One commit with the fetched work's tree, on top of the last apply, so the
 	# branch keeps moving forward. Both dates come from the fetched commit, so
 	# the same inputs give the same id.
-	when=$(g log -1 --format=%cd --date=raw "$tip") || die 'could not read the returned work'
+	when=$(quiet_git log -1 --format=%cd --date=raw "$tip") || die 'could not read the returned work'
 	apply=$(GIT_AUTHOR_NAME=Pelican GIT_AUTHOR_EMAIL=pelican@localhost \
 		GIT_COMMITTER_NAME=Pelican GIT_COMMITTER_EMAIL=pelican@localhost \
 		GIT_AUTHOR_DATE=$when GIT_COMMITTER_DATE=$when \
 		g commit-tree "$tree" -p "$tip" -p "$last" -m 'pelican: work since the last apply') ||
 		die 'could not record the work on top of the last apply'
+}
+
+# Succeeds when a worktree is using branch $1: it has that branch checked out,
+# or it is rebasing or bisecting it, which git records in the worktree's git
+# directory and shows as a detached worktree. Those directories are read where
+# the repository keeps them, so a worktree whose own directory is away still
+# counts. Read-only, so it cannot undo a move someone made since the branch was
+# read. Refuses the move when it cannot tell.
+branch_in_use() {
+	want=${1#refs/heads/}
+	g worktree list --porcelain >"$tmp/worktrees" || die 'cannot list the worktrees'
+	grep -qxF "branch refs/heads/$want" "$tmp/worktrees" && return 0
+	common=$(g rev-parse --git-common-dir) || die 'cannot find the git directory'
+	linked=$common/worktrees
+	if [ -e "$linked" ]; then
+		[ -d "$linked" ] && [ -r "$linked" ] && [ -x "$linked" ] || in_use_unknown "$linked"
+	fi
+	# The main worktree's git directory, then each linked worktree's.
+	for dir in "$common" "$linked"/* "$linked"/.[!.]*; do
+		# A pattern that matched nothing.
+		[ -e "$dir" ] || continue
+		[ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] && [ -f "$dir/HEAD" ] || in_use_unknown "$dir"
+		for name in HEAD rebase-merge/head-name rebase-apply/head-name BISECT_START; do
+			state=${name%/*}
+			[ "$state" = "$name" ] || [ ! -e "$dir/$state" ] || [ -x "$dir/$state" ] || in_use_unknown "$dir/$state"
+			[ -e "$dir/$name" ] || continue
+			held=
+			[ -f "$dir/$name" ] || in_use_unknown "$dir/$name"
+			{ IFS= read -r held <"$dir/$name"; } 2>/dev/null || [ -n "$held" ] || in_use_unknown "$dir/$name"
+			case $held in
+			"ref: refs/heads/$want" | "refs/heads/$want" | "$want") return 0 ;;
+			esac
+		done
+	done
+	return 1
+}
+
+in_use_unknown() {
+	die "cannot tell whether a worktree is using the branch, so it was not moved: cannot read $1"
 }
 
 # Creates or moves forward branch pelican/<id> to the returned work, and changes
@@ -596,27 +916,31 @@ apply_result() {
 	if g symbolic-ref -q "$ref" >/dev/null; then
 		die "$exists"
 	fi
+	# From reading what the last apply made to writing what this one did.
+	lock
+	is_base "$base" || die 'the peck was removed or copied anew while its work was fetched; run `pelican apply` again'
 	work_to_apply
 	if old=$(g rev-parse -q --verify "$ref"); then
 		if [ "$old" != "$apply" ]; then
 			[ "$old" = "$last" ] || g merge-base --is-ancestor "$old" "$apply" 2>/dev/null || die "$exists"
-			# Moves nothing; git refuses it for a branch some worktree is using.
-			g branch -f "$branch" "$old" >/dev/null 2>&1 ||
+			# A worktree using the branch keeps its own branch. Asking costs
+			# nothing; a write here would reset a move made since the read.
+			branch_in_use "$ref" &&
 				die "branch $branch is checked out; switch away from it, then run \`pelican apply\` again"
+			# The compare-and-swap is the only branch write: if someone moved
+			# the branch since the read, this fails and their commit stays.
 			g update-ref --no-deref "$ref" "$apply" "$old" || die "could not move branch $branch"
 		fi
 	else
-		g worktree list --porcelain >"$tmp/worktrees" || die 'cannot list the worktrees'
 		# Creating a branch that is checked out but unborn would change that worktree.
-		if grep -qxF "branch $ref" "$tmp/worktrees"; then
-			die "branch $branch is checked out; switch away from it first"
-		fi
+		branch_in_use "$ref" && die "branch $branch is checked out; switch away from it first"
 		if ! g update-ref --no-deref "$ref" "$apply" ''; then
 			old=$(g rev-parse -q --verify "$ref") || die "could not create branch $branch"
 			[ "$old" = "$apply" ] || die "$exists"
 		fi
 	fi
 	save_line "$applied_file" "$apply" || die "cannot write $applied_file"
+	unlock
 	printf 'git switch %s\n' "$branch"
 }
 
@@ -667,9 +991,7 @@ main() {
 	list) remote list </dev/null || remote_failed $? ;;
 	rm)
 		repo_id
-		remote rm "$id" </dev/null || remote_failed $?
-		rm -f -- "$base_file" "$pending_file" "$trees_file" "$applied_file" ||
-			die "cannot remove $base_file"
+		forget_records
 		;;
 	allow)
 		repo_id

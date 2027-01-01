@@ -876,7 +876,8 @@ pub const Server = struct {
     }
 
     fn freeAttach(self: *Server, at: Attach) void {
-        if (self.backend.vt.proc_attached) |f| f(self.backend.ptr, at.inst, at.proc, at.serial, false);
+        // Down wakes nothing, so it needs no memory and cannot fail.
+        if (self.backend.vt.proc_attached) |f| _ = f(self.backend.ptr, self.gpa, at.inst, at.proc, at.serial, false);
         self.gpa.free(at.inst);
         self.gpa.free(at.proc);
     }
@@ -2038,7 +2039,18 @@ pub const Server = struct {
                     if (rows == 0 or cols == 0 or rows > 1000 or cols > 1000) return self.sendError(c, req.id, protocol.code.bad_params, "pty rows and cols must be 1..1000");
                     pty = .{ .rows = @intCast(rows), .cols = @intCast(cols) };
                 }
-                switch (f(self.backend.ptr, a, .{ .uid = c.uid, .gid = c.gid }, name, .{ .name = pname, .argv = argv, .env = env, .cwd = protocol.getStr(p, "cwd"), .restart = protocol.getStr(p, "restart") orelse "never", .pty = pty, .agent = agent })) {
+                var reconnected = false;
+                const started: be.Outcome([]const u8) = switch (f(self.backend.ptr, a, .{ .uid = c.uid, .gid = c.gid }, name, .{ .name = pname, .argv = argv, .env = env, .cwd = protocol.getStr(p, "cwd"), .restart = protocol.getStr(p, "restart") orelse "never", .pty = pty, .agent = agent })) {
+                    .ok => |pn| .{ .ok = pn },
+                    // A live Claude is there: this answer names it. Nothing
+                    // runs between the backend finding it and the read of its
+                    // serial below, so no other process can take the name.
+                    .fail => |e| found: {
+                        reconnected = agent and std.mem.eql(u8, e.code, protocol.code.exists) and std.mem.eql(u8, e.message, interactive.exists_msg);
+                        break :found if (reconnected) .{ .ok = pname } else .{ .fail = e };
+                    },
+                };
+                switch (started) {
                     .fail => |e| self.sendFail(c, req.id, e),
                     .ok => |pn| {
                         // An ended durable exec of that name would hide it.
@@ -2052,6 +2064,7 @@ pub const Server = struct {
                             .ok => |ch| try o.int(a, "serial", ch.serial),
                             .fail => {},
                         };
+                        if (reconnected) try o.boolean(a, "reconnected", true);
                         self.sendResult(c, req.id, o.value());
                     },
                 }
@@ -2127,12 +2140,20 @@ pub const Server = struct {
                     self.gpa.free(in);
                     return error.OutOfMemory;
                 };
-                self.attaches.append(self.gpa, .{ .conn_id = c.id, .req_id = req.id, .inst = in, .proc = pn, .off = since, .serial = serial }) catch {
+                self.attaches.ensureUnusedCapacity(self.gpa, 1) catch {
                     self.gpa.free(in);
                     self.gpa.free(pn);
                     return error.OutOfMemory;
                 };
-                if (self.backend.vt.proc_attached) |f| f(self.backend.ptr, name, pname, serial, true);
+                // A process that cannot be woken gets no stream: its screen
+                // would hang.
+                if (self.backend.vt.proc_attached) |f| if (f(self.backend.ptr, a, name, pname, serial, true)) |why| {
+                    self.sendError(c, req.id, protocol.code.invalid_state, why);
+                    self.gpa.free(in);
+                    self.gpa.free(pn);
+                    return;
+                };
+                self.attaches.appendAssumeCapacity(.{ .conn_id = c.id, .req_id = req.id, .inst = in, .proc = pn, .off = since, .serial = serial });
             },
             .proc_input => {
                 const f = self.backend.vt.proc_input orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.input (feature proc)");

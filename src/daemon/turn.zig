@@ -751,10 +751,22 @@ pub fn deinitPending(m: *Modules) void {
     m.turn_markers.deinit(m.gpa);
 }
 
-pub fn hasMarker(m: *Modules, name: []const u8, file: []const u8) bool {
+/// What a marker lookup found. `unknown`: it could not be looked for (EIO,
+/// ENOMEM, a path that cannot be used), which is not the same as absent.
+pub const MarkerLook = enum { absent, present, unknown };
+
+/// `hasMarker`, keeping "there is none" apart from "it could not be looked
+/// for". A caller that must not read a failed lookup as "not a peck" uses
+/// this one.
+pub fn lookMarker(m: *Modules, name: []const u8, file: []const u8) MarkerLook {
     var b: [192]u8 = undefined;
-    const p = markerPath(&b, name, file) orelse return false;
-    return (fsx.lstatAt(m.data_fd, p.ptr) catch return false) != null;
+    const p = markerPath(&b, name, file) orelse return .unknown;
+    const st = fsx.lstatAt(m.data_fd, p.ptr) catch return .unknown;
+    return if (st != null) .present else .absent;
+}
+
+pub fn hasMarker(m: *Modules, name: []const u8, file: []const u8) bool {
+    return lookMarker(m, name, file) == .present;
 }
 
 pub fn userHibernated(m: *Modules, name: []const u8) bool {
@@ -1164,15 +1176,20 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const rung = m.rung.?;
     if (rung == .full) if (images.agentImageProblem(a, m.io, m.paths.data_dir, meta.imageSlice())) |why|
         return be.fail(H, protocol.code.unsupported, why);
-    const g = m.ensureGroup(name) catch |e| return be.fromError(H, a, "cgroup", "instance group", e);
+    var g = m.ensureGroup(name) catch |e| return be.fromError(H, a, "cgroup", "instance group", e);
+    // Never a turn into a frozen group: a parked one is woken first; a
+    // failed wake, an eviction during it or a freeze by another owner
+    // refuses the turn.
+    if (g != null) {
+        if (park_mod.ensureLaunchable(m, a, name, "turn")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
+        // The wake may have moved the group table.
+        g = m.groupFor(name);
+    }
     // dx-env: the instance's namespace holder (its program or anchor), if
     // one runs: the turn joins it (one filesystem view, loopback and pid
     // space with the instance's other processes). None: the turn runs in
     // its own sandbox, which goes with it (0 processes between turns).
     const holder: ?isolation.Child = if (m.holderInfo(name) != null) (m.ensureHolder(a, name) catch null) else null;
-    // Never a turn into a frozen group: a parked one is woken first; a
-    // failed wake or a freeze by another owner refuses the turn.
-    if (g != null) if (park_mod.ensureLaunchable(m, a, name, "turn")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
     var leaf_fd: i32 = -1;
     defer fsx.closeFd(leaf_fd);
     if (g) |grp| if (holder != null) {
@@ -2515,4 +2532,60 @@ test "redact" {
     try std.testing.expectEqualStrings("key=[REDACTED] again [REDACTED]", redact(a, "key=sk-secret-1 again sk-secret-1", "sk-secret-1"));
     try std.testing.expectEqualStrings("nothing", redact(a, "nothing", "sk-secret-1"));
     try std.testing.expectEqualStrings("abc", redact(a, "abc", ""));
+}
+
+test "pecks turn: a wake whose plan evicts the instance is a refusal; one that admits others looks the group up again" {
+    const Plan = struct {
+        fn evicts(m: *Modules, instance: []const u8) void {
+            var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer ar.deinit();
+            _ = m.hibernate(ar.allocator(), instance);
+        }
+        // Enough new groups that the table holding them moves.
+        fn admits(m: *Modules, _: []const u8) void {
+            for (0..64) |i| {
+                var b: [16]u8 = undefined;
+                const other = std.fmt.bufPrint(&b, "other{d}", .{i}) catch unreachable;
+                m.trackGroup(other, .{ .path = "", .fd = -1, .leaf = "", .ctl = .{ .memory = false, .cpu = false, .pids = false } }) catch @panic("trackGroup");
+            }
+        }
+    };
+    for ([_]bool{ true, false }) |evicted| {
+        var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const m = try modules.testModules(a, "[governor]\npark_after = \"2s\"\n", .{ .probe_rung = false, .use_cgroup = false });
+        defer modules.dropTestModules(m);
+        m.rung = .light;
+        try std.testing.expect(m.backend().spawn(a, .{ .name = "w" }) == .ok);
+        try session_mod.write(m, a, "w", "default", .{ .kind = "claude" });
+        const root = std.fs.path.dirname(m.paths.data_dir).?;
+        var g = try modules.fakeGroup(a, root, "cg-turn", 0);
+        g.ctl.cpu = true; // the turn sets a CPU weight
+        const cwd = std.Io.Dir.cwd();
+        try cwd.writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cgroup.freeze" }), .data = "0\n" });
+        try cwd.writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cgroup.events" }), .data = "populated 0\nfrozen 0\n" });
+        for ([_][]const u8{ "memory.low", "cpu.max", "cpu.weight" }) |file|
+            try cwd.writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, file }), .data = "0\n" });
+        try m.trackGroup("w", g);
+        try m.park.recs.put(m.gpa, try m.gpa.dupe(u8, "w"), .{ .stage = .parked });
+        m.park.after_plan = if (evicted) Plan.evicts else Plan.admits;
+
+        const r = start(m, a, .{ .uid = linux.geteuid(), .gid = linux.getegid() }, .{ .name = "w", .prompt = "hi" });
+        try std.testing.expect(r == .fail);
+        if (evicted) {
+            try std.testing.expectEqualStrings(protocol.code.invalid_state, r.fail.code);
+            try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "stopped for memory") != null);
+        } else {
+            // It got past the group: the turn's leaf is in the right one, and
+            // what refuses it afterwards (no key here) is not about cgroups.
+            try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "cgroup") == null);
+            var dir = try cwd.openDir(std.testing.io, g.path, .{ .iterate = true });
+            defer dir.close(std.testing.io);
+            var it = dir.iterate();
+            var leaf = false;
+            while (try it.next(std.testing.io)) |e| leaf = leaf or std.mem.startsWith(u8, e.name, cgroup.turn_prefix);
+            try std.testing.expect(leaf);
+        }
+    }
 }

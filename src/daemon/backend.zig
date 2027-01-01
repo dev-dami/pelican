@@ -618,8 +618,10 @@ pub const Backend = struct {
         proc_resize: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, rows: u16, cols: u16) Outcome(void) = null,
         /// Output of `proc` from byte offset `since` (at most `max`).
         proc_read: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize, serial: u64) Outcome(ProcChunk) = null,
-        /// An attach began (up) or ended (down): bookkeeping only.
-        proc_attached: ?*const fn (ptr: *anyopaque, instance: []const u8, proc: []const u8, serial: u64, up: bool) void = null,
+        /// An attach is about to begin (up) or has ended (down). Up wakes a
+        /// frozen process and counts the attach; a non-null answer (in
+        /// `arena`) says why it cannot be woken, and nothing is counted.
+        proc_attached: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, serial: u64, up: bool) ?[]const u8 = null,
         /// dx-env (feature `sessions`).
         session_open: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, spec: SessionOpen) Outcome(void) = null,
         session_list: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8) Outcome([]const SessionRow) = null,

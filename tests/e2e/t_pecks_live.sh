@@ -148,7 +148,7 @@ redact() { sed -e "s/$KEY/<key>/g" -e "s/${KEY:0:24}/<key>/g"; }
 
 # ---- the mock LLM ----------------------------------------------------------
 PORT=$((20000 + ($$ * 7919) % 20000))
-REQLOG="$reqlog" PORT="$PORT" STREAM_SECS=1 setsid node "$MOCK" >"$work/mock.log" 2>&1 </dev/null &
+REQLOG="$reqlog" URLLOG="$work/urls.log" PORT="$PORT" STREAM_SECS=1 setsid node "$MOCK" >"$work/mock.log" 2>&1 </dev/null &
 mock_pid=$!; own "$mock_pid"
 mockup() { (exec 3<>/dev/tcp/127.0.0.1/"$PORT") 2>/dev/null; }
 poll 100 mockup || { echo "t_pecks_live: the mock did not listen on 127.0.0.1:$PORT" >&2; diag "$(cat "$work/mock.log" 2>/dev/null)"; exit 1; }
@@ -864,6 +864,8 @@ rm -f "$q"
 driver_start idleC 24 80 "$(jq -cn --arg q "$q" '{argv:[], steps:['"$ready_step"', {op:"sendfile", path:$q, secs:60, settle:6},
     {op:"key", key:"ctrl-]", settle:1.0}, {op:"expect", text:"Detached from Claude.", secs:30}, {op:"exit", secs:30}]}')"
 check "idle: reconnecting thaws the leaf" poll 30 running
+# The leaf reads as running a moment before the daemon takes the marker away.
+check "idle: a woken Claude is no longer recorded as idle" poll 10 test ! -e "$PELICAN_DATA_DIR/instances/$inst/claude.idle"
 diag "idle figures: client start to thawed leaf $(( $(now_ms) - t0 )) ms"
 off="$(reqoff)"; t0="$(now_ms)"; printf '%s\n' "$msgC" >"$q"
 check "idle: the woken Claude sends fresh input to the model" poll 60 reqs_since_have "$off" "$msgC" || driver_diag idleC
@@ -902,9 +904,119 @@ for how in TERM KILL; do
   check "idle ($how): with --continue" bash -c '[[ "$1 " == *" --continue "* ]]' _ "$(cmdline_of "$(claude_pid "$inst")")"
   check "idle ($how): that client detaches" driver_done "idle$how" 60
 done
-check "idle: no process of the peck has the key" scan_procs $(inst_pids)
+# While Claude is there to be scanned: the next part ends it.
+kp="$(claude_pid "$inst")" scanned="$(inst_pids)"
+check "idle: no process of the peck has the key" scan_procs $scanned
+check "idle: Claude was one of the processes scanned, environment and command line" \
+  bash -c '[[ -n "$1" ]] && grep -qx -- "$1" <<<"$2" && [[ -n "$(tr "\0" " " <"/proc/$1/environ")" && -n "$(tr "\0" " " <"/proc/$1/cmdline")" ]]' _ "$kp" "$scanned" \
+  || diag "claude pid=$kp scanned=$(tr '\n' ' ' <<<"$scanned")"
+# A daemon killed between asking for the freeze and seeing it take.
+P proc kill "$inst" claude >/dev/null 2>&1
+check "idle (mid-freeze): no Claude to start with" poll 30 no_claude
+kill -TERM "$daemon_pid"; wait "$daemon_pid" 2>/dev/null
+export PELICAN_TEST_CRASH_AT=claude-freeze
+check "idle (mid-freeze): the daemon is up, set to die at the freeze" start_daemon || diag "$(tail -20 "$logf" | redact)"
+unset PELICAN_TEST_CRASH_AT
+check "idle (mid-freeze): peck open wakes the peck" wake_peck
+driver_start idleE 24 80 "$(plan_next "pecks-idle-midfreeze-$$")"
+daemon_dead() { [[ ! -e /proc/$daemon_pid ]] || grep -q '^State:.Z' "/proc/$daemon_pid/status" 2>/dev/null; }
+died=yes
+check "idle (mid-freeze): the daemon dies at the freeze" poll 90 daemon_dead || { driver_diag idleE; died=no; kill -KILL "$daemon_pid"; }
+wait "$daemon_pid" 2>/dev/null; rc=$?
+check "idle (mid-freeze): it was killed" test "$died $rc" = "yes 137"
+check "idle (mid-freeze): the daemon is up again" start_daemon || diag "$(tail -20 "$logf" | redact)"
+sleep 4
+check "idle (mid-freeze): an idle Claude does not come back by itself" no_claude || diag "$(grep -a 'peck live' "$logf" | tail -5 | redact)"
 for t in idleA idleC idleD idleKILL; do check "idle: the raw PTY output of $t holds no key" scan_pty "$work/$t.raw"; done
 check "idle: no writable file of the peck holds the key" scan_files $(peck_dirs "$inst")
+# ---- a key replaced while usage cannot be saved: nothing is lost -----------
+idir="$PELICAN_DATA_DIR/instances/$inst"
+# The day and its count, from one reading.
+day_usage() { jq -r '"\(.day) \(.day_tokens)"' "$idir/usage.json"; }
+sess_requests() { jq -r '.usage_requests' "$idir/sessions/default.json"; }
+urloff() { wc -l <"$work/urls.log" | tr -d ' '; }
+aborted() { jq -r '.aborted' <<<"$(stats_line)"; }
+# The tokens and requests the mock's answers since the two offsets add up to:
+# 150 for a streamed message, 11 for a whole one, 100 for a token count, and
+# one request for every call.
+mock_usage() { # urls.log offset, requests.jsonl offset
+  local calls counts streamed whole
+  calls="$(tail -n "+$(($1 + 1))" "$work/urls.log" | grep -vc ' /__')"
+  counts="$(tail -n "+$(($1 + 1))" "$work/urls.log" | grep -c ' /v1/messages/count_tokens')"
+  read -r streamed whole <<<"$(tail -n "+$(($2 + 1))" "$reqlog" | jq -rs \
+    '[.[] | select(.url | test("/v1/messages")) | .body | fromjson] | "\(map(select(.stream == true)) | length) \(map(select(.stream != true)) | length)"')"
+  echo "$((streamed * 150 + whole * 11 + counts * 100)) $calls"
+}
+# True once all the mock answered since a start is saved on top of what was saved
+# then. Leaves both figures, and the log offsets they were read at.
+caught_up() { # urls.log offset, requests.jsonl offset, tokens and requests saved then
+  local tokens calls
+  now_uoff="$(urloff)" now_moff="$(reqoff)"
+  read -r tokens calls <<<"$(mock_usage "$1" "$2")"
+  now_answered="$tokens $calls"
+  read -r now_day now_tokens <<<"$(day_usage)"
+  now_requests="$(sess_requests)"
+  # Nothing new came in between, so offsets and figures belong together.
+  [[ $(urloff) == "$now_uoff" && $(reqoff) == "$now_moff" ]] &&
+    [[ $now_tokens -eq $(($3 + tokens)) && $now_requests -eq $(($4 + calls)) ]]
+}
+logged() { tail -n "+$((mark + 1))" "$logf" | grep -aq "$1"; }
+# One pass. False when the UTC day changed before the last daily figure was
+# read: the count starts over then, so nothing daily is judged.
+rotate() { # pass number
+  local q="$work/rot-q$1" t="rot$1" msg="pecks-rotate$1-$$"
+  local off day before rbefore after_day after rafter later_day
+  local uoff moff cut tokens calls caught
+  rm -f "$q"
+  # The peck sleeps: all it used is saved.
+  uoff="$(urloff)" moff="$(reqoff)"
+  read -r day before <<<"$(day_usage)"
+  rbefore="$(sess_requests)"
+  check "rotate: peck open wakes the peck" wake_peck
+  driver_start "$t" 24 80 "$(jq -cn --arg q "$q" '{argv:[], steps:['"$ready_step"', {op:"sendfile", path:$q, secs:120, settle:1.0},
+      {op:"linger", secs:180}]}')"
+  check "rotate: Claude is live with a client" driver_step_ok "$t" 0 150 || driver_diag "$t"
+  caught=yes
+  poll 60 caught_up "$uoff" "$moff" "$before" "$rbefore" || caught=no
+  if [[ $caught == no && $now_day != "$day" ]]; then
+    kill_client "$t"
+    driver_done "$t" 60
+    return 1
+  fi
+  check "rotate: what the start used is saved" test "$caught" = yes
+  day="$now_day" before="$now_tokens" rbefore="$now_requests" uoff="$now_uoff" moff="$now_moff"
+  cut="$(aborted)" mark="$(wc -l <"$logf")"
+  mkdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
+  off="$(reqoff)"; printf '%s\n' "$msg" >"$q"
+  check "rotate: a request is made while usage cannot be saved" poll 60 reqs_since_have "$off" "$msg" || driver_diag "$t"
+  check "rotate: the save fails" poll 30 logged "cannot save the instance's token count"
+  sleep 3
+  printf '%s-next\n' "$KEY" >"$work/etc/claude.key"
+  check "rotate: the gateway is replaced for the new key" poll 30 logged 'the key or grants changed'
+  rmdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
+  # If it never adds up, the checks below say so.
+  poll 60 caught_up "$uoff" "$moff" "$before" "$rbefore"
+  after_day="$now_day" after="$now_tokens" rafter="$now_requests"
+  read -r tokens calls <<<"$now_answered"
+  check "rotate: the mock completed every answer it began" test "$(aborted)" = "$cut"
+  # Another save or more. Anything asked for since is in both figures.
+  sleep 6
+  caught=yes
+  poll 60 caught_up "$uoff" "$moff" "$before" "$rbefore" || caught=no
+  later_day="$now_day"
+  printf '%s\n' "$KEY" >"$work/etc/claude.key"
+  kill_client "$t"
+  driver_done "$t" 60
+  [[ $after_day == "$day" && $later_day == "$day" ]] || return 1
+  check "rotate: the day's tokens are saved once each ($before + $tokens = $after)" test "$tokens" -ge 150 -a "$after" -eq "$((before + tokens))"
+  check "rotate: and the session's requests ($rbefore + $calls = $rafter)" test "$rafter" -eq "$((rbefore + calls))"
+  check "rotate: nothing is counted again later" test "$caught" = yes
+}
+if ! rotate 1; then
+  diag "rotate: the UTC day changed; once more, from a new baseline"
+  rotate 2 || check "rotate: the UTC day holds still for one pass" false
+fi
+
 mockset "/__set?always=0"
 unset PELICAN_TEST_CLAUDE_IDLE_MS
 P hibernate "$inst" >/dev/null 2>&1

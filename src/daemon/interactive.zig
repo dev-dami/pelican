@@ -32,6 +32,7 @@ const modules = @import("modules.zig");
 const net_mod = @import("net.zig");
 const park_mod = @import("park.zig");
 const peck_idle = @import("peck_idle.zig");
+const builtin = @import("builtin");
 const test_hooks = @import("build_options").test_hooks;
 const proc_mod = @import("proc.zig");
 const session_mod = @import("session.zig");
@@ -46,8 +47,10 @@ pub const busy_msg = "another agent is running in this peck";
 /// `instances/<n>/claude.live`: Claude is live. Still there when the daemon
 /// starts, so the daemon stopped under it, and Claude is started again.
 pub const live_marker = "claude.live";
-/// Beside it while Claude is frozen for being idle: a daemon that starts
-/// then does not bring it back (the next `run` continues the conversation).
+/// Beside it from before an idle Claude is asked to freeze until that is
+/// given up or undone: a daemon that starts then does not bring it back (the
+/// next `run` continues the conversation). Only a Claude that met every idle
+/// condition has it, never one that is working.
 pub const idle_marker = "claude.idle";
 
 const Snapshot = gateway.Gateway.Snapshot;
@@ -107,21 +110,21 @@ pub const Live = struct {
         _ = l.record(m, g.stopWithUsage());
     }
 
-    /// Count from what is saved now: for a replacement gateway, which starts
-    /// at zero.
-    fn rebase(l: *Live, m: *Modules) void {
-        var ar = std.heap.ArenaAllocator.init(m.gpa);
-        defer ar.deinit();
-        const a = ar.allocator();
-        l.inst_day = turn_mod.utcDay();
-        l.inst_day_base = session_mod.instDayTokens(m, a, l.instance, l.inst_day);
+    /// A gateway is gone with the final counts `u`: save them, and count on
+    /// from there for the next one, which starts at zero. The new base comes
+    /// from memory, not from disk: a save that failed loses nothing, and the
+    /// next tick writes it. A record is always "base + counts", so nothing
+    /// is counted twice.
+    fn handOver(l: *Live, m: *Modules, u: Snapshot) void {
+        _ = l.record(m, u);
+        const today = turn_mod.utcDay();
+        const day = @max(u.day, l.inst_day);
+        var tokens = if (day == l.inst_day) l.inst_day_base else 0;
+        if (u.day == day) tokens +|= u.day_tokens;
+        l.inst_day_base = if (day == today) tokens else 0;
+        l.inst_day = today;
+        turn_mod.addUsage(&l.base, u);
         l.saved = .{};
-        const am = session_mod.read(m, a, l.instance, l.session) orelse return;
-        l.base.usage_requests = am.usage_requests;
-        l.base.usage_input_tokens = am.usage_input_tokens;
-        l.base.usage_output_tokens = am.usage_output_tokens;
-        l.base.usage_day = am.usage_day;
-        l.base.usage_day_tokens = am.usage_day_tokens;
     }
 
     /// Free. `finalize` has run; a gateway still held is stopped uncounted.
@@ -237,14 +240,39 @@ pub fn persistUsage(m: *Modules, now_ms: i64) void {
     };
 }
 
+const gone_msg = "Claude was stopped while its peck was waking up (the server may have needed the memory); run `pelican run` again";
+
 /// Input, resize or attach on a live Claude: one frozen for being idle, or
 /// a parked (frozen) instance, is woken first, or the screen would hang.
 /// Null, or why it could not be.
 pub fn wake(m: *Modules, a: std.mem.Allocator, instance: []const u8) ?[]const u8 {
-    const e = liveEntry(m, instance) orelse return null;
-    rouse(m, e);
-    if (m.groupFor(instance) == null) return null;
-    return park_mod.ensureLaunchable(m, a, instance, "peck live");
+    var e = liveEntry(m, instance) orelse return null;
+    // The instance first: while it is frozen its leaf cannot thaw.
+    if (m.groupFor(instance) != null) {
+        // Waking plans memory again, and that plan may evict this instance,
+        // which frees `e`: only the serial is kept across the call.
+        const serial = e.serial;
+        if (park_mod.ensureLaunchable(m, a, instance, "peck live")) |why| return why;
+        e = proc_mod.find(m, instance, proc_name) orelse return gone_msg;
+        if (e.serial != serial) return gone_msg;
+    }
+    const l = e.live orelse return gone_msg;
+    if (l.idle.stage != .awake) {
+        // Waited for, unlike `rouse`: on failure the freeze stays ours, with
+        // its marker and its clock.
+        const failed: ?anyerror = if (leafOf(m, e)) |leaf| (if (cgroup.thaw(leaf, 1000)) |_| null else |err| err) else error.NoCgroup;
+        if (failed) |err| {
+            m.say("peck live {s}: cannot thaw idle Claude: {s}", .{ instance, @errorName(err) });
+            return std.fmt.allocPrint(a, "Claude could not be woken: it is still frozen ({s}); try `pelican run` again", .{@errorName(err)}) catch "Claude could not be woken: it is still frozen";
+        }
+        // Durable, as `thawIdle` does it: a crash right after the removal must
+        // not bring the marker back and leave this awake Claude reading as
+        // frozen. Claude is awake either way, so the attach goes on.
+        if (!turn_mod.setMarkerDurable(m, instance, idle_marker, false))
+            m.say("peck live {s}: cannot remove {s} (Claude is awake, so the attach goes on)", .{ instance, idle_marker });
+    }
+    l.idle.touch(loop_mod.nowMs());
+    return null;
 }
 
 // ---- idle: freeze, then let go --------------------------------------------------
@@ -268,7 +296,7 @@ fn thawIdle(m: *Modules, e: *proc_mod.Entry) void {
         m.say("peck live {s}: cannot thaw idle Claude: {s}", .{ l.instance, @errorName(err) });
         return;
     };
-    _ = turn_mod.setMarker(m, l.instance, idle_marker, false);
+    _ = turn_mod.setMarkerDurable(m, l.instance, idle_marker, false);
 }
 
 /// Claude's own leaf, as the freezer takes it: the instance group's view of
@@ -280,18 +308,16 @@ fn leafOf(m: *Modules, e: *const proc_mod.Entry) ?cgroup.Group {
     return g;
 }
 
+/// Unit tests: run as soon as the idle marker has been written.
+var on_marked: ?*const fn (*gateway.Gateway) void = null;
+
 /// Each fast tick, after the entry was pumped.
 pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
     const l = e.live orelse return;
     const gw = l.gw orelse return;
     if (e.exited or !l.idle.seen_client) return;
     const leaf = leafOf(m, e) orelse return;
-    var seen: peck_idle.Seen = .{
-        .attached = e.attached,
-        .output = e.ring.total,
-        .requests = gw.usage.requests.load(.acquire),
-        .busy = gw.busy() or e.inq.items.len > 0,
-    };
+    var seen: peck_idle.Seen = .{ .attached = e.attached, .output = e.ring.total };
     if (e.attached == 0) {
         var pids: [2]linux.pid_t = undefined;
         const in = cgroup.procs(leaf, &pids) catch &.{};
@@ -302,6 +328,10 @@ pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
         seen.cpu_usec = cpu orelse 0;
         seen.frozen = cgroup.isFrozen(leaf) catch false;
     }
+    // The gateway last: a freeze is confirmed only if no request had come in
+    // by the time the kernel said it was frozen.
+    seen.requests = gw.usage.requests.load(.acquire);
+    seen.busy = gw.busy() or e.inq.items.len > 0;
     const now = loop_mod.nowMs();
     switch (l.idle.step(now, seen)) {
         .nothing => {},
@@ -310,15 +340,27 @@ pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
             var fb: [8]u8 = undefined;
             const bit = cgroup.fs.read(e.cg_fd, "cgroup.freeze", &fb) catch "";
             if (!std.mem.startsWith(u8, bit, "0")) return l.idle.touch(now);
-            cgroup.freezeStart(leaf) catch |err| {
-                m.say("peck live {s}: cannot freeze idle Claude: {s}", .{ l.instance, @errorName(err) });
-                l.idle.touch(now);
-            };
+            // On disk before the kernel has the request: the freeze outlives
+            // a daemon that dies before confirming it.
+            const marked = turn_mod.setMarkerDurable(m, l.instance, idle_marker, true);
+            if (builtin.is_test) if (on_marked) |run| run(gw);
+            // The gateway accepts on its own thread. A request that came in
+            // since the look above must not be left marked as idle.
+            if (marked and (gw.busy() or gw.usage.requests.load(.acquire) != seen.requests)) {
+                _ = turn_mod.setMarkerDurable(m, l.instance, idle_marker, false);
+                return l.idle.touch(now);
+            }
+            const why: []const u8 = if (!marked)
+                "cannot record it"
+            else if (cgroup.freezeStart(leaf)) |_| {
+                if (test_hooks) crashAt(m, "claude-freeze");
+                return;
+            } else |err| @errorName(err);
+            _ = turn_mod.setMarkerDurable(m, l.instance, idle_marker, false);
+            m.say("peck live {s}: cannot freeze idle Claude: {s}", .{ l.instance, why });
+            l.idle.touch(now);
         },
-        .confirmed => {
-            _ = turn_mod.setMarker(m, l.instance, idle_marker, true);
-            m.say("peck live {s}: claude is idle with no client; frozen", .{l.instance});
-        },
+        .confirmed => m.say("peck live {s}: claude is idle with no client; frozen", .{l.instance}),
         .thaw => thawIdle(m, e),
         .expire => {
             m.say("peck live {s}: claude stayed idle; stopped (`pelican run` continues the conversation)", .{l.instance});
@@ -326,6 +368,14 @@ pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
             kill(e);
         },
     }
+}
+
+/// Test hook (env PELICAN_TEST_CRASH_AT): SIGKILL the daemon here.
+fn crashAt(m: *Modules, point: []const u8) void {
+    var ar = std.heap.ArenaAllocator.init(m.gpa);
+    defer ar.deinit();
+    const v = turn_mod.procEnv(ar.allocator(), "PELICAN_TEST_CRASH_AT") orelse return;
+    if (std.mem.eql(u8, v, point)) _ = linux.kill(linux.getpid(), linux.SIG.KILL);
 }
 
 // ---- start ---------------------------------------------------------------------
@@ -478,8 +528,7 @@ fn revalidate(m: *Modules, instance: []const u8, e: *proc_mod.Entry, strict: boo
     const holder = m.procs.get(instance) orelse return end(m, e, "its credential gateway cannot be replaced");
     const g = l.gw.?;
     l.gw = null;
-    _ = l.record(m, g.stopWithUsage());
-    l.rebase(m);
+    l.handOver(m, g.stopWithUsage());
     const lfd = m.listenInChildNs(instance, holder.child.pid, holder.net_id, gateway.default_port) catch
         return end(m, e, "its credential gateway cannot be replaced");
     l.gw = startGateway(m, instance, lfd, l.token, got.routes, l.inst_day, l.inst_day_base) catch
@@ -639,7 +688,7 @@ pub fn restartLive(m: *Modules) void {
     for (ids) |id| {
         if (!turn_mod.hasMarker(m, id, live_marker)) continue;
         if (!turn_mod.setMarkerDurable(m, id, live_marker, false)) continue;
-        // It was frozen, idle, with nobody there: it stays gone.
+        // It was idle with nobody there, frozen or about to be: it stays gone.
         if (turn_mod.hasMarker(m, id, idle_marker)) {
             _ = turn_mod.setMarker(m, id, idle_marker, false);
             continue;
@@ -1259,4 +1308,327 @@ test "pecks interactive: a reservation that settled to zero is saved, and only a
     try testing.expectEqual(.SUCCESS, linux.errno(linux.unlinkat(m.data_fd, path, 0)));
     try testing.expectEqual(.SUCCESS, linux.errno(linux.mkdirat(m.data_fd, path, 0o700)));
     try testing.expect(!l.record(m, .{ .day = day, .day_tokens = 10 }));
+}
+
+/// A real server over the fixture's modules, stepped by the test itself, so
+/// what happens between two requests is what the test did.
+const Wire = struct {
+    const rundir = @import("rundir.zig");
+    const server_mod = @import("server.zig");
+
+    dir: []const u8,
+    dfd: i32,
+    lock_fd: i32,
+    listen_fd: i32,
+    srv: server_mod.Server,
+    fd: i32,
+    lb: protocol.LineBuffer = .{},
+    next: u64 = 1,
+
+    fn init(w: *Wire, f: *Fixture) !void {
+        const a = f.ar.allocator();
+        w.dir = try std.fmt.allocPrint(a, "/tmp/pelican-pecks-wire-{d}-{d}", .{ linux.getpid(), loop_mod.nowMs() });
+        w.dfd = try rundir.openRunDir(testing.io, w.dir, 0o700, null);
+        w.lock_fd = try rundir.lock(w.dfd);
+        w.listen_fd = (try rundir.bindSocket(w.dfd, 0o600, null)).listen_fd;
+        const sock = try std.fs.path.join(a, &.{ w.dir, rundir.sock_name });
+        w.srv = try server_mod.Server.init(testing.allocator, f.m.backend(), .{ .listen_fd = w.listen_fd, .socket_path = sock, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 60_000 });
+        w.fd = try @import("root.zig").connectUnix(sock);
+        w.lb = .{};
+        w.next = 1;
+        var o = protocol.Obj.init(a);
+        try o.int(a, "version", protocol.version);
+        const hello = try w.call(a, .hello, o.value()) orelse return error.TestUnexpectedResult;
+        try testing.expect(hello.@"error" == null);
+    }
+
+    fn deinit(w: *Wire) void {
+        _ = linux.close(w.fd);
+        w.lb.deinit(testing.allocator);
+        w.srv.deinit();
+        _ = linux.close(w.listen_fd);
+        _ = linux.close(w.lock_fd);
+        _ = linux.close(w.dfd);
+        std.Io.Dir.cwd().deleteTree(testing.io, w.dir) catch {};
+    }
+
+    /// The response, or null when the request is answered by a stream that
+    /// has not ended.
+    fn call(w: *Wire, a: std.mem.Allocator, method: protocol.Method, params: std.json.Value) !?protocol.Response {
+        const id = w.next;
+        w.next += 1;
+        const line = try protocol.encodeAlloc(a, .{ .request = .{ .id = id, .method = method, .params = params } });
+        try testing.expectEqual(line.len, linux.write(w.fd, line.ptr, line.len));
+        for (0..50) |_| {
+            try w.srv.step(5);
+            var pfd = [1]linux.pollfd{.{ .fd = w.fd, .events = linux.POLL.IN, .revents = 0 }};
+            if (linux.poll(&pfd, 1, 0) != 1) continue;
+            const room = try w.lb.writable(testing.allocator, 4096);
+            const r = linux.read(w.fd, room.ptr, room.len);
+            if (linux.errno(r) != .SUCCESS or r == 0) return error.Closed;
+            w.lb.commit(r);
+            while (try w.lb.nextLine()) |got| {
+                const msg = try protocol.decode(a, try a.dupe(u8, got));
+                if (msg == .response and msg.response.id == id) return msg.response;
+            }
+        }
+        return null;
+    }
+
+    fn start(w: *Wire, a: std.mem.Allocator) !protocol.Response {
+        var pty = protocol.Obj.init(a);
+        try pty.int(a, "rows", 24);
+        try pty.int(a, "cols", 80);
+        var o = protocol.Obj.init(a);
+        try o.str(a, "instance", Fixture.name);
+        try o.str(a, "name", proc_name);
+        try o.boolean(a, "agent", true);
+        try o.put(a, "argv", .{ .array = .init(a) });
+        try o.put(a, "pty", pty.value());
+        return try w.call(a, .proc_start, o.value()) orelse error.TestUnexpectedResult;
+    }
+
+    fn attach(w: *Wire, a: std.mem.Allocator, serial: u64) !?protocol.Response {
+        var o = protocol.Obj.init(a);
+        try o.str(a, "instance", Fixture.name);
+        try o.str(a, "proc", proc_name);
+        try o.int(a, "serial", serial);
+        return w.call(a, .proc_attach, o.value());
+    }
+};
+
+test "pecks interactive: a reconnect's answer names the Claude it found, not what takes the name later" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.ar.allocator();
+    const e = try f.addEntry(try f.newLive());
+    e.serial = 7;
+    var w: Wire = undefined;
+    try w.init(&f);
+    defer w.deinit();
+
+    const first = try w.start(a);
+    if (first.@"error") |err| {
+        std.debug.print("reconnect answered {s}: {s}\n", .{ err.code, err.message });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(@as(?u64, 7), protocol.getU64(first.result.?, "serial"));
+    try testing.expectEqual(@as(?bool, true), protocol.getBool(first.result.?, "reconnected"));
+
+    // Claude is replaced before the attach: the old serial reaches nothing.
+    e.serial = 8;
+    const stale = (try w.attach(a, 7)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(protocol.code.not_found, stale.@"error".?.code);
+    try testing.expectEqual(@as(u32, 0), e.attached);
+}
+
+test "pecks interactive: an attach that cannot wake Claude is refused and not counted" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const name = Fixture.name;
+    const e = try f.addEntry(try f.newLive());
+    e.serial = 7;
+    const l = e.live.?;
+
+    // The instance's group and Claude's leaf under it, both as directories.
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    const g = try modules.fakeGroup(a, root, "cg-live", 0);
+    const leaf = try modules.fakeGroup(a, root, "cg-live-leaf", 0);
+    const Set = struct {
+        fn frozen(al: std.mem.Allocator, dir: []const u8, bit: bool, events: bool) !void {
+            const io = testing.io;
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(al, &.{ dir, "cgroup.freeze" }), .data = if (bit) "1\n" else "0\n" });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(al, &.{ dir, "cgroup.events" }), .data = if (events) "populated 1\nfrozen 1\n" else "populated 1\nfrozen 0\n" });
+        }
+    };
+    try Set.frozen(a, g.path, true, true);
+    try Set.frozen(a, leaf.path, true, true);
+    try m.trackGroup(name, g);
+    e.cg_fd = leaf.fd;
+    try m.park.recs.put(m.gpa, try m.gpa.dupe(u8, name), .{ .stage = .parked });
+    l.idle.stage = .frozen;
+    try testing.expect(turn_mod.setMarker(m, name, idle_marker, true));
+
+    var w: Wire = undefined;
+    try w.init(&f);
+    defer w.deinit();
+
+    // The parked instance does not thaw.
+    m.park.fail_thaw = true;
+    const parked = (try w.attach(a, 7)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(protocol.code.invalid_state, parked.@"error".?.code);
+    try testing.expect(std.mem.indexOf(u8, parked.@"error".?.message, "could not be woken") != null);
+    try testing.expectEqual(@as(u32, 0), e.attached);
+    try testing.expectEqual(@as(usize, 0), w.srv.attaches.items.len);
+    // Nothing of Claude's own freeze was touched.
+    try testing.expectEqual(peck_idle.Stage.frozen, l.idle.stage);
+
+    // It thaws, but Claude's own leaf stays frozen.
+    m.park.fail_thaw = false;
+    try Set.frozen(a, g.path, false, false);
+    const idle = (try w.attach(a, 7)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(protocol.code.invalid_state, idle.@"error".?.code);
+    try testing.expect(std.mem.indexOf(u8, idle.@"error".?.message, "Claude could not be woken") != null);
+    try testing.expectEqual(@as(u32, 0), e.attached);
+    try testing.expectEqual(@as(usize, 0), w.srv.attaches.items.len);
+    try testing.expectEqual(peck_idle.Stage.frozen, l.idle.stage);
+    try testing.expect(turn_mod.hasMarker(m, name, idle_marker));
+
+    // The leaf thaws: the same Claude is attached.
+    try Set.frozen(a, leaf.path, true, false);
+    try testing.expect((try w.attach(a, 7)) == null);
+    try testing.expectEqual(@as(u32, 1), e.attached);
+    try testing.expectEqual(@as(usize, 1), w.srv.attaches.items.len);
+    try testing.expectEqual(peck_idle.Stage.awake, l.idle.stage);
+    try testing.expect(!turn_mod.hasMarker(m, name, idle_marker));
+}
+
+test "pecks x4: a request that arrives as Claude is being frozen keeps it awake" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const name = Fixture.name;
+    const l = try f.newLive();
+    const e = try f.addEntry(l);
+
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    var g = try modules.fakeGroup(a, root, "cg-x4", 0);
+    // A freeze (unlike a thaw) first checks that the daemon is not inside the
+    // group, by reading its own cgroup under the real mount. Nothing is written
+    // there: the freeze itself goes to the leaf's directory.
+    const mount = linux.open("/sys/fs/cgroup", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(mount) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.close(@intCast(mount));
+    g.mount_fd = @intCast(mount);
+    const leaf = try modules.fakeGroup(a, root, "cg-x4-leaf", 0);
+    const Leaf = struct {
+        fn set(al: std.mem.Allocator, dir: []const u8, file: []const u8, data: []const u8) !void {
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(al, &.{ dir, file }), .data = data });
+        }
+        fn asked(al: std.mem.Allocator, dir: []const u8) !u8 {
+            const path = try std.fs.path.join(al, &.{ dir, "cgroup.freeze" });
+            return (try std.Io.Dir.cwd().readFileAlloc(testing.io, path, al, .limited(8)))[0];
+        }
+    };
+    try Leaf.set(a, leaf.path, "cgroup.freeze", "0\n");
+    try Leaf.set(a, leaf.path, "cgroup.events", "populated 1\nfrozen 0\n");
+    try Leaf.set(a, leaf.path, "cgroup.procs", "4242\n");
+    try m.trackGroup(name, g);
+    e.cg_fd = leaf.fd;
+    e.pid = 4242;
+    l.idle.seen_client = true;
+    const requests = &l.gw.?.usage.requests;
+    l.idle.requests = requests.load(.acquire);
+
+    // Accepted after the look that found Claude idle, before the freeze.
+    const Arrive = struct {
+        fn request(gw: *gateway.Gateway) void {
+            _ = gw.usage.requests.fetchAdd(1, .release);
+        }
+    };
+    on_marked = Arrive.request;
+    defer on_marked = null;
+    idleTick(m, e);
+    try testing.expect(!turn_mod.hasMarker(m, name, idle_marker));
+    try testing.expectEqual(@as(u8, '0'), try Leaf.asked(a, leaf.path));
+    try testing.expectEqual(peck_idle.Stage.awake, l.idle.stage);
+
+    // Nothing arrives: the freeze is asked for, with its marker.
+    on_marked = null;
+    l.idle.since_ms = 0;
+    l.idle.requests = requests.load(.acquire);
+    idleTick(m, e);
+    try testing.expect(turn_mod.hasMarker(m, name, idle_marker));
+    try testing.expectEqual(@as(u8, '1'), try Leaf.asked(a, leaf.path));
+
+    // One accepted before the kernel confirms the freeze: thawed, marker gone.
+    try Leaf.set(a, leaf.path, "cgroup.events", "populated 1\nfrozen 1\n");
+    _ = requests.fetchAdd(1, .release);
+    idleTick(m, e);
+    try testing.expect(!turn_mod.hasMarker(m, name, idle_marker));
+    try testing.expectEqual(@as(u8, '0'), try Leaf.asked(a, leaf.path));
+    try testing.expectEqual(peck_idle.Stage.awake, l.idle.stage);
+}
+
+test "pecks interactive: an eviction inside the wake is a refusal, and the freed Claude is not touched" {
+    const Evict = struct {
+        fn gone(m: *Modules, instance: []const u8) void {
+            proc_mod.stopInstance(m, instance);
+        }
+        fn replaced(m: *Modules, instance: []const u8) void {
+            proc_mod.find(m, instance, proc_name).?.serial += 1;
+        }
+    };
+    for ([_]*const fn (*Modules, []const u8) void{ Evict.gone, Evict.replaced }) |hook| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const m = f.m;
+        const a = f.ar.allocator();
+        const name = Fixture.name;
+        const e = try f.addEntry(try f.newLive());
+        e.serial = 7;
+
+        const root = std.fs.path.dirname(m.paths.data_dir).?;
+        const g = try modules.fakeGroup(a, root, "cg-evict", 0);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cgroup.freeze" }), .data = "0\n" });
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cgroup.events" }), .data = "populated 1\nfrozen 0\n" });
+        try m.trackGroup(name, g);
+        try m.park.recs.put(m.gpa, try m.gpa.dupe(u8, name), .{ .stage = .parked });
+        m.park.after_plan = hook;
+
+        const why = wake(m, a, name) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(gone_msg, why);
+    }
+}
+
+test "pecks interactive: counts a failed save could not write carry over to the next gateway" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const name = Fixture.name;
+    const l = try f.newLive();
+    defer l.destroy(m.gpa);
+    const day = l.inst_day;
+    // On disk: the instance at 500, the session at 1/100/10 and 110 today.
+    try testing.expect(l.record(m, .{ .day = day }));
+    // A directory where each temporary file goes: the writes fail, and the
+    // old files stay readable.
+    const blocks = [_][*:0]const u8{ "instances/" ++ name ++ "/usage.json.tmp", "instances/" ++ name ++ "/sessions/default.json.tmp" };
+    for (blocks) |p| try testing.expectEqual(.SUCCESS, linux.errno(linux.mkdirat(m.data_fd, p, 0o700)));
+    const u: Snapshot = .{ .requests = 2, .input_tokens = 30, .output_tokens = 7, .day = day, .day_tokens = 37 };
+    l.handOver(m, u);
+    for (blocks) |p| try testing.expectEqual(.SUCCESS, linux.errno(linux.unlinkat(m.data_fd, p, linux.AT.REMOVEDIR)));
+    // The next gateway has counted nothing; the tick saves what was kept.
+    try testing.expect(!std.meta.eql(l.saved, Snapshot{ .day = day }));
+    try testing.expect(l.record(m, .{ .day = day }));
+    var got = session_mod.read(m, a, name, "default").?;
+    try testing.expectEqual(@as(u64, 3), got.usage_requests);
+    try testing.expectEqual(@as(u64, 130), got.usage_input_tokens);
+    try testing.expectEqual(@as(u64, 17), got.usage_output_tokens);
+    try testing.expectEqual(@as(u64, 147), got.usage_day_tokens);
+    try testing.expectEqual(@as(u64, 537), session_mod.instDayTokens(m, a, name, day));
+    // A second replacement, this one saved at once: nothing counts twice.
+    l.handOver(m, u);
+    try testing.expect(l.record(m, .{ .day = day }));
+    got = session_mod.read(m, a, name, "default").?;
+    try testing.expectEqual(@as(u64, 5), got.usage_requests);
+    try testing.expectEqual(@as(u64, 184), got.usage_day_tokens);
+    try testing.expectEqual(@as(u64, 574), session_mod.instDayTokens(m, a, name, day));
+    // The day changed before the replacement: yesterday's tokens are not
+    // today's, the totals keep them.
+    l.inst_day = day - 1;
+    l.base.usage_day = day - 1;
+    l.handOver(m, .{ .requests = 1, .input_tokens = 5, .day = day - 1, .day_tokens = 5 });
+    try testing.expectEqual(day, l.inst_day);
+    try testing.expectEqual(@as(u64, 0), l.inst_day_base);
+    try testing.expect(l.record(m, .{ .day = day }));
+    got = session_mod.read(m, a, name, "default").?;
+    try testing.expectEqual(@as(u64, 6), got.usage_requests);
+    try testing.expectEqual(@as(u64, 165), got.usage_input_tokens);
+    try testing.expectEqual(@as(u64, 24), got.usage_output_tokens);
+    try testing.expectEqual(@as(u64, 0), got.usage_day_tokens);
 }

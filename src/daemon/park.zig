@@ -74,6 +74,8 @@ pub const Park = struct {
     freeze_fn: *const fn (cgroup.Group, u32) cgroup.Error!void = cgroup.freeze,
     fail_thaw: bool = false,
     fail_marker: bool = false,
+    /// Runs after a wake's memory plan, which may stop instances.
+    after_plan: ?*const fn (*Modules, []const u8) void = null,
 
     pub fn deinit(self: *Park, gpa: std.mem.Allocator) void {
         var it = self.recs.keyIterator();
@@ -381,6 +383,7 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, name: []const u8, why: []const u8
     const r_stage = prev.stage;
     m.park.recs.getPtr(name).?.stage = .live;
     const planned = m.replan(a);
+    if (m.park.after_plan) |hook| hook(m, name);
     const r = m.park.recs.getPtr(name) orelse return .not_parked;
     r.stage = r_stage;
     const g = m.groupFor(name) orelse {
@@ -425,13 +428,20 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, name: []const u8, why: []const u8
 /// Before anything is launched in `name`'s group (exec, turn, resume): a parked instance is woken, and the group must then be
 /// verifiably running (cgroup.freeze 0 and cgroup.events frozen 0).
 /// Returns the refusal, or null when a launch may go ahead.
+///
+/// A wake plans memory again, and that plan may evict this instance or add
+/// others. A `*cgroup.Group` taken before this call must be looked up again.
 pub fn ensureLaunchable(m: *Modules, a: std.mem.Allocator, name: []const u8, why: []const u8) ?[]const u8 {
+    const had_group = m.groupFor(name) != null;
     switch (wake(m, a, name, why)) {
         .failed => |reason| return std.fmt.allocPrint(a, "instance could not be woken: {s}; nothing was started. Retry, or see `pelican status {s}`", .{ reason, name }) catch "instance could not be woken",
         .storage_holds => return std.fmt.allocPrint(a, "instance '{s}' is still frozen by its storage limit; free space or raise instance.storage_max (see `pelican status {s}`)", .{ name, name }) catch "instance still frozen by its storage limit",
         .not_parked, .woken => {},
     }
-    const g = m.groupFor(name) orelse return null;
+    const g = m.groupFor(name) orelse {
+        if (!had_group) return null;
+        return std.fmt.allocPrint(a, "instance '{s}' was stopped for memory while it was waking; nothing was started, try again", .{name}) catch "instance was stopped for memory; try again";
+    };
     if (kernelState(g.*) != .thawed)
         return std.fmt.allocPrint(a, "instance could not be woken: its cgroup is frozen ({s}); nothing was started", .{if (storageHolds(m, name)) "storage limit" else if (m.park.holds(name)) "parked" else "frozen by someone else; not ours to thaw"}) catch "instance could not be woken: its cgroup is frozen";
     return null;
@@ -562,6 +572,31 @@ test "wake: a failed thaw is an error; exec, resume and launches refuse; still p
     try std.testing.expect(!t.m.park.holds("w"));
     try std.testing.expectEqualStrings("0", t.get("cgroup.freeze"));
     try std.testing.expect(justWoken(t.m, "w", loop_mod.wallMs()));
+}
+
+test "pecks park: an eviction inside a wake refuses what asked for it" {
+    const Evict = struct {
+        fn now(m: *Modules, instance: []const u8) void {
+            var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer ar.deinit();
+            _ = m.hibernate(ar.allocator(), instance);
+        }
+    };
+    // A launch (turn, exec) and a named process: the latter has its own checks.
+    for ([_]bool{ false, true }) |named| {
+        var t = try T.init(false);
+        defer t.deinit();
+        const a = t.ar.allocator();
+        t.m.rung = .light;
+        t.parked(.parked);
+        t.m.park.after_plan = Evict.now;
+        const msg = if (named)
+            (t.m.envRefusal(a, "w", "proc.start") orelse return error.TestUnexpectedResult).message
+        else
+            ensureLaunchable(t.m, a, "w", "exec") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, msg, "stopped for memory") != null);
+        try std.testing.expect(t.m.groupFor("w") == null);
+    }
 }
 
 test "launch: a group frozen by someone else is refused (cgroup.freeze or events frozen)" {
