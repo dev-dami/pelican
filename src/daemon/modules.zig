@@ -3984,8 +3984,8 @@ pub const Modules = struct {
         // `<id>.*` of an existing instance is the daemon's space. Its owner
         // and admins (who may see it exists) are refused; anyone else gets
         // the answer a free topic gets, so the refusal never tells them a
-        // name is taken, but the event stays theirs alone: not journaled,
-        // no actions, delivered only back to them.
+        // name is taken, but the event stays theirs alone: journaled as
+        // `scoped_event` and delivered only back to them.
         const head = protocol.topicHead(topic);
         const exists = head.len < topic.len and (self.owners.contains(head) or (if (self.st.get(head)) |_| true else |_| false));
         if (exists) {

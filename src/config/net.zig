@@ -345,7 +345,7 @@ pub fn defProblem(arena: std.mem.Allocator, d: NetworkDef) error{OutOfMemory}!?P
     if (d.owners.len > 0 and d.name.len == 0)
         return .{ .key = "instance.network.owners", .msg = "[instance.network]: owners applies to named networks only (the default policy is everyone's)" };
     if (d.mode == .host and d.name.len > 0)
-        return .{ .key = try std.fmt.allocPrint(arena, "{s}.mode", .{keyp}), .msg = try std.fmt.allocPrint(arena, "{s}: mode = \"host\" is not allowed in a named network (profiles and spawn may not reach the host network namespace); only the operator default [instance.network] (or the legacy [security] network = \"host\") can choose it", .{label}) };
+        return .{ .key = try std.fmt.allocPrint(arena, "{s}.mode", .{keyp}), .msg = try std.fmt.allocPrint(arena, "{s}: mode = \"host\" is not allowed in a named network (spawn may not reach the host network namespace); only the operator default [instance.network] (or the legacy [security] network = \"host\") can choose it", .{label}) };
     if (d.outbound == .allowlist and d.allow.len == 0)
         return .{ .key = try std.fmt.allocPrint(arena, "{s}.allow", .{keyp}), .msg = try std.fmt.allocPrint(arena, "{s}: outbound = \"allowlist\" needs a non-empty allow list", .{label}) };
     var bad: []const u8 = "";

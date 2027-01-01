@@ -1126,6 +1126,15 @@ test "the scheduler keeps its resource controls and takes no policy selector" {
     try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "unknown") != null);
 }
 
+test "a host-mode named network is refused without mentioning removed profiles" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var d: c.Diag = .{};
+    try t.expectError(error.InvalidConfig, c.parseDiag(ar.allocator(), "[networks.lan]\nmode = \"host\"\n", &d));
+    try t.expect(std.mem.indexOf(u8, d.msg, "spawn may not reach the host") != null);
+    try t.expect(std.mem.indexOf(u8, d.msg, "profile") == null);
+}
+
 test "c4-gc: [gc] defaults, parse, validation, round trip" {
     var f = Fx.init();
     defer f.deinit();
