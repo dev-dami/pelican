@@ -1125,7 +1125,8 @@ forgetting() {
   tree_now="$(P 'git -C /workspace rev-parse "refs/peck/base^{tree}"' 2>&1)"
   released_rm "the held rm goes on and finishes"
   same "rm keeps the records the new run wrote" "$base_now|$tree_now|none" "$(recorded base)|$(recorded trees)|$(recorded pending)"
-  [[ "$(recorded trees)" != *"$out"* ]] && ok "the old settle trace is gone" || notok "the old settle trace is still there"
+  [[ -s $(rec trees) && "$(recorded trees)" != *"$out"* ]] && ok "the old settle trace is gone" \
+    || { notok "the old settle trace is still there"; diag "$(cat "$(rec trees)")"; }
   C diff >"$work/diff.out" 2>"$work/diff.err"; rc=$?
   [[ $rc -eq 0 ]] && grep -q '^+new peck$' "$work/diff.out" && ok "diff brings back the new peck's work after rm" \
     || { notok "diff after the held rm (got $rc)"; diag "$(cat "$work/diff.err")"; }
