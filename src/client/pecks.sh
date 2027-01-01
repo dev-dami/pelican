@@ -486,7 +486,9 @@ snapshot() {
 	(
 		GIT_OBJECT_DIRECTORY=$bare/objects
 		export GIT_OBJECT_DIRECTORY
-		set -- "$tree" -m 'pelican: snapshot of the working tree'
+		# Each copy gets an ID of its own, also of the same files in the same
+		# second: the records tell one copy from another by it.
+		set -- "$tree" -m 'pelican: snapshot of the working tree' -m "copy ${tmp##*.}"
 		[ -z "$parent" ] || set -- "$@" -p "$parent"
 		# The peck takes its commit identity from this commit.
 		GIT_AUTHOR_NAME=$who GIT_AUTHOR_EMAIL=$mail GIT_COMMITTER_NAME=$who GIT_COMMITTER_EMAIL=$mail
@@ -554,6 +556,24 @@ settle() {
 	[ -n "$1" ] || return 0
 	lock
 	settle_locked "$1"
+	unlock
+}
+
+# The copy sent as commit $1 was refused: the peck holds the one sent as $2. The
+# refused one's pending line goes, or it would pass for what the peck has. Only a
+# recorded copy is believed, as the peck may name any commit.
+drop_refused() {
+	lock
+	if [ -n "$2" ] && [ -e "$pending_file" ] && is_base "$2"; then
+		found=0
+		grep -v "^$1 " "$pending_file" >"$tmp/pending.left" || found=$?
+		[ "$found" -le 1 ] || die "cannot read $pending_file"
+		if [ -s "$tmp/pending.left" ]; then
+			save_text "$pending_file" "$tmp/pending.left" || die "cannot write $pending_file"
+		else
+			rm -f -- "$pending_file" || die "cannot remove $pending_file"
+		fi
+	fi
 	unlock
 }
 
@@ -704,6 +724,7 @@ cmd_run() {
 				exit 1
 			fi
 			settle "$peck_base"
+			[ "$peck_base" = "$snap" ] || drop_refused "$snap" "$peck_base"
 		fi
 	elif [ ! -e "$pending_file" ] && [ ! -e "$base_file" ]; then
 		say "no record of what was sent to peck $id; diff and apply will not work from here."

@@ -930,33 +930,49 @@ for t in idleA idleC idleD idleKILL; do check "idle: the raw PTY output of $t ho
 check "idle: no writable file of the peck holds the key" scan_files $(peck_dirs "$inst")
 # ---- a key replaced while usage cannot be saved: nothing is lost -----------
 idir="$PELICAN_DATA_DIR/instances/$inst"
-day_tokens() { jq -r '.day_tokens' "$idir/usage.json"; }
+# The day and its count, from one reading.
+day_usage() { jq -r '"\(.day) \(.day_tokens)"' "$idir/usage.json"; }
 sess_requests() { jq -r '.usage_requests' "$idir/sessions/default.json"; }
 logged() { tail -n "+$((mark + 1))" "$logf" | grep -aq "$1"; }
-q="$work/rot-q"; rm -f "$q"
-check "rotate: peck open wakes the peck" wake_peck
-driver_start rot 24 80 "$(jq -cn --arg q "$q" '{argv:[], steps:['"$ready_step"', {op:"sendfile", path:$q, secs:120, settle:1.0},
-    {op:"linger", secs:180}]}')"
-check "rotate: Claude is live with a client" driver_step_ok rot 0 150 || driver_diag rot
-sleep 8
-before="$(day_tokens)" rbefore="$(sess_requests)" mark="$(wc -l <"$logf")"
-mkdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
-off="$(reqoff)"; printf '%s\n' "pecks-rotate-$$" >"$q"
-check "rotate: a request is made while usage cannot be saved" poll 60 reqs_since_have "$off" "pecks-rotate-$$" || driver_diag rot
-check "rotate: the save fails" poll 30 logged "cannot save the instance's token count"
-sleep 3
-printf '%s-next\n' "$KEY" >"$work/etc/claude.key"
-check "rotate: the gateway is replaced for the new key" poll 30 logged 'the key or grants changed'
-rmdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
-sleep 8
-after="$(day_tokens)" rafter="$(sess_requests)"
-check "rotate: the day's tokens from before the change are saved ($before -> $after)" test "$after" -ge "$((before + 150))"
-check "rotate: and the session's requests ($rbefore -> $rafter)" test "$rafter" -gt "$rbefore"
-sleep 6
-check "rotate: nothing is counted again later" test "$(day_tokens) $(sess_requests)" = "$after $rafter"
-printf '%s\n' "$KEY" >"$work/etc/claude.key"
-kill_client rot
-driver_done rot 60
+# One pass. False when the UTC day changed before the last daily figure was
+# read: the count starts over then, so nothing daily is judged.
+rotate() { # pass number
+  local q="$work/rot-q$1" t="rot$1" msg="pecks-rotate$1-$$"
+  local off day before rbefore after_day after rafter later_day later rlater
+  rm -f "$q"
+  check "rotate: peck open wakes the peck" wake_peck
+  driver_start "$t" 24 80 "$(jq -cn --arg q "$q" '{argv:[], steps:['"$ready_step"', {op:"sendfile", path:$q, secs:120, settle:1.0},
+      {op:"linger", secs:180}]}')"
+  check "rotate: Claude is live with a client" driver_step_ok "$t" 0 150 || driver_diag "$t"
+  sleep 8
+  read -r day before <<<"$(day_usage)"
+  rbefore="$(sess_requests)" mark="$(wc -l <"$logf")"
+  mkdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
+  off="$(reqoff)"; printf '%s\n' "$msg" >"$q"
+  check "rotate: a request is made while usage cannot be saved" poll 60 reqs_since_have "$off" "$msg" || driver_diag "$t"
+  check "rotate: the save fails" poll 30 logged "cannot save the instance's token count"
+  sleep 3
+  printf '%s-next\n' "$KEY" >"$work/etc/claude.key"
+  check "rotate: the gateway is replaced for the new key" poll 30 logged 'the key or grants changed'
+  rmdir "$idir/usage.json.tmp" "$idir/sessions/default.json.tmp"
+  sleep 8
+  read -r after_day after <<<"$(day_usage)"
+  rafter="$(sess_requests)"
+  sleep 6
+  read -r later_day later <<<"$(day_usage)"
+  rlater="$(sess_requests)"
+  printf '%s\n' "$KEY" >"$work/etc/claude.key"
+  kill_client "$t"
+  driver_done "$t" 60
+  [[ $after_day == "$day" && $later_day == "$day" ]] || return 1
+  check "rotate: the day's tokens from before the change are saved ($before -> $after)" test "$after" -ge "$((before + 150))"
+  check "rotate: and the session's requests ($rbefore -> $rafter)" test "$rafter" -gt "$rbefore"
+  check "rotate: nothing is counted again later" test "$later $rlater" = "$after $rafter"
+}
+if ! rotate 1; then
+  diag "rotate: the UTC day changed; once more, from a new baseline"
+  rotate 2 || check "rotate: the UTC day holds still for one pass" false
+fi
 
 mockset "/__set?always=0"
 unset PELICAN_TEST_CLAUDE_IDLE_MS

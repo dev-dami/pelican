@@ -32,6 +32,7 @@ const modules = @import("modules.zig");
 const net_mod = @import("net.zig");
 const park_mod = @import("park.zig");
 const peck_idle = @import("peck_idle.zig");
+const builtin = @import("builtin");
 const test_hooks = @import("build_options").test_hooks;
 const proc_mod = @import("proc.zig");
 const session_mod = @import("session.zig");
@@ -307,18 +308,16 @@ fn leafOf(m: *Modules, e: *const proc_mod.Entry) ?cgroup.Group {
     return g;
 }
 
+/// Unit tests: run as soon as the idle marker has been written.
+var on_marked: ?*const fn (*gateway.Gateway) void = null;
+
 /// Each fast tick, after the entry was pumped.
 pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
     const l = e.live orelse return;
     const gw = l.gw orelse return;
     if (e.exited or !l.idle.seen_client) return;
     const leaf = leafOf(m, e) orelse return;
-    var seen: peck_idle.Seen = .{
-        .attached = e.attached,
-        .output = e.ring.total,
-        .requests = gw.usage.requests.load(.acquire),
-        .busy = gw.busy() or e.inq.items.len > 0,
-    };
+    var seen: peck_idle.Seen = .{ .attached = e.attached, .output = e.ring.total };
     if (e.attached == 0) {
         var pids: [2]linux.pid_t = undefined;
         const in = cgroup.procs(leaf, &pids) catch &.{};
@@ -329,6 +328,10 @@ pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
         seen.cpu_usec = cpu orelse 0;
         seen.frozen = cgroup.isFrozen(leaf) catch false;
     }
+    // The gateway last: a freeze is confirmed only if no request had come in
+    // by the time the kernel said it was frozen.
+    seen.requests = gw.usage.requests.load(.acquire);
+    seen.busy = gw.busy() or e.inq.items.len > 0;
     const now = loop_mod.nowMs();
     switch (l.idle.step(now, seen)) {
         .nothing => {},
@@ -339,7 +342,15 @@ pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
             if (!std.mem.startsWith(u8, bit, "0")) return l.idle.touch(now);
             // On disk before the kernel has the request: the freeze outlives
             // a daemon that dies before confirming it.
-            const why: []const u8 = if (!turn_mod.setMarkerDurable(m, l.instance, idle_marker, true))
+            const marked = turn_mod.setMarkerDurable(m, l.instance, idle_marker, true);
+            if (builtin.is_test) if (on_marked) |run| run(gw);
+            // The gateway accepts on its own thread. A request that came in
+            // since the look above must not be left marked as idle.
+            if (marked and (gw.busy() or gw.usage.requests.load(.acquire) != seen.requests)) {
+                _ = turn_mod.setMarkerDurable(m, l.instance, idle_marker, false);
+                return l.idle.touch(now);
+            }
+            const why: []const u8 = if (!marked)
                 "cannot record it"
             else if (cgroup.freezeStart(leaf)) |_| {
                 if (test_hooks) crashAt(m, "claude-freeze");
@@ -1472,6 +1483,74 @@ test "pecks interactive: an attach that cannot wake Claude is refused and not co
     try testing.expectEqual(@as(usize, 1), w.srv.attaches.items.len);
     try testing.expectEqual(peck_idle.Stage.awake, l.idle.stage);
     try testing.expect(!turn_mod.hasMarker(m, name, idle_marker));
+}
+
+test "pecks x4: a request that arrives as Claude is being frozen keeps it awake" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const m = f.m;
+    const a = f.ar.allocator();
+    const name = Fixture.name;
+    const l = try f.newLive();
+    const e = try f.addEntry(l);
+
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    var g = try modules.fakeGroup(a, root, "cg-x4", 0);
+    // A freeze (unlike a thaw) first checks that the daemon is not inside the
+    // group, by reading its own cgroup under the real mount. Nothing is written
+    // there: the freeze itself goes to the leaf's directory.
+    const mount = linux.open("/sys/fs/cgroup", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(mount) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.close(@intCast(mount));
+    g.mount_fd = @intCast(mount);
+    const leaf = try modules.fakeGroup(a, root, "cg-x4-leaf", 0);
+    const Leaf = struct {
+        fn set(al: std.mem.Allocator, dir: []const u8, file: []const u8, data: []const u8) !void {
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(al, &.{ dir, file }), .data = data });
+        }
+        fn asked(al: std.mem.Allocator, dir: []const u8) !u8 {
+            const path = try std.fs.path.join(al, &.{ dir, "cgroup.freeze" });
+            return (try std.Io.Dir.cwd().readFileAlloc(testing.io, path, al, .limited(8)))[0];
+        }
+    };
+    try Leaf.set(a, leaf.path, "cgroup.freeze", "0\n");
+    try Leaf.set(a, leaf.path, "cgroup.events", "populated 1\nfrozen 0\n");
+    try Leaf.set(a, leaf.path, "cgroup.procs", "4242\n");
+    try m.trackGroup(name, g);
+    e.cg_fd = leaf.fd;
+    e.pid = 4242;
+    l.idle.seen_client = true;
+    const requests = &l.gw.?.usage.requests;
+    l.idle.requests = requests.load(.acquire);
+
+    // Accepted after the look that found Claude idle, before the freeze.
+    const Arrive = struct {
+        fn request(gw: *gateway.Gateway) void {
+            _ = gw.usage.requests.fetchAdd(1, .release);
+        }
+    };
+    on_marked = Arrive.request;
+    defer on_marked = null;
+    idleTick(m, e);
+    try testing.expect(!turn_mod.hasMarker(m, name, idle_marker));
+    try testing.expectEqual(@as(u8, '0'), try Leaf.asked(a, leaf.path));
+    try testing.expectEqual(peck_idle.Stage.awake, l.idle.stage);
+
+    // Nothing arrives: the freeze is asked for, with its marker.
+    on_marked = null;
+    l.idle.since_ms = 0;
+    l.idle.requests = requests.load(.acquire);
+    idleTick(m, e);
+    try testing.expect(turn_mod.hasMarker(m, name, idle_marker));
+    try testing.expectEqual(@as(u8, '1'), try Leaf.asked(a, leaf.path));
+
+    // One accepted before the kernel confirms the freeze: thawed, marker gone.
+    try Leaf.set(a, leaf.path, "cgroup.events", "populated 1\nfrozen 1\n");
+    _ = requests.fetchAdd(1, .release);
+    idleTick(m, e);
+    try testing.expect(!turn_mod.hasMarker(m, name, idle_marker));
+    try testing.expectEqual(@as(u8, '0'), try Leaf.asked(a, leaf.path));
+    try testing.expectEqual(peck_idle.Stage.awake, l.idle.stage);
 }
 
 test "pecks interactive: an eviction inside the wake is a refusal, and the freed Claude is not touched" {
