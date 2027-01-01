@@ -231,9 +231,13 @@ pub const Input = struct {
     /// Set by the owner to end the thread before joining it.
     stop: std.atomic.Value(bool) = .init(false),
     in_fd: i32 = 0,
-    /// Bytes read before a detach that the daemon would not take. Read only
-    /// once `detached` is.
+    /// Bytes read that the daemon would not take. Read only once `detached`
+    /// is, or once the thread is joined.
     unsent: usize = 0,
+    /// The thread has reported `unsent` itself. Read as `unsent` is.
+    told: bool = false,
+    /// Where it reports that.
+    err_fd: i32 = 2,
     /// How long to wait before asking again after the daemon refused input
     /// before taking any byte (Claude had not woken yet, or its process had
     /// gone): a second, so a passing refusal is not a busy loop.
@@ -275,9 +279,9 @@ pub const Input = struct {
 
     /// One `proc.input`: how many bytes of `data` the daemon took.
     /// error.Refused: it said no before taking any byte (Claude has not woken
-    /// yet, or the process has gone); the bytes are still wanted.
-    /// error.Gone: the process is gone, so nothing more is sent (the attach
-    /// stream reports how it ended).
+    /// yet, or the process is about to be restarted); the bytes are still wanted.
+    /// error.Gone: the process takes no more input, ever (it is gone, or its
+    /// stdin is), so nothing more is sent.
     /// error.Unclear: any other refusal. The bytes may have been taken, so
     /// they cannot go again, and typing on past them would lose input.
     fn sendSome(in: *Input, a: std.mem.Allocator, data: []const u8) !usize {
@@ -306,7 +310,17 @@ pub const Input = struct {
             if (n == 0) break;
             off += n;
         }
-        in.unsent = data.len - off;
+        in.unsent += data.len - off;
+    }
+
+    /// For piped input, which may have no detach to be told at: the attach
+    /// stays open for as long as the process runs.
+    fn tellUnsent(in: *Input) void {
+        if (in.unsent == 0 or !writable(in.err_fd)) return;
+        var buf: [128]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "pelican term: {d} bytes were not sent: the process takes no more input.\r\n", .{in.unsent}) catch return;
+        _ = linux.write(in.err_fd, line.ptr, line.len);
+        in.told = true;
     }
 
     /// The input thread. Typed input is always read, however far behind the
@@ -346,9 +360,10 @@ pub const Input = struct {
                     // order, and go again after a pause instead of being
                     // dropped.
                     error.Refused => again_at = nowMs() + in.retry_ms,
-                    // The attach stream reports how it ended.
+                    // From here on input is read only to be counted.
                     error.Gone => {
                         refused = true;
+                        in.unsent += pending.items.len - off;
                         off = pending.items.len;
                     },
                     // A lost daemon, or an answer that does not say whether
@@ -367,7 +382,9 @@ pub const Input = struct {
                 }
             } else if (ended and off == pending.items.len) {
                 // The end of input goes once what was held has been taken.
-                return in.sendEof(a);
+                if (!refused) return in.sendEof(a);
+                if (!in.tty) in.tellUnsent();
+                return;
             } else if (nowMs() - last_call >= keepalive_ms) {
                 _ = in.c.call(a, .ping, protocol.Obj.init(a).value()) catch return in.loseDaemon();
                 last_call = nowMs();
@@ -397,7 +414,8 @@ pub const Input = struct {
                 return in.detach();
             }
             const typed = if (in.tty) key.find(buf[0..n]) else null;
-            if (!refused) pending.appendSlice(in.gpa, buf[0 .. typed orelse n]) catch return in.loseDaemon();
+            const got = buf[0 .. typed orelse n];
+            if (refused) in.unsent += got.len else pending.appendSlice(in.gpa, got) catch return in.loseDaemon();
             if (typed != null) {
                 in.flush(pending.items[off..]);
                 return in.detach();
@@ -428,9 +446,10 @@ const send_max = 16 * 1024;
 const held_max = 256 * 1024;
 
 /// Whether the daemon answers `code` before it takes any of the bytes, so the
-/// same bytes may be sent again. `invalid_state` is a failed wake, or a process
-/// that exited (then it keeps failing until the attach ends). `internal` can
-/// come after the bytes were taken, so sending again could type the line twice.
+/// same bytes may be sent again. `invalid_state` is what may pass: a failed
+/// wake, or a service about to be restarted (what is for good is `not_found`).
+/// `internal` can come after the bytes were taken, so sending again could type
+/// the line twice.
 fn beforeAnyByte(code: []const u8) bool {
     return std.mem.eql(u8, code, protocol.code.invalid_state);
 }
@@ -561,13 +580,9 @@ pub fn cmdTerm(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var in: Input = .{ .c = &cb, .gpa = ctx.gpa, .inst = inst, .proc = proc, .serial = serial, .attach_fd = ca.fd, .tty = tty, .sent_size = winSize(0) };
     var out = Output.open(1, &in.detached);
     defer out.close();
-    const th = try std.Thread.spawn(.{}, Input.run, .{&in});
+    var th: ?std.Thread = try std.Thread.spawn(.{}, Input.run, .{&in});
     // `in` and `cb` live on this frame: the thread is gone before they are.
-    defer {
-        in.stop.store(true, .release);
-        _ = linux.shutdown(cb.fd, linux.SHUT.RDWR);
-        th.join();
-    }
+    defer stopInput(&in, cb.fd, &th);
     var o = protocol.Obj.init(a);
     try o.str(a, "instance", inst);
     try o.str(a, "proc", proc);
@@ -578,7 +593,7 @@ pub fn cmdTerm(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const r = res_ catch |e| {
         if (in.detached.load(.acquire) and !in.lost.load(.acquire)) {
             if (writable(2)) try ctx.err.print("\r\n[pelican term: detached; reattach with: pelican term {s} {s}]\n", .{ inst, proc });
-            if (in.unsent > 0 and writable(2)) try ctx.err.print("pelican term: the last {d} bytes you typed were not sent.\n", .{in.unsent});
+            if (in.unsent > 0 and !in.told and writable(2)) try ctx.err.print("pelican term: the last {d} bytes you typed were not sent.\n", .{in.unsent});
             return 0;
         }
         try ctx.err.print("\r\npelican term: {s}\n", .{@errorName(e)});
@@ -590,7 +605,18 @@ pub fn cmdTerm(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     }
     const res = r.result orelse return 0;
     const code = protocol.getU64(res, "exit_code") orelse 0;
+    // The count is the thread's until it has ended.
+    stopInput(&in, cb.fd, &th);
+    if (in.unsent > 0 and !in.told and writable(2)) try ctx.err.print("pelican term: {d} bytes were not sent: the process takes no more input.\n", .{in.unsent});
     return @intCast(@min(code, 255));
+}
+
+fn stopInput(in: *Input, fd: i32, th: *?std.Thread) void {
+    const t = th.* orelse return;
+    in.stop.store(true, .release);
+    _ = linux.shutdown(fd, linux.SHUT.RDWR);
+    t.join();
+    th.* = null;
 }
 
 test "pecks term: the alternate screen is tracked, so a detach can leave it" {
@@ -758,6 +784,42 @@ test "pecks term: a not-found refusal still stops sending" {
     try std.testing.expectEqual(@as(usize, 1), d.data_requests);
     try std.testing.expectEqual(@as(usize, 0), d.got.items.len);
     try std.testing.expect(!in.lost.load(.acquire));
+}
+
+test "pecks term: stdin gone for good drains piped input and counts what was not sent" {
+    var sv: [2]i32 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)));
+    defer _ = linux.close(sv[1]);
+    var d: FakeInput = .{ .fd = sv[1], .refuse_code = protocol.code.not_found, .refusals = 1 };
+    defer d.got.deinit(std.testing.allocator);
+    const dh = try std.Thread.spawn(.{}, FakeInput.serve, .{&d});
+    defer dh.join();
+    var c: Client = .{ .io = std.testing.io, .fd = sv[0], .buf_gpa = std.testing.allocator };
+    defer c.close();
+    // More than is ever held, so that it must all be read to reach the end.
+    const rc = linux.memfd_create("piped", linux.MFD.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const total = held_max + 2 * send_max;
+    for (0..total / 16) |_| writeAllTest(fd, "sixteen bytes..\n");
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)));
+    var pv: [2]i32 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&pv, .{ .CLOEXEC = true })));
+    defer _ = linux.close(pv[0]);
+    var in: Input = .{ .c = &c, .gpa = std.testing.allocator, .inst = "w", .proc = "svc", .serial = 7, .attach_fd = sv[0], .tty = false, .in_fd = fd, .err_fd = pv[1] };
+    in.retry_ms = 5;
+    Input.run(&in);
+    _ = linux.close(pv[1]);
+    // Asked once, and every byte accounted for, without ending the session.
+    try std.testing.expectEqual(@as(usize, 1), d.data_requests);
+    try std.testing.expectEqual(@as(usize, total), in.unsent);
+    try std.testing.expect(!in.detached.load(.acquire));
+    try std.testing.expect(!in.lost.load(.acquire));
+    var said: [128]u8 = undefined;
+    const n = linux.read(pv[0], &said, said.len);
+    var want: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "pelican term: {d} bytes were not sent: the process takes no more input.\r\n", .{total}), said[0..n]);
 }
 
 test "pecks term: typed input that cannot be held any longer ends the session" {
