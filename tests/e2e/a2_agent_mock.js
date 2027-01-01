@@ -14,6 +14,15 @@ let BASH_TIMEOUT = 0;
 const PORT = +process.env.PORT || 8787;
 let STREAM_SECS = +process.env.STREAM_SECS || 8;
 const stats = { req: 0, anth: 0, oai: 0, other: 0, open: 0, aborted: 0, done: 0 };
+// jf2-author (GET /__set?hold=1): stream the reply's first text chunk, then
+// hold it open until the client is gone. The reply then ends only when the
+// daemon that asked for it is killed, so a test can order "kill mid-reply"
+// with no sleep; a reply held this way never finishes on its own.
+let HOLD = false;
+async function holdUntilGone(res) {
+  // Bounded so a forgotten hold cannot keep the mock's loop busy forever.
+  for (let i = 0; i < 2400 && !res.destroyed && !res.writableEnded; i++) await sleep(50);
+}
 const log = (...a) => process.env.LOG && console.error(new Date().toISOString(), ...a);
 const WORDS = 'Looking at the repository layout first so I can see what is there before changing anything . '.split(' ');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -62,6 +71,12 @@ async function anthropic(req, res, body) {
   sse(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + Date.now(), type: 'message', role: 'assistant', model,
     content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, output_tokens: 1 } } });
   sse(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+  if (HOLD) {
+    // One chunk, so the CLI's output is cut mid-line; then hold.
+    sse(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: WORDS[0] + ' ' } });
+    await holdUntilGone(res);
+    return;
+  }
   await slowText(res, (t) => sse(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t } }),
     follow ? 1 : STREAM_SECS);
   sse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
@@ -129,6 +144,7 @@ http.createServer((req, res) => {
     if (process.env.URLLOG) { try { fs.appendFileSync(process.env.URLLOG, req.method + ' ' + req.url + '\n'); } catch {} }
     if (req.url.startsWith('/__set?secs=')) { STREAM_SECS = +req.url.split('=')[1]; res.writeHead(200); return res.end('ok'); }
     if (req.url.startsWith('/__set?always=')) { ALWAYS = req.url.endsWith('=1'); res.writeHead(200); return res.end('ok'); }
+    if (req.url.startsWith('/__set?hold=')) { HOLD = req.url.endsWith('=1'); res.writeHead(200); return res.end('ok'); }
     if (req.url.startsWith('/__set?mcp=')) {
       const q = new URLSearchParams(req.url.slice('/__set?'.length));
       MCP = q.get('mcp') || ''; MCP_TEXT = q.get('text') || '';

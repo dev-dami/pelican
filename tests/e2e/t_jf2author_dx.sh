@@ -294,13 +294,15 @@ check "a queued turn got a position update when its place changed" grep -q '\[qu
 mockset "/__set?secs=1"
 
 # --- 8. a killed daemon -------------------------------------------------------
-mockset "/__set?secs=8"
-# stdout and stderr in one file (`>log 2>&1`): the slow text is cut
+# The mock holds this reply open until its client goes away, so the reply
+# cannot finish before the kill even on a fast run: no sleep, the order is
+# certain, and there is never a `[result]` line to hide the loss.
+mockset "/__set?hold=1"
+# stdout and stderr in one file (`>log 2>&1`): the streamed text is cut
 # mid-line, and the error must still start its own line (jf2-root2).
 P turn c2 "killme-$$" >"$work/k.err" 2>&1 &
 kp=$!
-for _ in $(seq 50); do grep -q '\[session\]' "$work/k.err" 2>/dev/null && break; sleep 0.2; done
-sleep 1
+for _ in $(seq 100); do grep -q '^Looking' "$work/k.err" 2>/dev/null && break; sleep 0.1; done
 kill -KILL "$daemon_pid"; wait $kp
 check "a killed daemon: 'lost connection to the daemon', points at status" has_all "$(cat "$work/k.err")" 'lost connection to the daemon \(it stopped or restarted\)' 'pelican status c2' || diag "$(cat "$work/k.err")"
 check "a killed daemon mid-text: the error starts its own line" grep -q '^pelican turn: lost connection' "$work/k.err" || diag "$(cat "$work/k.err")"

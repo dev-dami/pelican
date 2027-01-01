@@ -875,6 +875,12 @@ pub const Modules = struct {
         return self.launch_diag[0..self.launch_diag_len];
     }
 
+    /// The launch diagnostic for a bind source the socket scan could not
+    /// read. A mount below the source (proc is the usual one) is what makes
+    /// the walk fail, so the message says so. Named so its wording is
+    /// unit-tested.
+    pub const bind_source_unreadable = "image '{s}': bind source {s} cannot be read to check for sockets (a mount such as proc below it?); refusing to bind it";
+
     /// Startup: one real launch in the probed rung, from this process
     /// (inside its systemd unit, with its seccomp and mount restrictions),
     /// so `status` reports what the daemon itself gets, not what a shell
@@ -2611,7 +2617,7 @@ pub const Modules = struct {
                         },
                         error.BindSourceHasSocket => self.setLaunchDiag("image '{s}': bind source {s} now holds a socket, fifo or device node (mounts below it included); refusing to bind it", .{ image, failed }),
                         error.BindSourceTooBig => self.setLaunchDiag("image '{s}': bind source {s} is too large or deep to check for sockets (a mount such as proc below it?); refusing to bind it", .{ image, failed }),
-                        error.BindSourceUnreadable => self.setLaunchDiag("image '{s}': bind source {s} cannot be read to check for sockets; refusing to bind it", .{ image, failed }),
+                        error.BindSourceUnreadable => self.setLaunchDiag(bind_source_unreadable, .{ image, failed }),
                         else => {},
                     }
                     return e;
@@ -7796,4 +7802,15 @@ test "jf2-root2: the daemon opens runtime.data_dir from the config and status sh
     // The store lives there; the default dir was never made.
     try cwd.access(io, moved, .{});
     try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fs.path.join(a, &.{ root, "data" }), .{}));
+}
+
+test "jf2-agentpath: an unreadable bind source names proc as the usual cause" {
+    var b: [256]u8 = undefined;
+    const s = try std.fmt.bufPrint(&b, Modules.bind_source_unreadable, .{ "cbind", "/opt/tool/p" });
+    // t_jf2_agentpath.sh check 14 refuses to launch a custom bind image with
+    // a proc mount below its source; the walk fails while reading it, and the
+    // message has to say that a mount (proc) below the source is why.
+    try std.testing.expect(std.mem.indexOf(u8, s, "proc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "/opt/tool/p") != null);
+    try std.testing.expect(std.mem.endsWith(u8, s, "refusing to bind it"));
 }
