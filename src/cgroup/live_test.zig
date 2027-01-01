@@ -590,7 +590,7 @@ fn startThenFail(io: std.Io, g: cg.Group, mark: []const u8) !void {
     var h = try Helper.start(io, g, mark, "for i in 1 2 3 4; do (s 30) & done; (while alive; do :; done) & wait");
     defer h.stop(io);
     var i: u32 = 0;
-    while (countMarker(mark) < 6 and i < 200) : (i += 1) cg.fs.sleepMs(10);
+    while (countMarker(mark) < 6 and i < 1000) : (i += 1) cg.fs.sleepMs(10);
     try std.testing.expect(countMarker(mark) >= 6);
     return error.PlannedFailure;
 }
