@@ -450,6 +450,9 @@ pub const InstOut = struct { report: Report = .{}, skipped: []const u8 = "" };
 fn runInstance(m: *Modules, a: std.mem.Allocator, name: []const u8, dry_run: bool, max_entries: u32) InstOut {
     const meta = m.st.get(name) catch return .{ .skipped = "no such instance" };
     if (meta.state == .destroyed) return .{ .skipped = "destroyed" };
+    // A live Claude records no session id here, so nothing says which
+    // transcript can still be resumed: a peck's are all kept.
+    if (@import("net.zig").isPeck(m, name)) return .{ .skipped = "a peck keeps its conversations" };
     if (m.turns.map.contains(name) or !std.mem.eql(u8, turn_mod.turnState(m, name), "idle"))
         return .{ .skipped = "a turn is running" };
     // Live sessions: every record must be readable, else the live set is

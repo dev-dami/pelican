@@ -253,6 +253,8 @@ pub const Modules = struct {
     cg_gen_next: u64 = 0,
     /// Consecutive failed limit decreases per instance (quarantine).
     limit_fails: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The daemon is stopping: what ends now was not ended by anyone.
+    stopping: bool = false,
     /// Instances re-adopted after a daemon restart: their cgroup and
     /// processes live on, but there is no launch handle (no exec).
     adopted: std.StringHashMapUnmanaged(?*egress.Proxy) = .empty,
@@ -532,11 +534,13 @@ pub const Modules = struct {
         }
         if (settings.probe_rung) m.probeLaunch();
         if (m.networkNote().len > 0) m.say("WARNING: {s}", .{m.networkNote()});
+        interactive.restartLive(m);
         return m;
     }
 
     pub fn deinit(self: *Modules) void {
         // First: live Claude gateways stop and save while everything is open.
+        self.stopping = true;
         interactive.shutdownAll(self);
         net_mod.deinit(self);
         self.reasons.deinit();
@@ -1615,7 +1619,8 @@ pub const Modules = struct {
                     // contradicted by a "daemon restarted" one.
                     .recorded => _ = turn_mod.setMarker(self, id, turn_mod.turn_running_file, false),
                     .running => self.publishOrphanTurn(id),
-                    .none => if (self.agent_orphans.contains(id)) self.publishOrphanTurn(id),
+                    // (What was killed under a live Claude was no turn.)
+                    .none => if (self.agent_orphans.contains(id) and !turn_mod.hasMarker(self, id, interactive.live_marker)) self.publishOrphanTurn(id),
                 }
                 if (meta.state == .created) _ = self.st.resumeInstance(ar.allocator(), id) catch |e|
                     self.say("restart: settle created agent instance {s}: {s}", .{ id, @errorName(e) });
@@ -5208,6 +5213,8 @@ pub const Modules = struct {
 
     fn shutdown(p: *anyopaque, a: std.mem.Allocator) void {
         const self = me(p);
+        // Claude is stopped with the rest, and comes back at the next start.
+        self.stopping = true;
         if (self.adm.dirty) admission.saveLearner(self);
         var names: std.ArrayList([]const u8) = .empty;
         var it = self.procs.keyIterator();
