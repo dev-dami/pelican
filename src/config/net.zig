@@ -16,7 +16,7 @@
 //!   owners       = [1000]      uids that may select it at spawn (default: any
 //!                              authorized spawner)
 //!
-//! The name "default" is reserved: `network = "default"` (spawn or profile)
+//! The name "default" is reserved: `network = "default"` (spawn)
 //! means the default policy ([instance.network], else the legacy
 //! [security] keys) without any table.
 const std = @import("std");
@@ -155,14 +155,11 @@ pub fn assignPath(a: std.mem.Allocator, n: *Net, path: []const u8, v: toml.Value
     return assign(a, @constCast(&n.networks[i]), ne.field, v, want);
 }
 
-/// All dx-net cross-field rules; `profile_networks` are the network names
-/// profiles carry (they must name a [networks.<name>]).
-pub fn problem(arena: std.mem.Allocator, n: *const Net, profile_networks: []const []const u8) error{OutOfMemory}!?Problem {
+/// All dx-net cross-field rules.
+pub fn problem(arena: std.mem.Allocator, n: *const Net) error{OutOfMemory}!?Problem {
     if (n.networks.len > 256) return .{ .key = "networks", .msg = "at most 256 [networks.<name>] tables" };
     if (n.default.set) if (try defProblem(arena, n.default)) |p| return p;
     for (n.networks) |d| if (try defProblem(arena, d)) |p| return p;
-    for (profile_networks) |pn| if (pn.len > 0 and !std.mem.eql(u8, pn, default_name) and n.find(pn) == null)
-        return .{ .key = "profiles", .msg = try std.fmt.allocPrint(arena, "a profile names network '{s}', but there is no [networks.{s}] table", .{ pn, pn }) };
     if (n.ops.relay_idle_timeout_s == 0) return .{ .key = "network.relay_idle_timeout_s", .msg = "network.relay_idle_timeout_s must be at least 1" };
     if (n.ops.relay_handshake_timeout_ms < 100 or n.ops.relay_handshake_timeout_ms > 60_000) return .{ .key = "network.relay_handshake_timeout_ms", .msg = "network.relay_handshake_timeout_ms must be 100..60000" };
     if (n.ops.relay_dials_per_second == 0) return .{ .key = "network.relay_dials_per_second", .msg = "network.relay_dials_per_second must be at least 1" };

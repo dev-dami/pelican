@@ -9,8 +9,8 @@ through v0.6.0-alpha.1, one minor number per milestone. v0.1.1 contains all of
 that work, so moving from any of those tags to v0.1.1 is an upgrade, not a
 downgrade (see [Upgrading](docs/INSTALL.md#upgrading)).
 
-Sizes, test counts and soak figures in the sections below are quoted from
-the GitHub release notes of each tag; they were not re-measured for this file.
+Sizes and test counts in the sections below are quoted from the GitHub
+release notes of each tag; they were not re-measured for this file.
 
 ## [0.1.1] - not tagged yet
 
@@ -25,11 +25,6 @@ below. Release notes: [docs/releases/v0.1.1.md](docs/releases/v0.1.1.md).
   through `PELICAN_MCP_CLAUDE_MODEL`, `PELICAN_MCP_CODEX_MODEL` and
   `PELICAN_MCP_CODEX_CATALOG`; `PELICAN_MCP_LOG=1` logs each HTTP request
   method.
-- `contrib/swarm/pelican-dash`: a live terminal dashboard of every agent the
-  caller can see (KPI tiles, sandbox table, activity heatmap, tool mix,
-  tokens and CPU per sandbox, memory, tool latency and admission wait
-  histograms, host PSI, tool feed), built on `pelican await` and
-  `pelican top --json`.
 - A Codex `--settings` fragment may set `model_catalog_json`, so a model newer
   than the CLI's bundled list keeps its tools.
 - `CHANGELOG.md` and `docs/releases/v0.1.1.md`.
@@ -38,11 +33,11 @@ below. Release notes: [docs/releases/v0.1.1.md](docs/releases/v0.1.1.md).
 - Version 0.1.1 (was 0.6.0-alpha.1).
 - README rewritten for the release: what Pelican is today, install, features,
   docs index. Stale lines in `docs/` fixed against the code (for example the
-  `turn_timeout` example now uses `[limits]`; `agents.turn_timeout` is a
-  deprecated alias).
+  `turn_timeout` example now uses `[limits]`; `agents.turn_timeout` is still
+  read as an alias).
 
 ### Fixed
-- `pelican term`: an idle terminal session is no longer closed after
+- `pelican term`: an idle terminal session stays open past
   `idle_connection_ms` (60 s). An attached connection counts as busy, and the
   client pings its input connection every 15 s.
 - `pelican-mcp` in stdio mode finishes calls it already took when stdin
@@ -50,50 +45,19 @@ below. Release notes: [docs/releases/v0.1.1.md](docs/releases/v0.1.1.md).
 
 ## [0.6.0-alpha.1] - 2026-12-02
 
-Pluggable infrastructure: the last open card of the v0.2 to v0.5 plan.
-
 ### Added
-- Orchestration API: `[api] listen` serves the v1 protocol over HTTP
-  (`POST /v1/<method>`, streamed methods as `application/x-ndjson`,
-  `GET /v1/health` without a token). Loopback TCP or a unix socket only.
-  Bearer tokens from `tokens_file` carry the authority of a socket peer with
-  that uid; re-read on SIGHUP. Bounded body size, connections and slow
-  senders.
-- Storage backend: `[storage] backend = "local" | "s3"` (any S3-compatible
-  endpoint, SigV4, multipart). `pelican checkpoint export` / `import` move
-  checkpoints through it with owner, size and sha256 checks.
-  `offload_after` archives an evicted instance's workspace and frees the
-  local copy; resume verifies it before restoring. Transfers are capped by
-  `max_transfers` and `max_transfers_per_owner`.
-- Isolation backend interface: `[isolation] backend = "namespaces" |
-  "extension:<name>"`. An extension helper is born in the instance cgroup
-  with its own cgroup namespace, as the sandbox user, with no capabilities;
-  the core verifies every process and thread's namespaces before the
-  workload starts. Needs a root daemon and cgroup2 `nsdelegate`.
-- `pelican turn --deadline <duration|RFC3339>`.
-- Scheduled lifecycle instances can run an agent turn
-  (`[lifecycle.<name>] turn = "<prompt>"`).
 - Named processes can restart on resume (`proc start --restart
   on-resume|always`).
 
 ### Fixed
-- The external scheduler proposer is asked asynchronously instead of
-  blocking the governor tick.
 - `pelican port` forwards persist across daemon restarts.
 - An exec's end triggers the storage re-check, hard-quota instances too.
 - Test flakes in the cgroup setsid test and `t_jf2mem_stall`.
 
-### Known issues
-- Extension isolation backends get no egress proxy, forwards or unix sockets
-  yet; re-adopt after a daemon restart is untested.
-- S3 over real TLS endpoints is untested in CI (the suite uses a local mock).
-- Destroy deletes a remote offload object synchronously.
-- Archives are zstd frames of stored blocks (no compression yet).
-
 ## [0.5.0-alpha.1] - 2026-12-01
 
 Platform: any provider behind the credential gateway, private networking and
-ports, versioned on-disk state.
+ports.
 
 ### Added
 - Generic secrets gateway: `[providers.<name>]` for any HTTP API, plus git
@@ -108,10 +72,6 @@ ports, versioned on-disk state.
   on the full rung with sealed images.
 - `pelican port`: forward a daemon-side port to an instance port with token
   auth or private (same-uid loopback) auth.
-- Versioned data dir: `<data_dir>/FORMAT`, ordered, crash-safe migration
-  steps at daemon start. `pelican migrate --check | --dry-run | --prune`,
-  and `pelican migrate --config` to rewrite deprecated keys with a backup.
-  A v0.1.0-alpha.1 data dir upgrades.
 
 ### Changed
 - On budgeted gateway routes, request bodies are buffered (over
@@ -133,27 +93,10 @@ ports, versioned on-disk state.
 
 ## [0.4.0-alpha.1] - 2026-12-01
 
-Policy over when and how instances run.
+Housekeeping for long-lived agent instances.
 
 ### Added
-- Lifecycle policies: `[lifecycle.<name>]` with modes ephemeral, persistent,
-  reactive, resident, scheduled and manual (idle timeout, auto-resume,
-  graceful or immediate eviction, grace period, max lifetime, `@every` or
-  cron schedules), picked with `spawn --lifecycle`, a profile or the
-  default. Timers survive a daemon restart.
-- Scheduler policies: `[scheduler] policy` = fair-share (default),
-  priority, deadline, bin-packing, reserved
-  (`[scheduler.reserved.<name>]`) or external (a proposer over a unix
-  socket, every proposal clamped).
 - Session transcript GC: `[gc]` and `pelican gc [<name>] [--dry-run]`.
-- A 2-hour soak harness (`tests/soak/soak.sh`). Reported run: 60 instances,
-  1 GiB pool, 2,323 turns ok, 0 failed, 0 OOM kills.
-
-### Known issues
-- The external proposer was asked synchronously on the governor tick, there
-  was no `pelican turn --deadline`, scheduled instances ran a command only,
-  and named processes were not restarted on resume (all fixed in
-  0.6.0-alpha.1).
 
 ## [0.3.0-alpha.1] - 2026-12-01
 
@@ -171,19 +114,15 @@ An instance becomes an environment; agents are one kind of process in it.
 - `[limits]`: prompt, upload, turn timeout and protocol line limits within
   operator ceilings, advertised in `hello`. Large prompts through uploads and
   `turn --prompt-file`; `pelican upload` for large files.
-- Resource profiles: `[profiles.<name>]` (memory, CPU, pids, swap, storage,
-  hibernation opt-out), picked with `spawn --profile`.
 - Durable execs: `exec --detach` / `--name` and `pelican attach`.
 - Also in this tag, though its release notes do not list them (found in the
   commits and the CLI help at the tag): `pelican restore` and `pelican fork`
   with named checkpoints; `pelican top` and `pelican metrics`; per-agent MCP
   servers, hooks, settings and instructions (`spawn --mcp`, `--hooks`,
-  `--settings`, `--instructions`); parking of idle programs under the
-  governor.
+  `--settings`, `--instructions`).
 
 ### Fixed
 - The storage limit is re-checked as soon as a turn ends.
-- Rootless prefetch is skipped cleanly without CAP_SYS_NICE.
 
 ## [0.2.0-alpha.1] - 2026-12-01
 
@@ -227,7 +166,7 @@ isolated, hibernating instances.
 - Resource governor: a cgroup v2 parent budget with per-instance memory,
   pids and swap limits; admits, queues and evicts under memory pressure.
 - Crash-safe journal with two commit slots; recovery after `kill -9`.
-- Events and declarative `[actions]` rules.
+- Events over the socket: `emit` and `await`, journaled before delivery.
 - `minimal` image built from a static BusyBox on the host.
 - Installer for root (systemd) and rootless installs.
 

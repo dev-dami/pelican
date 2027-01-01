@@ -66,18 +66,15 @@ done
 "$P" config set --config "$cfg" instance.swap_max 512M || fail "set swap_max 512M"
 [[ "$("$P" config get --config "$cfg" instance.swap_max)" == "512MiB" ]] || fail "swap_max 512M"
 
-# Hand-written file with comments and actions.
+# Hand-written file with comments and a table of its own.
 cat >"$cfg" <<'EOF'
 # operator notes: keep this comment
 [host]
 memory = "6GiB"   # budget for pelican
 cpu = 3.0
 
-[actions.fix]
-on = "review.failed"
-instance = "coding-agent"
-command = ["agent", "fix"]
-memory_max = "3GiB"
+[governor]
+park_after = "0s"   # idle parking
 EOF
 # A hard link pins the original inode, so its number cannot be reused by a
 # later file (ext4 reuses freed inode numbers). If set rewrote in place, the
@@ -89,14 +86,15 @@ orig_sum="$(sha256sum <"$orig")"
 "$P" config set --config "$cfg" host.swap 512M
 "$P" config set --config "$cfg" host.cpu 2
 "$P" config set --config "$cfg" runtime.max_instances 500
-"$P" config set --config "$cfg" actions.fix.cpu_weight 200
+"$P" config set --config "$cfg" governor.park_after 30s
+"$P" config set --config "$cfg" governor.no_park '["web-*"]'
 grep -q '^# operator notes: keep this comment$' "$cfg" || fail "comment lost"
 grep -q '^memory = "5GiB"   # budget for pelican$' "$cfg" || fail "inline comment lost or value wrong"
 [[ "$("$P" config get --config "$cfg" host.swap)" == "512MiB" ]] || fail "512M swap"
 grep -q '^cpu = 2.0$' "$cfg" || fail "cpu"
 grep -q '^\[runtime\]$' "$cfg" || fail "runtime table appended"
-[[ "$("$P" config get --config "$cfg" actions.fix.cpu_weight)" == "200" ]] || fail "action cpu_weight"
-[[ "$("$P" config get --config "$cfg" actions.fix.command)" == '["agent", "fix"]' ]] || fail "action command"
+[[ "$("$P" config get --config "$cfg" governor.park_after)" == "30s" ]] || fail "governor.park_after"
+[[ "$("$P" config get --config "$cfg" governor.no_park)" == '["web-*"]' ]] || fail "governor.no_park"
 [[ "$(sha256sum <"$orig")" == "$orig_sum" ]] || fail "not replaced by rename (original inode was edited in place)"
 [[ "$(stat -c %h "$orig")" -eq 1 && "$(stat -c %i "$cfg")" != "$(stat -c %i "$orig")" ]] || fail "not replaced by rename (config still linked to the original inode)"
 rm -f "$orig"

@@ -1,7 +1,7 @@
 # Pelican wire protocol (v1)
 
-The client (`pelican <command>`), the daemon (`pelican daemon`) and portable
-extensions talk over a unix stream socket using JSON lines. Source of truth:
+The client (`pelican <command>`) and the daemon (`pelican daemon`) talk over
+a unix stream socket using JSON lines. Source of truth:
 `src/protocol/root.zig`; the server is `src/daemon/server.zig`.
 
 ## Transport
@@ -67,7 +67,7 @@ behaviour:
 ```
 > {"v":1,"id":1,"method":"hello","params":{"version":1,"features":["uploads","durable"],"limits":{"max_execs":64,"turn_timeout_ms":3600000,"on_disconnect":"detach"}}}
 < {"v":1,"id":1,"result":{"server":"pelican 0.3.0","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216,
-   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles","lifecycle","scheduler","ports","gc"],
+   "features":["limits","uploads","durable","wake","proc","pty","sessions","ports","gc"],
    "limits":{"max_execs":24,"max_execs_ceiling":24,"max_prompt":126976,"max_prompt_upload":8388608,"max_raw_write":16777216,
              "max_upload":4294967296,"max_uploads":8,"upload_resume_ms":600000,"turn_timeout_ms":3600000,
              "max_turn_timeout_ms":21600000,"on_disconnect":"detach","proc_ring":1048576,"max_durable_procs":32,"auto_wake":false}}}
@@ -121,7 +121,7 @@ Per request:
 - `emit`: the server assigns the event `source`; a client-supplied `source`
   is ignored. Events from a socket peer get `source: "uid:<n>"`, the peer's
   uid from `SO_PEERCRED` (`src/daemon/server.zig`). Every event the daemon
-  raises itself (lifecycle, `pelican.instance.*`, `pelican.action.failed`)
+  raises itself (lifecycle, `pelican.instance.*`, `host.storage*`)
   carries `source: "pelican"` (`src/daemon/modules.zig`).
 - Reserved topics: `pelican.*`, `instance.*` and `host.storage*` are emitted only by the
   daemon. An `emit` on them gets `permission_denied`. So are lifecycle
@@ -133,11 +133,6 @@ Per request:
   receives only events about instances it owns (lifecycle and
   `pelican.instance.*` events carry the instance owner) and events it
   emitted itself; daemon events about no instance go to admins only.
-- `[actions]`: an action runs with its publisher's rights. A client event
-  from a non-admin fires an action only if that uid owns the target
-  instance (never a fresh spawn, which the daemon would own); a daemon
-  event about instance `<id>` acts with `<id>`'s owner's rights. Refused
-  actions are logged (`action <name>: refused: ...`) and not counted.
 
 Daemon-generated events:
 
@@ -151,16 +146,14 @@ Daemon-generated events:
 | `pelican.instance.rejected` | the governor refuses a queued request | `{"instance":"<id>","reason":"..."}` |
 | `pelican.instance.evicted` | the governor evicts an instance to free memory | `{"instance":"<id>","reason":"..."}` |
 | `pelican.instance.launch_failed` | an admitted instance's process could not start | `{"instance":"<id>","reason":"..."}` |
-| `instance.storage_exceeded` | an instance passed `instance.storage_max` or `instance.inodes_max`, or its scans fail closed (soft: it is frozen, or evicted where there is no cgroup, and exec/resume/launch/actions/growing writes are refused; hard: it reached its project quota) | `{"instance":"<id>","used":N,"limit":N,"inodes":N,"inodes_limit":N,"mode":"soft","reason":"storage_max"}`; mode `hard`; reason `storage_max`, `inodes_max`, `tree deeper than the scan allows` or `scan failed: <error>` |
+| `instance.storage_exceeded` | an instance passed `instance.storage_max` or `instance.inodes_max`, or its scans fail closed (soft: it is frozen, or evicted where there is no cgroup, and exec/resume/launch/growing writes are refused; hard: it reached its project quota) | `{"instance":"<id>","used":N,"limit":N,"inodes":N,"inodes_limit":N,"mode":"soft","reason":"storage_max"}`; mode `hard`; reason `storage_max`, `inodes_max`, `tree deeper than the scan allows` or `scan failed: <error>` |
 | `instance.storage_ok` | it is back under the limit (files removed, or the limit raised by a reload); soft: thawed | same as above |
 | `host.storage_exceeded` | the measured total passed `host.storage`; the instances that grew most past their reservation are stopped (admins only) | `{"used":N,"limit":N,"stopped":["<id>",...]}` |
 | `host.storage_ok` | the total is back under; they are released | same as above |
-| `pelican.action.failed` | an `[actions]` rule could not run | `{"action":"...","instance":"<id>","topic":"...","reason":"..."}` |
 
 All of them carry `source: "pelican"`. A client can never forge one: the
 topics are reserved (see above), and a client event always carries
-`source: "uid:<n>"`. Lifecycle events drive `[actions]` chains:
-`on = "review.failed"` fires after instance `review` fails.
+`source: "uid:<n>"`.
 
 Governor rejects: `spawn` and `resume` go through the memory governor's
 admission queue. When it refuses a request the response is a
@@ -307,7 +300,7 @@ shared by every caller in that window.
                "wait_sum_ms":0,"wait_count":1,"tokens":[5321,0,0],"requests":[2,0,0]},
    "cols":["name","owner","kind","state","mem","mem_max","cpu_usec","storage","storage_max","tokens_today","tokens_in","tokens_out","requests","last_turn_ms"],
    "rows":[["ia",0,"claude","turn",1048576,201326592,151000,0,67108864,5321,5000,321,2,1764426999000]],
-   "hidden":0,"per_instance":true,"states":[0,1,0,0,0,0,0,0,1,0],"tokens_today":5321,"scoped":false}}
+   "hidden":0,"per_instance":true,"states":[0,1,0,0,0,0,0,1,0],"tokens_today":5321,"scoped":false}}
 ```
 
 - `host`: `/proc/meminfo` (bytes), the pool (`budget` = `host.memory`,
@@ -321,8 +314,8 @@ shared by every caller in that window.
   300, 600 s and +Inf (not cumulative). `tokens` / `requests`: gateway
   totals per kind, destroyed instances included.
 - `rows`: arrays in `cols` order (about 120 bytes each, so 1500 instances
-  fit one line). `state`: `running turn queued parked reclaimed hibernated
-  evicted frozen-storage idle failed`. `cpu_usec` is the instance cgroup's
+  fit one line). `state`: `running turn queued parked hibernated evicted
+  frozen-storage idle failed`. `cpu_usec` is the instance cgroup's
   cumulative `usage_usec` (CPU % comes from two samples). A newer daemon may
   append columns; clients ignore extra ones.
 - `states`: instances per state in the order above, and `tokens_today`:
@@ -375,10 +368,8 @@ non-empty `write` of a stopped instance fail with `limit_reached`; so do
 | --- | --- | --- |
 | `name` | string | required, `[a-z0-9-]{1,63}` |
 | `image` | string | optional image name |
-| `memory_max` | int | bytes; default `instance.memory_default` (or the profile's `memory_max`), must lie within `instance.memory_min`..`memory_max` (with a profile: its `memory_min`..`memory_max`, clamped to those) |
-| `cpu_weight` | int | 1..10000; overrides the profile's |
-| `profile` | string | optional (feature `profiles`, dx-profiles): a `[profiles.<name>]` of the daemon's config; default `instance.profile` ("" = none, the v0.2 `[instance]` values). Unknown: `bad_params`. A profile whose `memory_min` can never fit the governor's pool, or a `hibernate = false` profile whose floor plus the other non-evictable instances' floors exceeds the pool: `limit_reached` |
-| `lifecycle` | string | optional (feature `lifecycle`, dx-lifecycle): a `[lifecycle.<name>]` of the daemon's config or a built-in mode name (`ephemeral`, `persistent`, `reactive`, `resident`, `scheduled`, `manual`); default the profile's `lifecycle`, else `instance.lifecycle` ("" = none: persistent, v0.2 behaviour). Unknown: `bad_params`. `scheduled` without `argv`: `bad_params`. `resident` whose floor plus the other non-evictable floors exceeds the pool: `limit_reached` |
+| `memory_max` | int | bytes; default `instance.memory_default`, must lie within `instance.memory_min`..`instance.memory_max` |
+| `cpu_weight` | int | 1..10000; default `instance.cpu_weight` |
 | `argv` | string[] | optional; when given, the instance is launched and its state becomes `active` |
 | `agent` | string | optional, an adapter name: `claude`, `codex` or an `[agents.<name>]` table of the daemon's config (dx-harness); a per-turn agent instance (see `turn`); refused together with `argv`; an unknown name is `bad_params` naming the configured adapters |
 | `model` | string | with `agent`: the model passed to the CLI (default: the CLI's own) |
@@ -387,39 +378,10 @@ non-empty `write` of a stopped instance fail with `limit_reached`; so do
 | `hooks` | string | with `agent`: hooks JSON in the Claude Code schema, bare (`{"PostToolUse":[...]}`) or `{"hooks":{...}}`; at most 16 KiB |
 | `settings` | string | with `agent`: a settings fragment, a JSON object merged into claude's `settings.json` / rendered into codex's `config.toml`; security keys are refused (`bad_params`, the message names the key); at most 16 KiB |
 
-With a profile, the resolved values (memory_min/max, storage_max, cpu_weight,
-cpu_max, pids_max, swap_max, hibernate, lifecycle, network) are recorded in
-the instance's `profile` file before the reply and are its limits from then on:
-a daemon restart or re-adopt keeps them; `config reload` re-resolves them
-against the new config and applies what changed live (see INSTALL "Resource
-profiles"). `list` / `status` rows carry `"profile":"<name>"` (absent = none).
 `spawn {project}` (dx-secrets) joins a `[projects.<name>]` table: `bad_params` for an unknown
 project, `permission_denied` unless the caller's uid (or user name) is a listed owner. Rows
 carry `"instance_id"` (16 hex digits, fresh per spawn; what `instance:` grants name) and
 `"project"` (absent = none).
-
-With a lifecycle, the resolved policy (mode, idle_timeout, auto_resume,
-eviction, grace, schedule, max_lifetime, keep_workspace, spawn time) is
-recorded in the instance's `lifecycle` file before the reply; a daemon restart
-reads it back and re-arms the timers from absolute times. `list` / `status`
-rows then carry `"lifecycle":"<name>"`, `"lifecycle_mode":"<mode>"`,
-`"next_transition"` (`destroy`, `hibernate`, `wake`, `resume on request`,
-`hibernate when its run ends`, `none (resident)`, `none (manual)`, ...) and
-`"next_transition_ms"` (wall ms; absent = on an event). A turn or exec on a
-hibernated instance resumes it first when its policy's `auto_resume` holds
-(reactive by default) unless the request's `wake` says otherwise; `manual`
-(and `auto_resume = false`) refuse a turn on an evicted instance with
-`invalid_state` until `resume`. Lifecycle stops publish
-`<instance>.lifecycle.hibernated` / `<instance>.lifecycle.destroyed`; each
-schedule tick publishes `<instance>.schedule.tick`.
-
-`status` (card dx-sched, feature `"scheduler"`) carries
-`"scheduler":{"policy":"fair-share"|"priority"|"deadline"|"bin-packing"|"reserved"|"external","reservations":N,
-"external":{"status":"none"|"ok"|"timeout"|"unreachable"|"garbage"|"oversized"|"stale","active":bool,
-"accepted":N,"refused":N,"dropped_ids":N,"clamped_weights":N,"last_ms":wall_ms}}` and a details line
-`scheduler: policy <p>; external <status> (<a> accepted, <r> refused)[; fair-share decides]`.
-`metrics` (text) adds `pelican_scheduler_policy{policy}`, `pelican_scheduler_external_status{status}`
-and `pelican_scheduler_external_proposals_total{result="accepted"|"refused"}`.
 
 `agent`, `model`, `tools`, `mcp` (parsed), `hooks` (normalized) and
 `settings` are recorded in the instance's `agent.json` (daemon-owned, next
@@ -477,7 +439,6 @@ workspace. Between turns the instance runs no process.
 | `prompt_upload` | string | instead of `prompt`: a committed prompt upload (see `upload.*`), up to `limits.max_prompt_upload`; claude and codex get it on stdin, an `[agents.<name>]` adapter per its `prompt` mode (an argv adapter takes at most 124 KiB: `too_large`) |
 | `wake` | bool | optional; resume a hibernated instance first (see Auto-wake) |
 | `timeout_s` | int | optional, at most `limits.max_turn_timeout` (6 h; more is `bad_params`); default the connection's `hello.limits.turn_timeout_ms`, else `limits.turn_timeout` / `agents.turn_timeout` (10 min). At the deadline the turn's whole process tree is killed (`cgroup.kill` on the instance cgroup) |
-| `deadline_ms` | int | optional (card dx-sched): start within this many ms of the request (at most 7 days). Only `[scheduler] policy = "deadline"` orders by it (earliest first; a turn without one counts as due 5 min after it was queued, and no deadline counts later than that, so nothing starves). Other policies ignore it |
 | `detach` | bool | optional (card a2-admit). The reply comes at once: `{"instance","detached":true,"state":"queued"\|"running","position"?}`; the turn runs on with no client (events still reach `await`s) |
 
 Admission (card a2-admit): only K turns run at once on the host
@@ -771,7 +732,7 @@ sends stdin this way.
 
 ```
 > {"v":1,"id":10,"method":"emit","params":{"topic":"review.flagged","payload":{"pr":7}}}
-< {"v":1,"id":10,"result":{"seq":41,"durable":true,"delivered":1,"actions":0}}
+< {"v":1,"id":10,"result":{"seq":41,"durable":true,"delivered":1}}
 ```
 
 `durable: true` means the event is fsynced: its journal frame and the
@@ -787,8 +748,7 @@ history if the daemon died before writing it). If not even a seq can be
 recorded (the seq floor file cannot be written) the emit fails with an error
 and the event is not delivered. Awaiters get the event as soon as it is
 emitted, before it is fsynced. `delivered`
-counts the awaiters that got the event. `actions` counts the `[actions]` rules
-it matched.
+counts the awaiters that got the event.
 
 ### await (long-poll, streamed)
 
@@ -887,9 +847,9 @@ cgroup leaf of the instance group: `p-<name>` (named processes), `x-<seq>`
   `/dev/pts` path (`tty` says "not a tty"; `isatty` is true).
   `pelican term <inst> [proc] [-- cmd]` attaches the local terminal in raw
   mode (window size followed, Ctrl-] detaches).
-- A parked instance is woken before a process starts in it.
 - `list`/`status` rows carry `procs` (live named processes), `sessions`
   and `anchor` (bool) when nonzero.
+- A parked instance is woken before a process starts in it.
 - `spawn` may carry `agent` and `argv` together (argv is the program, the
   agent its first session) and `session` (that session's name, default
   `default`).
@@ -1005,38 +965,17 @@ agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
   `{instance, from, checkpoint?}`.
 - `list` rows carry `checkpoints` and `checkpoint_bytes` when an instance has
   any; `status` details have a `checkpoints: N (bytes)` line.
-- `checkpoint` `op: "export"` / `"import"` (card p6-store, `[storage]`):
-  the object is keyed by the instance's store identity (`instance_id`,
-  never reused), not its name. Export answers `{name, checkpoint, backend,
-  key, sha256, bytes, files, checkpoint_bytes, state: "exported"}`. Import
-  is refused with `permission_denied` when the export's recorded owner is
-  not the caller (admins excepted), `invalid_state` when the object's size
-  or sha256 differ from its integrity record, `limit_reached` when it does
-  not fit the storage budgets (checked before downloading), `bad_params`
-  for an archive with device nodes / fifos or bad paths.
-- p6-store: `list` / `status` rows carry `offload` (`"offloaded"` or
-  `"transferring"`), `offload_bytes` and `offload_backend` when the
-  instance's trees are on (or going to) the storage backend; the CLI's
-  STATE column then shows that word. Ops on a `transferring` instance
-  answer `busy`; exec, processes, `read`, `write` and uploads into an
-  offloaded one answer `invalid_state` (resume first).
-- p6-store: `resume` of an offloaded instance and `checkpoint` `export` /
-  `import` reply when their transfer is done (it runs on a daemon worker;
-  other connections are served meanwhile). The connection that asked reads
-  no further request until that reply is sent, so pipelined requests keep
-  their order.
 
 ### port.forward, port.close, port.list (feature `ports`, card dx-net)
 
 `spawn` also takes `network` (string): a `[networks.<name>]` policy for the
-instance (default: its profile's `network`, else `[instance.network]`, else
-the legacy `[security] network`; `"default"` names that default policy
-explicitly). Unknown names, a network whose `owners` list does not hold the
+instance (default: `[instance.network]`, else the legacy `[security]
+network`; `"default"` names that default policy explicitly). Unknown names, a network whose `owners` list does not hold the
 caller's uid, or a network with `unix_sockets = true` on a host whose rung is
 not `full`, are refused (`bad_params`). The owners check runs on the
-network actually resolved (the spawn's or the profile's). The name is
+network actually resolved (the spawn's or the default). The name is
 recorded in `instances/<id>/network` (the default policy as `default`, so a
-launch never falls back to the profile's network). With `unix_sockets =
+launch never falls back to `[instance.network]`). With `unix_sockets =
 true` the launch needs a sealed image (see INSTALL: Networks); else the
 spawn or launch fails naming the host bind path or the unsealed layer.
 
@@ -1091,7 +1030,7 @@ retry re-attempts it. Every setting not live is one of: `failed` (should be
 live and is not), `pending` (becomes live by itself or after a restart) or
 `unenforced` (this host or build cannot enforce it). Outcomes:
 
-- Invalid file (or a bad action rule): error `bad_params`, message
+- Invalid file: error `bad_params`, message
   `config reload refused, old config kept: ...`. Nothing changes.
 - Everything live: `{"reloaded":true}`, plus `"note"` listing `unenforced`
   settings the reload did not change (e.g. `host.swap` without swap
@@ -1125,110 +1064,6 @@ running daemon".
 Admin-only (root or the daemon's euid). This is a graceful stop, the same as `SIGTERM`: every instance is
 checkpointed and stopped, pending awaits and execs end with `shutting_down`,
 and the socket and PID file are removed.
-
-## HTTP API (card p6-api)
-
-The same v1 protocol over HTTP/1.1, for an external control plane (a
-scheduler, a CI system, a web backend). It is a front onto the daemon's
-request dispatch, not a second implementation: a bearer token maps to a uid
-and the caller has exactly the authority of a socket peer with that uid. The
-owner checks (`permission_denied` on someone else's instance), the admin-only
-methods, limits, admission and error codes are the socket's own. Source:
-`src/daemon/api.zig` (parser, tokens, framing) and the connection handling in
-`src/daemon/server.zig`.
-
-Off by default. Turn it on in `pelican.toml` (read at daemon start):
-
-```toml
-[api]
-listen = "127.0.0.1:7070"                 # or "[::1]:7070" or "unix:/run/pelican/api.sock"
-tokens_file = "/etc/pelican/api-tokens"   # default
-max_connections = 64                      # API connections open at once
-```
-
-| Item | Value |
-| --- | --- |
-| `listen` | `""` (off), `127.0.0.1:PORT`, `[::1]:PORT` (any loopback address) or `unix:/absolute/path`. A unix socket is created mode `0600` |
-| Non-loopback TCP | Refused when the config loads (`pelican config` / daemon start), with a message to put a TLS-terminating reverse proxy in front (nginx, Caddy, envoy). The daemon has no TLS server, so a bearer token must never cross a network in clear text |
-| `tokens_file` | One line per token: `<sha256 hex of the token> <uid> [admin]`; `#` comments and blank lines are skipped. The file must be a regular file (no symlink) owned by the daemon user with mode `0600`; otherwise the API stays off and the daemon logs why. A malformed line refuses the whole file. Re-read on `SIGHUP` and `pelican config reload`: the path is taken from the live config on each reload. Fail-closed: a failed re-read (unreadable, unsafe, malformed) drops every API token and connection (logged) until a later reload succeeds, so a revocation is never undone by a broken file. Connections whose token disappeared, or whose uid, gid or `admin` flag changed, are closed after the request in flight is answered (an admin who revokes their own token still gets the reload reply). One token may hold at most a quarter of `max_connections` (min 1) connections open; more get `429` `limit_reached` |
-| Making a token | `tok=$(head -c32 /dev/urandom \| base64 \| tr '+/' '-_' \| tr -d '=\n')`, then `printf '%s 1000\n' "$(printf %s "$tok" \| sha256sum \| cut -d' ' -f1)" >> /etc/pelican/api-tokens`. The daemon keeps only hashes; the caller keeps the token |
-| `uid` | The identity the token acts as. Instances it spawns are owned by that uid; it may touch only those (and see only events for those). Tokens for the same uid are equivalent |
-| `admin` | Admin authority (the same as root or the daemon user on the socket: every instance, `config.reload`, `shutdown`, `status` of the whole host), whatever the uid. Use it sparingly |
-| Token check | The presented token is hashed and compared in constant time against every entry |
-| Peer checks | The socket's `SO_PEERCRED` and sandbox checks do not apply: the token is the identity. Keep the tokens file private; an instance never sees it |
-
-### Requests
-
-```
-POST /v1/<method>          JSON object body = the request's params
-GET  /v1/health            no token; {"result":{"version":"0.1.1"}}
-```
-
-`<method>` is the wire name: `spawn`, `exec`, `list`, `proc.attach`,
-`config.reload`, `upload.data`, ... (every method in [Methods](#methods)
-except `upload.raw`; `write` takes its bytes as base64 `data`, not
-`raw_len`). Send `Authorization: Bearer <token>`. An empty body means no
-params. One request per connection (`Connection: close`).
-
-```sh
-curl -s -H "Authorization: Bearer $TOK" -d '{"name":"w1"}' http://127.0.0.1:7070/v1/spawn
-# {"result":{"name":"w1", ...}}
-curl -s -H "Authorization: Bearer $TOK" -d '{"name":"w1","argv":["echo","hi"]}' http://127.0.0.1:7070/v1/exec
-# {"chunk":{"stream":"stdout","data":"aGkK"}}
-# {"result":{"exit_code":0}}
-curl -s --unix-socket /run/pelican/api.sock -H "Authorization: Bearer $TOK" http://x/v1/list -d ''
-```
-
-### Responses
-
-- A method with one answer: `200 {"result":...}`, or an error status with
-  `{"error":{"code":"...","message":"..."}}`. The `code` is the socket's
-  ([Errors](#errors)); the HTTP status is derived from it:
-
-  | Status | Codes |
-  | --- | --- |
-  | 400 | `bad_request`, `bad_params`, `version_mismatch`, `handshake_required` |
-  | 403 | `permission_denied`, `peer_rejected` |
-  | 404 | `not_found`, `unknown_method` |
-  | 409 | `exists`, `invalid_state`, `no_program`, `not_applied`, `apply_pending` |
-  | 413 | `too_large`, `line_too_long` |
-  | 422 | `unsupported` |
-  | 429 | `limit_reached` |
-  | 500 | `internal` |
-  | 501 | `not_implemented` |
-  | 502 | `turn_failed` |
-  | 503 | `busy`, `shutting_down` |
-  | 504 | `timeout` |
-
-  HTTP-only errors, with the same body shape: `401 unauthorized` (no or
-  unknown token; `WWW-Authenticate: Bearer`), `405 method_not_allowed`,
-  `408 timeout` (request not complete in 10 s), `431 head_too_large`,
-  `501 not_implemented` (a request `Transfer-Encoding`).
-- A streamed method (`turn`, `await`, `exec`, `proc.attach`, anything that
-  sends events or chunks before its result): `200` with
-  `Content-Type: application/x-ndjson`, no `Content-Length`, body closed at
-  the end. Each line is the socket's message without `v` and `id`:
-  `{"event":{"topic":...,"source":...,"seq":...,"payload":...}}`,
-  `{"chunk":{"stream":"stdout","data":"<base64>"}}`, and a last
-  `{"result":...}` or `{"error":...}` line. Once streaming has started the
-  status is already 200, so a failure arrives as that final `error` line.
-  Hanging up cancels the request as a socket disconnect would (the
-  connection's `on_disconnect` default applies).
-
-### Limits
-
-| Item | Value |
-| --- | --- |
-| Request head | 8 KiB; strict parsing (CRLF, no query string, one `Content-Length`, no chunked request bodies) |
-| Request body | 1 MiB less the envelope (the protocol's `max_line`); larger gets `413` before the body is read. Send big data with `upload.begin` / `upload.data` |
-| Whole request | 10 s from connect (head and body); a slow sender gets `408` |
-| Connections | `[api] max_connections` (default 64); more get `503 busy`. Counted in the daemon's `limits.max_connections` too |
-| Body nesting | The same depth bound as a socket line's params |
-| `Expect: 100-continue` | Answered, so `curl` with a big body does not stall |
-
-A token does not expire and there is no rate limit per token: put those in
-the proxy. Failed attempts are logged (`API request refused`) without the
-token.
 
 ## Daemon lifecycle
 
