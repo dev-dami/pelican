@@ -158,7 +158,8 @@ def git(*a):
                GIT_AUTHOR_NAME="speed", GIT_AUTHOR_EMAIL="speed@localhost",
                GIT_COMMITTER_NAME="speed", GIT_COMMITTER_EMAIL="speed@localhost",
                GIT_AUTHOR_DATE="2000-01-01T00:00:00Z", GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")
-    run(["git", "-C", fixture] + list(a), env=env)
+    # No auto gc: it runs detached and would outlive the test.
+    run(["git", "-C", fixture, "-c", "gc.auto=0", "-c", "maintenance.auto=false"] + list(a), env=env)
 
 def put_file(p, data):
     with open(os.path.join(fixture, p), "w") as f:
