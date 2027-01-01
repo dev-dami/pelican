@@ -60,7 +60,7 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
 
     // cgroups
     if (!p.cgroup2) {
-        try l.append(arena, .{ .name = "cgroup v2", .status = .warn, .detail = "not mounted at /sys/fs/cgroup; memory/cpu/pids limits fall back to rlimits", .hint = "boot with systemd.unified_cgroup_hierarchy=1" });
+        try l.append(arena, .{ .name = "cgroup v2", .status = .warn, .detail = "not mounted at /sys/fs/cgroup; no peck can start without its memory limit", .hint = "boot with systemd.unified_cgroup_hierarchy=1" });
     } else {
         try l.append(arena, .{ .name = "cgroup v2", .status = .ok, .detail = try f(arena, "mounted; controllers: {s}", .{p.cgroup_controllers}) });
         if (p.cgroup_delegated) {
@@ -71,8 +71,8 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
             try l.append(arena, .{
                 .name = "cgroup delegation",
                 .status = .warn,
-                .detail = try f(arena, "cgroup {s} not writable; per-instance memory/cpu/pids limits disabled (rlimits only)", .{p.cgroup_path}),
-                .hint = if (root) null else "enable linger and log in once so user@UID.service exists: sudo loginctl enable-linger $USER",
+                .detail = try f(arena, "cgroup {s} not writable; no peck can start without its memory limit", .{p.cgroup_path}),
+                .hint = if (root) "run the daemon from its systemd unit (Delegate=yes)" else "enable linger and log in once so user@UID.service exists: sudo loginctl enable-linger $USER",
             });
         }
     }
@@ -1005,4 +1005,19 @@ test "jf2-agentpath: the claude line says what the daemon will run, not this she
     const ou = try daemonCliChecks(a, &checks, shell, vu);
     try testing.expect(std.mem.indexOf(u8, ou[0].detail, "can't read the environment of the running daemon (pid 7)") != null);
     try testing.expect(std.mem.indexOf(u8, ou[0].detail, "no daemon") == null);
+}
+
+test "report: without cgroup limits pecks do not start, and doctor says that, not rlimits" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    for ([_]bool{ false, true }) |cgroup2| {
+        const p: Probe = .{ .mode = .root, .uid = 0, .cgroup2 = cgroup2, .cgroup_path = "/x", .data_dir = "/tmp/x", .run_dir = "/tmp/r" };
+        var buf: [8192]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeText(&w, try buildReport(ar, p));
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), "rlimit") == null);
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), "no peck can start") != null);
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), "Delegate=yes") != null or !cgroup2);
+    }
 }
