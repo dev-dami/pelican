@@ -248,8 +248,8 @@ scan_procs() {
   local p hits=0
   for p in "$@"; do
     [[ -d /proc/$p ]] || continue
-    if tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qF -- "$KEY"; then echo "proc $p environ"; hits=1; fi
-    if tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -qF -- "$KEY"; then echo "proc $p cmdline"; hits=1; fi
+    if grep -qF -- "$KEY" <<<"$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null)"; then echo "proc $p environ"; hits=1; fi
+    if grep -qF -- "$KEY" <<<"$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)"; then echo "proc $p cmdline"; hits=1; fi
   done
   return $((hits == 0 ? 0 : 1))
 }
@@ -278,7 +278,8 @@ claude_env_ok() { # pid
   e="$(tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null)"
   [[ -n $e ]] || return 1
   grep -qF "$KEY" <<<"$e" && return 1
-  grep -q "^ANTHROPIC_API_KEY=$GW_TOKEN_PREFIX[0-9a-f]\{64\}$" <<<"$e" || return 1
+  grep -q "^ANTHROPIC_AUTH_TOKEN=$GW_TOKEN_PREFIX[0-9a-f]\{64\}$" <<<"$e" || return 1
+  grep -q '^ANTHROPIC_API_KEY=' <<<"$e" && return 1
   grep -q '^ANTHROPIC_BASE_URL=http://127\.0\.0\.1:[0-9]\+' <<<"$e" || return 1
 }
 # The writable parts of a peck, for the file scan.
@@ -300,6 +301,8 @@ with open(plan_path) as f:
 raw_path, screen_path, res_path = prefix + ".raw", prefix + ".screen", prefix + ".json"
 err_path, pid_path = prefix + ".client-err", prefix + ".pid"
 ANSI = re.compile(rb'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\r')
+# The TUI places words with cursor moves, not spaces: a move reads as a space.
+MOVE = re.compile(rb'\x1b\[[0-9;]*[CGHf]')
 BLOCKERS = ["Do you trust the files", "Enter your API key", "Select login method",
             "Choose a theme", "Please log in", "Sign in to", "Log in to", "Press Enter to continue"]
 
@@ -340,7 +343,7 @@ def pump(secs):
             return
         state["bytes"] += len(d)
         rawh.write(d); rawh.flush()
-        parts.append(ANSI.sub(b"", d).decode("utf-8", "replace"))
+        parts.append(ANSI.sub(b"", MOVE.sub(b" ", d)).decode("utf-8", "replace"))
         if sum(map(len, parts)) > 8 << 20:
             keep = "".join(parts)[-2 << 20:]
             del parts[:]
@@ -477,8 +480,8 @@ req_key_with() { # marker: the upstream key of the last request carrying it
   jq -r --arg m "$1" 'select(.url | test("/v1/messages")) | select((.body | fromjson | tostring) | contains($m)) | .key' "$reqlog" 2>/dev/null | tail -1
 }
 reqoff() { wc -l <"$reqlog" 2>/dev/null | tr -d ' '; }
-reqs_have()  { reqs_after "${2:-0}" | grep -qF -- "$1"; }
-reqs_since_have() { reqs_after "$1" | grep -qF -- "$2"; }
+reqs_have()  { grep -qF -- "$1" <<<"$(reqs_after "${2:-0}")"; }
+reqs_since_have() { grep -qF -- "$2" <<<"$(reqs_after "$1")"; }
 scan_quiet() { scan_files "$@" >/dev/null 2>&1; }
 
 # ---- the shared framework, each part asserted -----------------------------
