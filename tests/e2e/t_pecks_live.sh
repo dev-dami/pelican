@@ -209,7 +209,12 @@ check "the daemon runs on the full rung" bash -c '[[ "$1" == full* ]]' _ "$drung
 inst=peck-live1 id=live1
 out="$(P spawn "$inst" --image host --agent claude 2>&1)"; rc=$?
 check "spawn $inst --image host --agent claude" test $rc -eq 0 || diag "$out"
-check "list shows the peck's instance under its daemon name ($inst)" bash -c 'grep -q -- "$1" <<<"$2"' _ "$inst" "$(P list 2>&1)" || diag "$(P list 2>&1)"
+# docs/PECKS.md: `list` is the list of pecks and people only see <id>; the
+# daemon name shows in `list --json`.
+check "list --json has the peck's instance under its daemon name ($inst)" \
+  bash -c 'jq -e --arg i "$1" ".instances[] | select(.name==\$i)" >/dev/null <<<"$2"' _ "$inst" "$(P list --json 2>&1)" || diag "$(P list --json 2>&1 | head -c 600)"
+check "list shows the peck by its bare id ($id), not the daemon name" \
+  bash -c 'grep -qE "^$1[[:space:]]" <<<"$3" && ! grep -qF -- "$2" <<<"$3"' _ "$id" "$inst" "$(P list 2>&1)" || diag "$(P list 2>&1)"
 check "the peck's workspace starts empty" bash -c '[[ -z "$1" ]]' _ "$(P exec "$inst" -- sh -c 'ls -A' 2>/dev/null)"
 
 # ---- peck-side and process inspection helpers ------------------------------
@@ -243,8 +248,8 @@ scan_procs() {
   local p hits=0
   for p in "$@"; do
     [[ -d /proc/$p ]] || continue
-    if tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qF -- "$KEY"; then echo "proc $p environ"; hits=1; fi
-    if tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -qF -- "$KEY"; then echo "proc $p cmdline"; hits=1; fi
+    if grep -qF -- "$KEY" <<<"$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null)"; then echo "proc $p environ"; hits=1; fi
+    if grep -qF -- "$KEY" <<<"$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)"; then echo "proc $p cmdline"; hits=1; fi
   done
   return $((hits == 0 ? 0 : 1))
 }
@@ -273,7 +278,8 @@ claude_env_ok() { # pid
   e="$(tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null)"
   [[ -n $e ]] || return 1
   grep -qF "$KEY" <<<"$e" && return 1
-  grep -q "^ANTHROPIC_API_KEY=$GW_TOKEN_PREFIX[0-9a-f]\{64\}$" <<<"$e" || return 1
+  grep -q "^ANTHROPIC_AUTH_TOKEN=$GW_TOKEN_PREFIX[0-9a-f]\{64\}$" <<<"$e" || return 1
+  grep -q '^ANTHROPIC_API_KEY=' <<<"$e" && return 1
   grep -q '^ANTHROPIC_BASE_URL=http://127\.0\.0\.1:[0-9]\+' <<<"$e" || return 1
 }
 # The writable parts of a peck, for the file scan.
@@ -295,6 +301,8 @@ with open(plan_path) as f:
 raw_path, screen_path, res_path = prefix + ".raw", prefix + ".screen", prefix + ".json"
 err_path, pid_path = prefix + ".client-err", prefix + ".pid"
 ANSI = re.compile(rb'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\r')
+# The TUI places words with cursor moves, not spaces: a move reads as a space.
+MOVE = re.compile(rb'\x1b\[[0-9;]*[CGHf]')
 BLOCKERS = ["Do you trust the files", "Enter your API key", "Select login method",
             "Choose a theme", "Please log in", "Sign in to", "Log in to", "Press Enter to continue"]
 
@@ -335,7 +343,7 @@ def pump(secs):
             return
         state["bytes"] += len(d)
         rawh.write(d); rawh.flush()
-        parts.append(ANSI.sub(b"", d).decode("utf-8", "replace"))
+        parts.append(ANSI.sub(b"", MOVE.sub(b" ", d)).decode("utf-8", "replace"))
         if sum(map(len, parts)) > 8 << 20:
             keep = "".join(parts)[-2 << 20:]
             del parts[:]
@@ -354,6 +362,11 @@ def wait_for(cond, secs):
         pump(min(0.25, max(0.0, end - time.monotonic())))
 
 results, exit_code = [], None
+
+# Diagnostics such as "Detached from Claude." go to the client's stderr.
+def client_err():
+    with open(err_path, errors="replace") as f:
+        return f.read()
 
 def publish(done):
     with open(screen_path, "w", errors="replace") as f:
@@ -378,8 +391,9 @@ for step in plan["steps"]:
         ok = wait_for(ready, step.get("secs", 120))
     elif op == "expect":
         want, least = step["text"], step.get("min", 1)
-        ok = wait_for(lambda: view().count(want) >= least, step.get("secs", 180))
-        res["count"] = view().count(want)
+        seen = lambda: view().count(want) + client_err().count(want)
+        ok = wait_for(lambda: seen() >= least, step.get("secs", 180))
+        res["count"] = seen()
     elif op == "send":
         os.write(fd, step["text"].encode() + b"\r")
         pump(step.get("settle", 1.0))
@@ -472,8 +486,15 @@ req_key_with() { # marker: the upstream key of the last request carrying it
   jq -r --arg m "$1" 'select(.url | test("/v1/messages")) | select((.body | fromjson | tostring) | contains($m)) | .key' "$reqlog" 2>/dev/null | tail -1
 }
 reqoff() { wc -l <"$reqlog" 2>/dev/null | tr -d ' '; }
-reqs_have()  { reqs_after "${2:-0}" | grep -qF -- "$1"; }
-reqs_since_have() { reqs_after "$1" | grep -qF -- "$2"; }
+reqs_have()  { grep -qF -- "$1" <<<"$(reqs_after "${2:-0}")"; }
+reqs_since_have() { grep -qF -- "$2" <<<"$(reqs_after "$1")"; }
+# The conversation's own requests: Claude's side requests (the title) offer
+# no tools and never carry CLAUDE.md.
+main_reqs_after() { # line offset
+  tail -n "+$(( $1 + 1 ))" "$reqlog" 2>/dev/null \
+    | jq -r 'select(.url | test("/v1/messages")) | (.body | fromjson) | select((.tools | length) > 0) | tostring' 2>/dev/null
+}
+main_req_has() { grep -qF -- "$2" <<<"$(main_reqs_after "$1")"; }
 scan_quiet() { scan_files "$@" >/dev/null 2>&1; }
 
 # ---- the shared framework, each part asserted -----------------------------
@@ -554,7 +575,7 @@ toolcmd "ls -la"
 mockset "/__set?always=0"
 plan1="$(jq -cn --arg m "$msg1" --arg r "$REPLY" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"send", text:$m},
     {op:"expect", text:$r, secs:180},
     {op:"linger", secs:300}]}')"
@@ -590,7 +611,7 @@ check "the raw PTY output of the session holds no key" scan_pty "$work/live1.raw
 # ---- a second live client, the busy turn, and the detach -------------------
 plan2="$(jq -cn --arg r "$REPLY" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"expect", text:$r, min:1, secs:60},
     {op:"key", key:"ctrl-]", settle:2.0},
     {op:"expect", text:"Detached from Claude.", secs:30},
@@ -620,7 +641,7 @@ check "it is still the same Claude process (pid $cp1)" test "$(claude_pid "$inst
 msg2="pecks-live-second-$$"
 plan3="$(jq -cn --arg m "$msg2" --arg r "$REPLY" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"expect", text:$r, min:1, secs:60},
     {op:"send", text:$m},
     {op:"expect", text:$r, min:2, secs:180},
@@ -655,7 +676,7 @@ out="$(P resume "$inst" 2>&1)"; rc=$?
 check "resume $inst" test $rc -eq 0 || diag "$out"
 plan4="$(jq -cn --arg m "$msg1" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"expect", text:$m, min:1, secs:25},
     {op:"exit", secs:5}]}')"
 driver_start live4 24 80 "$plan4"
@@ -683,7 +704,7 @@ rm -f "$qfile" "$qfile2"
 toolcmd "ls -la"
 plan5="$(jq -cn --arg r "$REPLY" --arg q1 "$qfile" --arg q2 "$qfile2" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"send", text:"hello there"},
     {op:"expect", text:$r, min:1, secs:180},
     {op:"sendfile", path:$q1, secs:180},
@@ -704,7 +725,8 @@ printf '%s\n' "$question" >"$qfile"
 check "the neutral question (neither marker in it) gets a reply in the same session" driver_step_ok live5 4 200 \
   || { diag "$(driver_step live5 3)"; diag "$(driver_step live5 4)"; driver_diag live5; }
 check "no Claude PID change across the late-file experiment" test "$(claude_pid "$inst")" = "$cp2"
-first_after="$(reqs_after "$off" | head -1)"
+check "the neutral question is in a conversation request after the write" poll 60 main_req_has "$off" "$question"
+first_after="$(head -1 <<<"$(main_reqs_after "$off")")"
 if grep -qF -- "$cmd_marker" <<<"$first_after"; then
   ok "late files: the next request after writing CLAUDE.md includes it automatically"
 else
@@ -719,7 +741,7 @@ printf '%s\n' "show me the notes file" >"$qfile2"
 check "the tool-asking exchange completes in the same session" driver_step_ok live5 6 240 \
   || { diag "$(driver_step live5 5)"; diag "$(driver_step live5 6)"; driver_diag live5; }
 check "the plain file's marker reached the model in a later request (tool-visible files)" \
-  reqs_since_have "$off2" "$plain_marker" \
+  poll 60 reqs_since_have "$off2" "$plain_marker" \
   || diag "later requests: $(reqs_after "$off2" | wc -l); $(reqs_after "$off2" | tail -c 600 | sed "s/$plain_marker/<plain>/g")"
 check "the late files never changed the live Claude process" test "$(claude_pid "$inst")" = "$cp2"
 kill_client live5; driver_done live5 60
@@ -733,7 +755,7 @@ P write "$inst2" notes.txt >/dev/null 2>&1 <<<"$plain_marker"
 off3="$(reqoff)"
 plan7="$(jq -cn --arg q "$question" --arg r "$REPLY" '{
   argv: [], steps: [
-    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits"], secs:120},
+    {op:"ready", any:["? for shortcuts","for shortcuts","esc to interrupt","/ for commands","auto-accept edits","bypass permissions on"], secs:120},
     {op:"send", text:$q},
     {op:"expect", text:$r, min:1, secs:180},
     {op:"linger", secs:120}]}')"
@@ -741,7 +763,8 @@ snapshot_id="$id"; id=late2
 driver_start live7 24 80 "$plan7"
 id="$snapshot_id"
 driver_step_ok live7 2 200 || { diag "$(driver_step live7 2)"; driver_diag live7; }
-first_fresh="$(reqs_after "$off3" | head -1)"
+check "the fresh launch's question is in a conversation request" poll 60 main_req_has "$off3" "$question"
+first_fresh="$(head -1 <<<"$(main_reqs_after "$off3")")"
 if grep -qF -- "$cmd_marker" <<<"$first_fresh"; then
   ok "comparison: a fresh launch with CLAUDE.md present includes it in the first request"
 else
