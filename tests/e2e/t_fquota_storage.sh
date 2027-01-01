@@ -155,6 +155,9 @@ start_daemon() {
   return 1
 }
 
+# A restarted daemon keeps a storage freeze until its first scan, so resume
+# is retried.
+thaw() { for _ in $(seq 40); do P resume "$1" >/dev/null 2>&1 && return 0; sleep 0.25; done; diag "resume $1: $(P resume "$1" 2>&1)"; }
 # A config change is read at start only. TERM stops every instance.
 bounce() {
   stop_daemon
@@ -268,12 +271,12 @@ revive q1
 
 # --- inode budget ---
 write_config 20MiB 60GiB 40
-bounce; revive q1
+bounce; thaw q1
 await_after instance.storage_exceeded "$work/ex5.out" P exec q1 -- /bin/sh -c 'mkdir m; i=0; while [ $i -lt 60 ]; do : > m/f$i; i=$((i+1)); done'
 arc=$?
 if [[ $arc -eq 0 ]] && grep -q '"reason":"inodes_max"' "$work/ex5.out"; then ok "instance.inodes_max enforced (soft)"; else notok "inodes_max"; diag "$(cat "$work/ex5.out")"; fi
 write_config 20MiB 60GiB 1000000
-bounce; revive q1; sleep 2.5
+bounce; thaw q1; sleep 2.5
 out="$(P exec q1 -- echo alive 2>&1)"
 [[ "$out" == alive ]] && ok "raising inodes_max and restarting: exec works" || { notok "inodes recover"; diag "$out"; }
 revive q1
@@ -291,7 +294,7 @@ await_after instance.storage_exceeded "$work/ex2.out" P exec q1 -- dd if=/dev/ze
 arc=$?
 [[ $arc -eq 0 ]] && ok "over the limit again" || { notok "over again"; diag "$(cat "$work/ex2.out")"; }
 write_config 40MiB 64MiB
-bounce; revive q1; sleep 2.5
+bounce; thaw q1; sleep 2.5
 out="$(P exec q1 -- echo alive 2>&1)"
 if [[ "$out" == alive ]]; then ok "raising storage_max and restarting: exec works"; else notok "recover by restart"; diag "$out"; fi
 lim="$(P exec q1 -- cat /proc/self/limits 2>&1 | grep 'Max file size')"
@@ -371,12 +374,12 @@ else
     out="$(head -c 4194304 /dev/zero | P write h1 wq.bin 2>&1)"; rc=$?
     if [[ $rc -ne 0 ]] && grep -q 'storage limit' <<<"$out" && ! grep -q 'no space left on device' <<<"$out"; then ok "a write at the project limit names the instance storage limit, not a full disk"; else notok "write at the project limit message"; diag "rc=$rc $out"; fi
     write_config 64MiB 100MiB
-    bounce; revive h1
+    bounce; thaw h1
     out="$(P exec h1 -- dd if=/dev/zero of=b bs=1M count=30 2>&1)"; rc=$?
     [[ $rc -eq 0 ]] && ok "a restart raises the project limit" || { notok "restart raises project limit"; diag "$out"; }
     # The project quota caps inodes too.
     write_config 64MiB 100MiB 50
-    bounce; revive h1
+    bounce; thaw h1
     out="$(P exec h1 -- /bin/sh -c 'mkdir m; i=0; while [ $i -lt 100 ]; do : > m/f$i || exit 1; i=$((i+1)); done' 2>&1)"; rc=$?
     if [[ $rc -ne 0 ]] && grep -qiE 'quota|no space' <<<"$out"; then ok "project quota caps inodes (instance.inodes_max)"; else notok "hard inode cap"; diag "rc=$rc $out"; fi
     P destroy h1 >/dev/null 2>&1
