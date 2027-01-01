@@ -763,6 +763,9 @@ receipts() {
   P 'cd /workspace && c=$(git commit-tree "HEAD^{tree}" -p HEAD -m forged) && git update-ref refs/peck/base "$c"'
   run_ok "run with a base the laptop never sent"
   [[ -s $(rec pending) && ! -e $(rec base) ]] && ok "a base the laptop never sent settles nothing" || notok "a forged base was believed"
+  older "an unsettled copy is still compared: same files" no
+  printf 'two\n' >a.txt
+  older "an unsettled copy is still compared: changed files" yes
   C rm >/dev/null 2>&1
 
   # The daemon dies right after the copy finished.

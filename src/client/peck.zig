@@ -1001,7 +1001,7 @@ test "peck: a bundle may advertise nothing but refs/heads/pelican" {
 }
 
 test "peck: git in the peck never reads system, global or hook settings" {
-    for ([_][]const u8{ put_script, get_script }) |s| {
+    for ([_][]const u8{ inspect_script, put_script, get_script }) |s| {
         try testing.expect(std.mem.indexOf(u8, s, "GIT_CONFIG_NOSYSTEM=1") != null);
         try testing.expect(std.mem.indexOf(u8, s, "GIT_CONFIG_GLOBAL=/dev/null") != null);
         try testing.expect(std.mem.indexOf(u8, s, "core.hooksPath=/dev/null") != null);
