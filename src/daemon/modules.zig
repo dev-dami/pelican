@@ -2563,6 +2563,8 @@ pub const Modules = struct {
         const p = self.procs.getPtr(name) orelse return;
         if (!p.anchor) return;
         if (!self.killChildNs(p.child, name, p.pidns_ino)) return;
+        // The OOM killer may have ended it before this sweep saw it idle.
+        if (self.oomSince(name)) self.publishFailed(name, null, "oom");
         self.dropPidRecord(name);
         const kv = self.procs.fetchRemove(name).?;
         // dx-net: its forwards, project links and port-forward listeners
