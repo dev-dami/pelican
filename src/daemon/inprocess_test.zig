@@ -51,6 +51,9 @@ const Fake = struct {
     execs_ended: std.atomic.Value(u32) = .init(0),
     /// pecks e6: one named process; each start is a new record under its name.
     proc_serial: u64 = 0,
+    /// preview daemon: calls that reached the backend, and the last port.
+    previews: std.atomic.Value(u32) = .init(0),
+    preview_port: ?u16 = null,
     typed: [64]u8 = undefined,
     typed_len: usize = 0,
     resizes: u32 = 0,
@@ -75,6 +78,7 @@ const Fake = struct {
         .proc_resize = procResize,
         .turn_check = turnCheck,
         .journal_event = journalEvent,
+        .peck_preview = peckPreview,
         .fast_tick = fastTick,
         .exec_stop = execStop,
         .exec_ended = execEnded,
@@ -108,6 +112,13 @@ const Fake = struct {
     fn execEnded(p: *anyopaque, _: []const u8) void {
         _ = me(p).execs_ended.fetchAdd(1, .acq_rel);
     }
+    fn peckPreview(p: *anyopaque, _: std.mem.Allocator, _: []const u8, port: ?u16) be.Outcome([]const u8) {
+        const f: *Fake = @ptrCast(@alignCast(p));
+        f.preview_port = port;
+        _ = f.previews.fetchAdd(1, .acq_rel);
+        return .{ .ok = "http://mine.localhost/#t" };
+    }
+
     fn fastTick(_: *anyopaque, _: std.mem.Allocator) i64 {
         return 10;
     }
@@ -1404,4 +1415,45 @@ test "pecks late: a refused fresh-session retry still ends the turn with one jou
         const text = try std.json.Stringify.valueAlloc(c.arena.allocator(), row.result.?, .{});
         try testing.expect(std.mem.indexOf(u8, text, "the server is full") != null);
     }
+}
+
+fn previewParams(c: *Conn, instance: []const u8, port: ?std.json.Value) !std.json.Value {
+    var o = c.obj();
+    try o.str(c.arena.allocator(), "instance", instance);
+    if (port) |v| try o.put(c.arena.allocator(), "port", v);
+    return o.value();
+}
+
+test "preview daemon: peck.preview is the owner's, its params are typed, and it answers a url" {
+    const uid: u32 = 4242;
+    var hs = try Harness.startAs(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 }, uid);
+    defer hs.stop();
+    {
+        const a = hs.fake.gpa;
+        try hs.fake.names.append(a, try a.dupe(u8, "peck-theirs"));
+        try hs.fake.owners.append(a, 777);
+    }
+    var c = try hs.client();
+    defer c.close();
+    _ = (try c.call(.spawn, try nameParams(&c, "peck-mine"))).result.?;
+
+    // Someone else's peck is refused before the backend is asked.
+    try testing.expect(denied(try c.call(.peck_preview, try previewParams(&c, "peck-theirs", null))));
+    try testing.expectEqual(@as(u32, 0), hs.fake.previews.load(.acquire));
+
+    const all = try c.call(.peck_preview, try previewParams(&c, "peck-mine", null));
+    try testing.expectEqualStrings("http://mine.localhost/#t", protocol.getStr(all.result, "url").?);
+    try testing.expectEqual(@as(?u16, null), hs.fake.preview_port);
+    _ = (try c.call(.peck_preview, try previewParams(&c, "peck-mine", .{ .integer = 65535 }))).result.?;
+    try testing.expectEqual(@as(?u16, 65535), hs.fake.preview_port);
+
+    for ([_]std.json.Value{ .{ .integer = 0 }, .{ .integer = 65536 }, .{ .integer = -1 }, .{ .string = "3000" }, .{ .bool = true } }) |bad| {
+        const r = try c.call(.peck_preview, try previewParams(&c, "peck-mine", bad));
+        try testing.expectEqualStrings(protocol.code.bad_params, r.@"error".?.code);
+    }
+    var wrong = c.obj();
+    try wrong.int(c.arena.allocator(), "instance", 7);
+    try testing.expectEqualStrings(protocol.code.bad_params, (try c.call(.peck_preview, wrong.value())).@"error".?.code);
+    try testing.expectEqualStrings(protocol.code.bad_params, (try c.call(.peck_preview, null)).@"error".?.code);
+    try testing.expectEqual(@as(u32, 2), hs.fake.previews.load(.acquire));
 }

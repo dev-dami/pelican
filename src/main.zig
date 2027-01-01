@@ -82,6 +82,7 @@ pub const routes = [_]Route{
     .{ .name = "diff", .run = scriptVerb("diff") },
     .{ .name = "apply", .run = scriptVerb("apply") },
     .{ .name = "allow", .run = scriptVerb("allow") },
+    .{ .name = "preview", .run = scriptVerb("preview") },
     .{ .name = "login", .run = scriptVerb("login") },
     .{ .name = "logout", .run = scriptVerb("logout") },
     .{ .name = "peck", .run = peck.cmd },
@@ -239,6 +240,7 @@ test "peck card: the peck, client, setup and script routes exist" {
         &.{"logout"},
         &.{"rm"},
         &.{"allow"},
+        &.{ "preview", "5173" },
         &.{"list"},
     }) |argv| try std.testing.expect(match(argv) != null);
     // A two-word engine route still wins over the single `peck` route.
