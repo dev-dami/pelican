@@ -261,7 +261,8 @@ pub fn rouse(m: *Modules, e: *proc_mod.Entry) void {
 /// Only the leaf's own freeze: a parked or storage-frozen instance stays so.
 fn thawIdle(m: *Modules, e: *proc_mod.Entry) void {
     const l = e.live.?;
-    cgroup.thawStart(leafOf(e)) catch |err| {
+    const leaf = leafOf(m, e) orelse return;
+    cgroup.thawStart(leaf) catch |err| {
         // Still ours: the next tick tries again.
         l.idle.stage = .freezing;
         m.say("peck live {s}: cannot thaw idle Claude: {s}", .{ l.instance, @errorName(err) });
@@ -270,15 +271,21 @@ fn thawIdle(m: *Modules, e: *proc_mod.Entry) void {
     _ = turn_mod.setMarker(m, l.instance, idle_marker, false);
 }
 
-fn leafOf(e: *const proc_mod.Entry) cgroup.Group {
-    return .{ .path = "", .fd = e.cg_fd };
+/// Claude's own leaf, as the freezer takes it: the instance group's view of
+/// the mount (its self-check needs that) with the leaf's directory.
+fn leafOf(m: *Modules, e: *const proc_mod.Entry) ?cgroup.Group {
+    if (e.cg_fd < 0) return null;
+    var g = (m.groupFor(e.live.?.instance) orelse return null).*;
+    g.fd = e.cg_fd;
+    return g;
 }
 
 /// Each fast tick, after the entry was pumped.
 pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
     const l = e.live orelse return;
     const gw = l.gw orelse return;
-    if (e.exited or e.cg_fd < 0 or !l.idle.seen_client) return;
+    if (e.exited or !l.idle.seen_client) return;
+    const leaf = leafOf(m, e) orelse return;
     var seen: peck_idle.Seen = .{
         .attached = e.attached,
         .output = e.ring.total,
@@ -287,13 +294,13 @@ pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
     };
     if (e.attached == 0) {
         var pids: [2]linux.pid_t = undefined;
-        const in = cgroup.procs(leafOf(e), &pids) catch &.{};
+        const in = cgroup.procs(leaf, &pids) catch &.{};
         var sb: [512]u8 = undefined;
         const stat = cgroup.fs.read(e.cg_fd, "cpu.stat", &sb) catch "";
         const cpu = cgroup.parse.keyed(stat, "usage_usec");
         seen.sole = in.len == 1 and in[0] == e.pid and cpu != null;
         seen.cpu_usec = cpu orelse 0;
-        seen.frozen = cgroup.isFrozen(leafOf(e)) catch false;
+        seen.frozen = cgroup.isFrozen(leaf) catch false;
     }
     const now = loop_mod.nowMs();
     switch (l.idle.step(now, seen)) {
@@ -303,7 +310,10 @@ pub fn idleTick(m: *Modules, e: *proc_mod.Entry) void {
             var fb: [8]u8 = undefined;
             const bit = cgroup.fs.read(e.cg_fd, "cgroup.freeze", &fb) catch "";
             if (!std.mem.startsWith(u8, bit, "0")) return l.idle.touch(now);
-            cgroup.freezeStart(leafOf(e)) catch l.idle.touch(now);
+            cgroup.freezeStart(leaf) catch |err| {
+                m.say("peck live {s}: cannot freeze idle Claude: {s}", .{ l.instance, @errorName(err) });
+                l.idle.touch(now);
+            };
         },
         .confirmed => {
             _ = turn_mod.setMarker(m, l.instance, idle_marker, true);
