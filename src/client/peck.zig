@@ -782,8 +782,8 @@ const put_script =
     \\find "$G" -mindepth 1 -maxdepth 1 ! -name peck-partial ! -name 'peck-in-*' -exec rm -rf {} +
     \\export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
     \\g() {
-    \\  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 \\
-    \\    -c protocol.allow=never -c protocol.file.allow=always \\
+    \\  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 \
+    \\    -c protocol.allow=never -c protocol.file.allow=always \
     \\    -c transfer.fsckObjects=true -c fetch.fsckObjects=true "$@"
     \\}
     \\g init -q --template= .
@@ -810,7 +810,7 @@ const put_script =
 const get_script =
     \\set -eu
     \\L=/workspace/.git
-    \\[ ! -e "$L/peck-partial" ] || { echo "get: the first copy to this peck did not finish; run \\`pelican run\\` again"; exit 13; }
+    \\[ ! -e "$L/peck-partial" ] || { echo "get: the first copy to this peck did not finish; run \`pelican run\` again"; exit 13; }
     \\[ -f "$L/HEAD" ] && [ -d "$L/objects" ] || { echo "get: no git repository in the peck"; exit 8; }
     \\find "$L" -maxdepth 1 -name 'peck-out-*' -mmin +60 -exec rm -f {} +
     \\P=$(mktemp -d /tmp/peck-get.XXXXXX)
@@ -847,6 +847,11 @@ const get_script =
     \\fi
     \\# No empty commit when HEAD already says it all.
     \\if [ -z "$head" ] || [ "$parents" != "-p $head" ] || [ "$tree" != "$(g rev-parse "$head^{tree}")" ]; then
+    \\  # Dated like its parent: the same work is the same commit every time, so
+    \\  # applying it again finds the branch already there.
+    \\  when=0
+    \\  [ -z "$head" ] || when=$(g log -1 --format=%ct "$head")
+    \\  export GIT_AUTHOR_DATE="@$when +0000" GIT_COMMITTER_DATE="@$when +0000"
     \\  head=$(g commit-tree "$tree" $parents -m 'pelican: snapshot of work in the peck')
     \\fi
     \\g update-ref --no-deref refs/heads/pelican "$head"

@@ -202,7 +202,7 @@ fi
 # A dropped upload (half the bundle arrives), and a lost answer (it all arrives).
 if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/cut-put" ]; then
   rm -f "$standin/cut-put"
-  head -c 1000 | "$PELICAN" "\$@"
+  head -c 100 | "$PELICAN" "\$@"
   exit 1
 fi
 if [ "\$1 \$2" = "peck put" ] && [ -f "$standin/lose-answer" ]; then
@@ -580,10 +580,11 @@ copies() {
     "$git_bin" rm -q --cached .env dropped.txt
     printf '*.log\n.env\ndropped.txt\n' >.gitignore; printf 'TOKEN=%s-env\n' "$secret" >.env
     printf 'TOKEN=%s-dropped\n' "$secret" >dropped.txt
-    "$git_bin" update-index --skip-worktree marked.conf; printf 'TOKEN=%s-marked\n' "$secret" >marked.conf
     printf 'forced\n' >forced.log; "$git_bin" add -f forced.log
     printf 'added\n' >added.txt; "$git_bin" add added.txt
     rm unstaged-away.txt
+    # Last: in a sparse checkout any later git command would drop the mark.
+    "$git_bin" update-index --skip-worktree marked.conf; printf 'TOKEN=%s-marked\n' "$secret" >marked.conf
     claude_idle; run_ok "run with a changed index (sparse=$sparse)"
     id="$(id_of .)"
     out="$(P "cd /workspace && { git cat-file --batch --batch-all-objects; find . -type f -exec cat {} +; } | grep -ac '$secret'; true")"
@@ -715,7 +716,7 @@ work_of_claude() {
 }
 
 # ---------------------------------------------------------------- guards
-listed() { "$PELICAN" list 2>/dev/null | grep -qw -- "$1"; }
+exists() { timeout 60 "$PELICAN" exec "$1" -- true >/dev/null 2>&1; }
 refused() { # label, verb, id: exit 1 and a plain message
   local rc
   timeout 60 "$PELICAN" peck "$2" "$3" </dev/null >/dev/null 2>"$work/ref.err"; rc=$?
@@ -727,7 +728,7 @@ guards() {
   # An instance that only has the name is not a peck.
   "$PELICAN" spawn peck-legacy --image host >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
   for v in open get rm; do refused "an unrelated peck-legacy" "$v" legacy; done
-  listed peck-legacy && ok "the unrelated instance is still there" || notok "the unrelated instance was destroyed"
+  exists peck-legacy && ok "the unrelated instance is still there" || notok "the unrelated instance was destroyed"
   [[ "$("$PELICAN" peck list --json)" != *legacy* ]] && ok "peck list --json leaves it out" || notok "peck list --json shows it"
   "$PELICAN" destroy peck-legacy >/dev/null 2>&1
 
@@ -741,7 +742,7 @@ guards() {
     # shellcheck disable=SC2086
     out="$("$PELICAN" config set $set 2>&1 && "$PELICAN" config reload 2>&1)" || diag "$out"
     refused "$set, new peck" open netcheck
-    ! listed peck-netcheck && ok "$set: no peck was left behind" || { notok "$set: a peck was made"; "$PELICAN" destroy peck-netcheck >/dev/null 2>&1; }
+    ! exists peck-netcheck && ok "$set: no peck was left behind" || { notok "$set: a peck was made"; "$PELICAN" destroy peck-netcheck >/dev/null 2>&1; }
     refused "$set, existing peck" open "$id"
     refused "$set, existing peck" get "$id"
   done
@@ -749,13 +750,10 @@ guards() {
   # A peck started while the server shared its network keeps it: refuse it.
   "$PELICAN" config set security.network host >/dev/null 2>&1; "$PELICAN" config reload >/dev/null 2>&1
   "$PELICAN" spawn peck-hosted --image host --agent claude >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
-  P_hosted="$(timeout 60 "$PELICAN" exec peck-hosted -- readlink /proc/self/ns/net 2>&1)"
+  # A running program keeps the old namespace alive.
+  timeout 60 "$PELICAN" proc start peck-hosted keep -- sleep 600 >"$work/spawn.out" 2>&1 || diag "$(cat "$work/spawn.out")"
   cp "$work/cfg.net" "$cfg"; "$PELICAN" config reload >/dev/null 2>&1
-  if [[ "$(timeout 60 "$PELICAN" exec peck-hosted -- readlink /proc/self/ns/net 2>&1)" == "$(readlink /proc/self/ns/net)" ]]; then
-    refused "a peck still on the host network" open hosted
-  else
-    ok "a peck started on the host network ($P_hosted) has its own once the config says so"
-  fi
+  refused "a peck still on the host network" open hosted
   "$PELICAN" destroy peck-hosted >/dev/null 2>&1
   run_ok "run works again with the network off"
   C rm >/dev/null 2>&1
